@@ -60,7 +60,8 @@ context_docs/
 │   ├── 041-unit-tests-run-the-forked-writer-in-threads.md
 │   ├── 042-chunked-graph-replay-ships-above-the-two-card-yardstick.md
 │   ├── 043-a-per-class-gate-for-precision-changes.md
-│   └── 044-sentinel-2-reads-collection-1-where-it-is-complete.md
+│   ├── 044-sentinel-2-reads-collection-1-where-it-is-complete.md
+│   └── 045-sentinel-2-sources-are-chosen-per-calendar-year.md
 │
 ├── campaign/                      THE GLOBAL CAMPAIGN — start here
 │   ├── campaign-plan.md                        <- START HERE. What runs, with what settings, in
@@ -84,7 +85,9 @@ context_docs/
 │   ├── campaign-ingest-measurements.md         what ingest costs, what made it faster, and what
 │   │                                              limits it now — the graph budget, the catalogue
 │   │                                              budget, live-tile cropping, region writes
-│   ├── source-read-failures.md                 twelve ways a source read fails, the guard each
+│   ├── planetary-computer-dev-tests.md         Sentinel-2 from Planetary Computer on dev: pixels
+│   │                                              agree, 3.5× slower, ~1.3 GB/s per address, costs
+│   ├── source-read-failures.md                 thirteen ways a source read fails, the guard each
 │   │                                              earned, and the retry budget they share
 │   ├── solar-day-fusion-order.md               which scene or burst wins a contested pixel, and
 │   │                                              why the optical answer was inverted for the

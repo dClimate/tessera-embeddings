@@ -15,8 +15,11 @@ Three layers, tested separately because they fail separately:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import pickle
+import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -31,12 +34,13 @@ from rasterio.transform import from_origin
 from tessera_embeddings.config.ingest import SOURCE_INDEX_VAR
 from tessera_embeddings.config.providers import PROVIDERS, CollectionConfig
 from tessera_embeddings.config.satellites import S2_BASELINE_OFFSET, S2_BASELINE_THRESHOLD, S2_L2A_BANDS
+from tessera_embeddings.ingest import loader_failures
 from tessera_embeddings.ingest.asset_locations import Harmonisation
 from tessera_embeddings.ingest.boa_offset import OffsetDecision, source_decision
 from tessera_embeddings.ingest.stac import (
     BoaOffsetParser,
     HeterogeneousProducerError,
-    _reflectance_asset_keys,
+    _forget_cached_object,
     _SourceDriver,
     collection_harmonisation,
     load_stac_items,
@@ -139,9 +143,8 @@ def _item(
     hrefs: dict[str, str],
     baseline: str | None = "05.00",
     tile: str = "MGRS-33TWM",
-    eo_names: dict[str, str] | None = None,
 ) -> pystac.Item:
-    """A minimal S2-shaped item. ``eo_names`` gives an asset a common name, as Planetary Computer does."""
+    """A minimal S2-shaped item."""
     props: dict[str, Any] = {"grid:code": tile, "s2:sequence": "0", "datetime": "2017-11-16T12:00:00Z"}
     if baseline is not None:
         props["s2:processing_baseline"] = baseline
@@ -156,8 +159,6 @@ def _item(
     )
     for key, href in hrefs.items():
         extra: dict[str, Any] = {"raster:bands": [{"nodata": 0, "data_type": "uint16"}]}
-        if eo_names and key in eo_names:
-            extra["eo:bands"] = [{"name": key, "common_name": eo_names[key]}]
         item.add_asset(key, pystac.Asset(href=href, media_type=pystac.MediaType.COG, extra_fields=extra))
     return item
 
@@ -231,40 +232,11 @@ class TestTheParserStampsEachSource:
         assert len(pickle.dumps(_SourceDriver(parser))) < 2048
 
 
-class TestReflectanceAssetKeysComeFromOdc:
-    """Which assets carry the reflectance bands, resolved the way the loader will resolve them."""
-
-    def test_earth_search_names_its_assets_after_the_bands(self) -> None:
-        item = _item("es", hrefs=_s2_hrefs(_HARMONISED_BUCKET))
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        assert _reflectance_asset_keys([item], config) == frozenset(S2_L2A_BANDS)
-
-    def test_a_native_keyed_item_resolves_through_the_alias_table(self) -> None:
-        """Planetary Computer serves ``blue`` as an asset called ``B02``.
-
-        Deciding the offset against the CONFIGURED names would match none of its assets and correct
-        nothing, silently — so the resolution has to be odc's own rather than a mapping kept here.
-        """
-        config = PROVIDERS["planetary-computer"].collections["sentinel-2-l2a"]
-        native = {"B02": "blue", "B03": "green"}
-        item = _item(
-            "pc",
-            hrefs={k: f"https://x.blob.core.windows.net/{k}.tif" for k in (*native, "SCL")},
-            eo_names=native,
-        )
-        resolved = _reflectance_asset_keys([item], config)
-        assert "B02" in resolved and "B03" in resolved, resolved
-        assert "SCL" not in resolved, "scl is read but never corrected"
-
-    def test_an_unreadable_item_falls_through_to_the_next_one(self) -> None:
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        good = _item("good", hrefs=_s2_hrefs(_HARMONISED_BUCKET))
-        assert _reflectance_asset_keys([object(), good], config) == frozenset(S2_L2A_BANDS)
-
-    def test_nothing_resolvable_yields_an_empty_set(self) -> None:
-        """Which the caller turns into a refusal or a fallback — it never means "nothing to do"."""
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        assert _reflectance_asset_keys([object()], config) == frozenset()
+def test_every_corrected_collection_keys_its_assets_by_band_name() -> None:
+    """The offset is applied to the configured band names, so they must be the asset keys."""
+    for catalogue in PROVIDERS.values():
+        for alias, config in catalogue.collections.items():
+            assert not config.requires_baseline_correction or config.band_names_are_asset_keys, alias
 
 
 _UTM = "EPSG:32633"
@@ -510,3 +482,46 @@ class TestTheDriverDoesNotDisturbTheRead:
         """
         for method in ("restore_env", "capture_env", "new_load", "finalise_load"):
             assert getattr(_SourceDriver, method, None) is getattr(RioDriver, method, None), method
+
+
+class TestASourceReadIsRetried:
+    """A source that fails to read is tried again in place, through a real ``odc.stac.load``."""
+
+    _load = TestTheOffsetIsRemovedPerImage._load
+
+    def _missing_tile(self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, *, returns: bool) -> pystac.Item:
+        """A tile whose file is gone when first read and, if ``returns``, back after the first wait."""
+        item = _tile_item("raw", tmp_path, value=1500, x0=_ORIGIN_E, baseline="05.00", tile="MGRS-33TWM")
+        item.properties["_bucket"] = _RAW_BUCKET
+        path = Path(item.assets["blue"].href)
+        hidden = path.rename(path.with_suffix(".gone"))
+
+        def restore(_seconds: float) -> None:
+            if returns:
+                with contextlib.suppress(FileNotFoundError):  # several reading threads wait at once
+                    hidden.rename(path)
+
+        monkeypatch.setattr(time, "sleep", restore)
+        loader_failures.install_capture()
+        loader_failures.drain_local()
+        return item
+
+    def test_a_read_that_fails_and_then_succeeds_loads_and_blames_nothing(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        item = self._missing_tile(tmp_path, monkeypatch, returns=True)
+        data = self._load([item], monkeypatch, tiles=1)
+        assert set(np.unique(data.blue.isel(time=0).values)) == {0, 500}
+        assert loader_failures.drain_local() == [], "an object that read on a retry was recorded as aborted"
+
+    def test_a_read_that_never_succeeds_raises_and_names_its_object(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        item = self._missing_tile(tmp_path, monkeypatch, returns=False)
+        with pytest.raises(rasterio.errors.RasterioIOError):
+            self._load([item], monkeypatch, tiles=1)
+        assert {href.rsplit(":", 1)[0] for href in loader_failures.drain_local()} == {item.assets["blue"].href}
+
+    def test_forgetting_a_remote_object_reaches_gdal(self) -> None:
+        """The cache clear goes through ctypes, so a renamed GDAL symbol would fail only at a failed read."""
+        _forget_cached_object("https://example.invalid/T15_B02.tif?sig=1")

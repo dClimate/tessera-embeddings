@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import zarr
 from prefect.client.schemas.objects import State
 from prefect.states import StateType, exception_to_failed_state
 from pystac_client.exceptions import APIError
@@ -108,7 +109,7 @@ def wired(monkeypatch):
     # Reads each store's existing manifest — an external touchpoint like the marker write,
     # and the one gate a zero-append resume has. A test about it overrides this itself.
     monkeypatch.setattr(
-        mod, "_assert_store_manifest_matches", lambda store, roi, **kw: rec["manifests_checked"].append(store)
+        mod, "_assert_store_manifest_matches", lambda store, **kw: rec["manifests_checked"].append(store)
     )
     # Fingerprint inputs: coverage sha + orbit resolution ("ascending" resolves to
     # itself without probing, so _resolved_stores is deterministic in tests).
@@ -211,6 +212,7 @@ def test_dispatches_and_marks_on_success(wired, monkeypatch):
         "s3://in/mosaics/33N/2025/reflectance.zarr",
         "s3://in/mosaics/33N/2025/sar_ascending.zarr",
     ]
+    assert wired["manifests_checked"] == wired["markers_written"]  # each marked store was checked
 
 
 def test_perf_report_uri_scoped_by_cell_then_child(wired, monkeypatch):
@@ -825,7 +827,7 @@ def test_the_manifest_is_checked_before_any_marker_is_stamped(wired, monkeypatch
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))  # unmarked = resume
     order: list[tuple[str, str]] = []
-    monkeypatch.setattr(mod, "_assert_store_manifest_matches", lambda s, roi, **kw: order.append(("check", s)))
+    monkeypatch.setattr(mod, "_assert_store_manifest_matches", lambda s, **kw: order.append(("check", s)))
     monkeypatch.setattr(mod, "_write_ingest_marker", lambda s, fp, **kw: order.append(("mark", s)))
 
     _run(s1_orbit="ascending")
@@ -840,7 +842,7 @@ def test_a_manifest_disagreement_stops_the_marker(wired, monkeypatch):
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))
 
-    def refuse(store, roi, **kw):
+    def refuse(store, **kw):
         raise ConfigMismatchError(f"{store}: coverage_sha256 changed")
 
     monkeypatch.setattr(mod, "_assert_store_manifest_matches", refuse)
@@ -849,21 +851,53 @@ def test_a_manifest_disagreement_stops_the_marker(wired, monkeypatch):
     assert wired["markers_written"] == []
 
 
-def test_only_the_optical_store_is_held_to_the_admission_threshold(wired, monkeypatch):
-    """The SAR legs apply no coverage threshold, so their manifests carry none —
-    expecting one would fail every radar store on a path that only exists to protect them.
-    """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
-    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
-    seen: dict[str, float | None] = {}
-    monkeypatch.setattr(
-        mod,
-        "_assert_store_manifest_matches",
-        lambda s, roi, *, min_valid_coverage, **kw: seen.update({s.rsplit("/", 1)[-1]: min_valid_coverage}),
-    )
+class TestTheMarkerCheckExpectsWhatTheLegWrote:
+    """The check before marking builds each store's expected manifest as its leg does.
 
-    _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(min_valid_coverage=0.25))
-    assert seen == {"reflectance.zarr": 0.25, "sar_ascending.zarr": None}
+    The optical store's comes from the leg's own builder, so a store this code wrote passes and a
+    store recording no Sentinel-2 source is refused, as an append to it would be. The SAR legs
+    apply no admission threshold and read no Sentinel-2 source, so expecting either would fail
+    every radar store.
+    """
+
+    _WINDOW = ("2024-01-01", "2024-12-31")
+    _SETTINGS = mod.IngestSettings(min_valid_coverage=0.25)
+
+    def _check(self, tmp_path, monkeypatch, store: str, stored: dict) -> None:
+        monkeypatch.setattr(
+            mod, "open_store_as_zarr_group", lambda *a, **k: SimpleNamespace(attrs={"_manifest": stored})
+        )
+        monkeypatch.setattr(mod, "plain_zarr_storage_options", lambda *a: None)
+        mod._assert_store_manifest_matches(
+            store,
+            roi_zarr_path=self._roi,
+            window=self._WINDOW,
+            ingest_settings=self._SETTINGS,
+            allow_ingest_code_mismatch=False,
+            get_credentials=None,
+            s3_region=None,
+        )
+
+    @pytest.fixture(autouse=True)
+    def _roi_store(self, tmp_path):
+        self._roi = str(tmp_path / "roi.zarr")
+        zarr.open_group(self._roi, mode="w")
+
+    def _optical(self) -> dict:
+        built = mod.expected_s2_manifest(self._roi, None, self._WINDOW, (None, None), None, min_valid_coverage=0.25)
+        return built.to_dict()
+
+    def test_an_optical_store_this_code_wrote_passes(self, tmp_path, monkeypatch):
+        self._check(tmp_path, monkeypatch, "s3://b/m/reflectance.zarr", self._optical())
+
+    def test_an_optical_store_recording_no_source_is_refused(self, tmp_path, monkeypatch):
+        stored = {k: v for k, v in self._optical().items() if k != "s2_source"}
+        with pytest.raises(ConfigMismatchError, match="s2_source"):
+            self._check(tmp_path, monkeypatch, "s3://b/m/reflectance.zarr", stored)
+
+    def test_a_radar_store_is_held_to_neither_threshold_nor_source(self, tmp_path, monkeypatch):
+        stored = mod.IngestManifest.from_roi_store(self._roi).to_dict()
+        self._check(tmp_path, monkeypatch, "s3://b/m/sar_ascending.zarr", stored)
 
 
 class TestLegsRetryIndependently:
@@ -1398,6 +1432,49 @@ def test_the_provenance_switch_reaches_every_leg_and_the_fingerprint(wired, monk
     result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(provenance=True))
     assert [p["provenance"] for _, p in wired["arun"]] == [True, True]
     assert result["fingerprint"]["provenance"] is True
+
+
+_PC = ("planetary-computer", "sentinel-2-l2a")
+_ES = ("earth-search", "sentinel-2-l2a")
+
+
+@pytest.mark.parametrize(
+    "s2_sources,recorded,refused",
+    [
+        (None, None, False),  # names nothing: the store is not read
+        ({2017: _PC}, None, False),  # names another year only
+        ({2025: _PC}, list(_PC), False),  # the store holds the named source
+        ({2025: _PC}, list(_ES), True),  # the store holds another source
+        ({2025: _PC}, None, True),  # the store records none, so cannot be shown to match
+    ],
+)
+def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, s2_sources, recorded, refused):
+    """A marker carries no source, so a run naming one for the window's years compares it with the
+    optical store's recorded source before skipping. Nothing else in the manifest is compared.
+    """
+    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
+    fp = {
+        "window": ["2025-01-01", "2025-12-31"],
+        "min_valid_coverage": 0.1,
+        "s1_orbit": "ascending",
+        "allow_partial_window": False,
+        "coverage_sha256": "cov-sha-1",
+    }
+    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
+    manifest = {"ingest_code_identity": "ingcode-OLD", **({"s2_source": recorded} if recorded else {})}
+    reads = []
+    monkeypatch.setattr(
+        mod,
+        "open_store_as_zarr_group",
+        lambda *a, **k: reads.append(a) or SimpleNamespace(attrs={"_manifest": manifest}),
+    )
+    settings = mod.IngestSettings(s2_sources=s2_sources)
+    if refused:
+        with pytest.raises(ConfigMismatchError, match="names"):
+            _run(s1_orbit="ascending", ingest_settings=settings)
+    else:
+        assert _run(s1_orbit="ascending", ingest_settings=settings)["status"] == "already_ingested"
+    assert bool(reads) == (2025 in (s2_sources or {}))  # a run naming no source for 2025 reads no store
 
 
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):

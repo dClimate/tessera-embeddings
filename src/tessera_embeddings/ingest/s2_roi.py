@@ -34,10 +34,10 @@ import logging
 import math
 import operator
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
-from typing import final
+from typing import Any, cast, final
 
 import dask.array as da
 import dask.distributed
@@ -50,7 +50,7 @@ from tessera_embeddings.config.ingest import (
     INGEST_CHUNKS,
     SOURCE_INDEX_VAR,
 )
-from tessera_embeddings.config.providers import DEFAULT_S2_COLLECTION, PROVIDERS
+from tessera_embeddings.config.providers import PROVIDERS, S2Source
 from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest._pipeline import pipelined
 from tessera_embeddings.ingest.asset_locations import Harmonisation
@@ -90,12 +90,12 @@ from tessera_embeddings.ingest.solar_days import (
 )
 from tessera_embeddings.ingest.stac import (
     HeterogeneousProducerError,
-    collection_for_window,
     collection_harmonisation,
     extract_baselines,
     group_items_by_date,
     load_stac_items,
     query_stac_items,
+    s2_source_for_window,
     selection_read_keys,
     solar_day_sort_key,
     stream_stac_months,
@@ -104,6 +104,7 @@ from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import (
     StorageOptions,
     get_existing_dates,
+    get_root_attr,
     record_assessed_window,
     resolve_storage_options,
     store_write_retrying,
@@ -118,9 +119,9 @@ logger = logging.getLogger(__name__)
 #: Named in ONE place because it reaches two very different calls: the loader, which reads SCL to
 #: build the cloud mask, and the STAC query, which prunes assets off each item before the loader
 #: runs (``stac._loadable_assets``). The query keeps ``scl`` on its own only for collections
-#: configured ``has_scl=True``; a provider without that flag — Planetary Computer's
-#: ``sentinel-2-l2a`` — drops the asset at query time and the load then fails on a band that was
-#: there in the catalogue. Passing the same tuple to both is what makes the two agree.
+#: configured ``has_scl=True``; a collection without that flag drops the asset at query time and
+#: the load then fails on a band that was there in the catalogue. Passing the same tuple to both
+#: is what makes the two agree.
 _LOADED_EXTRA_BANDS = ["scl"]
 
 
@@ -330,6 +331,34 @@ class _PreparedDate:
     """
 
 
+def expected_s2_manifest(
+    roi_zarr_path: str,
+    existing: Mapping[str, Any] | None,
+    window: tuple[str, str],
+    requested: tuple[str | None, str | None],
+    s2_sources: Mapping[int, S2Source] | None,
+    **options: Any,  # noqa: ANN401 — IngestManifest.from_roi_store's keyword options
+) -> IngestManifest:
+    """The manifest a Sentinel-2 store must match, including the source this run reads for it.
+
+    The one builder for it: the ingest validates its appends against this, and the zone-year
+    flow validates a store it is about to mark complete against it, so the two cannot disagree
+    about a store. ``existing`` is the store's ``_manifest`` (``None`` for a new store), whose
+    recorded source a resume keeps (:func:`~tessera_embeddings.ingest.stac.s2_source_for_window`).
+    """
+    recorded = (existing or {}).get("s2_source")
+    source = s2_source_for_window(*window, requested, s2_sources, recorded)
+    return IngestManifest.from_roi_store(roi_zarr_path, s2_source=source, **options)
+
+
+def _refuse_a_resume_under_other_inputs(
+    manifest: IngestManifest, existing: Mapping[str, Any] | None, store_path: str
+) -> None:
+    """Validate a resumed store before any work, as well as at each write: a resume may write nothing."""
+    if existing is not None:  # a new store has nothing to disagree with
+        manifest.validate_against(dict(existing), store_path)
+
+
 def ingest_s2_roi_reflectance(
     *,
     roi_zarr_path: str,
@@ -338,8 +367,9 @@ def ingest_s2_roi_reflectance(
     store_path: str,
     client: dask.distributed.Client,
     min_valid_coverage: float = DEFAULT_MIN_VALID_COVERAGE,
-    provider: str = "earth-search",
-    collection: str = DEFAULT_S2_COLLECTION,
+    provider: str | None = None,
+    collection: str | None = None,
+    s2_sources: Mapping[int, S2Source] | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     storage_options: StorageOptions = None,
     stream_stac_monthly: bool = True,
@@ -361,11 +391,13 @@ def ingest_s2_roi_reflectance(
         client: Connected :class:`dask.distributed.Client`, supplied by the flow shell or plain
             runner. We do NOT call :func:`dask.distributed.get_client` inside.
         min_valid_coverage: Minimum percentage of valid ROI pixels (from SCL) to keep a date.
-        provider: STAC provider key from
-            :data:`tessera_embeddings.config.providers.PROVIDERS`.
-        collection: Collection alias within the provider. Read through
-            :func:`~tessera_embeddings.ingest.stac.collection_for_window`, so a window this
-            collection holds only part of reads its configured fallback instead.
+        provider: STAC provider key from :data:`tessera_embeddings.config.providers.PROVIDERS`,
+            given together with ``collection`` or not at all. Neither reads the source
+            :func:`~tessera_embeddings.ingest.stac.s2_source_for_window` chooses for the window.
+        collection: Collection alias within ``provider``.
+        s2_sources: The run's ``{year: (provider, collection)}`` choice; years it does not name
+            read the default table. A store being resumed keeps the source it records unless
+            this names another for its year, which its manifest then refuses.
         log: Optional logger; defaults to ``logging.getLogger(__name__)``.
         storage_options: fsspec storage options for reading the ROI mask. ``None`` lets fsspec
             auto-detect from the URI.
@@ -438,14 +470,20 @@ def ingest_s2_roi_reflectance(
     # holds, and an interrupted store records it nowhere else — so a resume at a different
     # threshold would skip the dates the old one admitted and append new ones under the new rule.
     # Validated on every write, so the refusal lands before the resumed run commits a date.
-    ingest_manifest = IngestManifest.from_roi_store(
+    existing = get_root_attr(reflectance_store, "_manifest", s3_region=s3_region)
+    ingest_manifest = expected_s2_manifest(
         roi_zarr_path,
+        existing,
+        (start_date, end_date),
+        (provider, collection),
+        s2_sources,
         min_valid_coverage=min_valid_coverage,
         storage_options=resolve_storage_options(storage_options),
         allow_ingest_code_mismatch=allow_ingest_code_mismatch,
         provenance=provenance,
     )
-    collection = collection_for_window(provider, collection, start_date, end_date)
+    _refuse_a_resume_under_other_inputs(ingest_manifest, existing, reflectance_store)
+    provider, collection = cast("tuple[str, str]", ingest_manifest.s2_source)
     catalogue = PROVIDERS[provider]
     #: Where every granule list says its items came from.
     source = {

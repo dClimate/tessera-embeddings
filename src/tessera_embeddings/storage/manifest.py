@@ -258,6 +258,9 @@ class IngestManifest(StoreManifest):
     #: before this field carries no record of the code that built it, so resuming it under
     #: today's code mixes exactly what the field prevents — absence is "cannot be shown
     #: compatible", not "nothing to contradict", and the store is incomplete anyway.
+    #: ``s2_source`` is here for the same reason: which collection a window reads changed when
+    #: the field arrived (ADR 045), so a Sentinel-2 store that does not record it may be resumed
+    #: from another source. Radar manifests never set it, so it binds only Sentinel-2 stores.
     #:
     #: ``coverage_sha256`` and ``min_valid_coverage`` are deliberately NOT here, and their
     #: legacy allowance stays (``test_a_store_predating_the_field_is_not_retro_blocked``). A
@@ -265,7 +268,7 @@ class IngestManifest(StoreManifest):
     #: has ruled that no mid-campaign mask change will occur — so refusing a store for not
     #: recording a value that cannot have changed would guard a pattern nobody anticipates,
     #: at the cost of stranding multi-terabyte mosaics.
-    REQUIRED_TO_APPEND: ClassVar[frozenset[str]] = frozenset({"ingest_code_identity"})
+    REQUIRED_TO_APPEND: ClassVar[frozenset[str]] = frozenset({"ingest_code_identity", "s2_source"})
 
     #: ``provenance_version`` is a policy whose absence is a value: a store seeded without the
     #: record, before it existed or with it off, holds no granule list and no source index, and
@@ -280,6 +283,10 @@ class IngestManifest(StoreManifest):
     ingest_code_identity: str | None = None
     #: The provenance record's version when the ingest writes it, ``None`` when it does not.
     provenance_version: int | None = None
+    #: Sentinel-2 only: the ``(provider, collection)`` the mosaic is read from. A resume reads it
+    #: back (``stac.s2_source_for_window``), so one store keeps one producer, and a run naming
+    #: another source for it is refused here, as is a store written before the field existed.
+    s2_source: tuple[str, str] | None = None
     #: Opt-in: resume a store whose recorded ``ingest_code_identity`` is not this run's.
     #: Relaxes only that term; the append is recorded under :data:`MIXED_CODE_IDENTITIES_ATTR`.
     allow_ingest_code_mismatch: bool = False
@@ -317,6 +324,7 @@ class IngestManifest(StoreManifest):
         storage_options: dict | None = None,
         allow_ingest_code_mismatch: bool = False,
         provenance: bool = False,
+        s2_source: tuple[str, str] | None = None,
     ) -> IngestManifest:
         """Build from an ROI store, chaining the upstream ROI manifest hash.
 
@@ -333,6 +341,7 @@ class IngestManifest(StoreManifest):
             allow_ingest_code_mismatch: See the field of the same name.
             provenance: Whether this ingest writes the provenance record; see
                 ``provenance_version``.
+            s2_source: See the field of the same name.
         """
         coverage_sha: str | None = None
         try:
@@ -356,6 +365,7 @@ class IngestManifest(StoreManifest):
             ingest_code_identity=ingest_code_identity(),
             provenance_version=PROVENANCE_VERSION if provenance else None,
             allow_ingest_code_mismatch=allow_ingest_code_mismatch,
+            s2_source=s2_source,
         )
 
 

@@ -10,7 +10,7 @@ the S1/S2 ROI ingest deployments write onto it. Only orchestration lives here
 
 **Idempotent, and RESUMABLE.** A per-store completion marker (root attr
 ``ingest_marker``, fingerprinting window + min_valid_coverage + s1_orbit +
-allow_partial_window + coverage sha) gates the work: a matching marker on every required
+allow_partial_window + coverage sha, and provenance when on) gates the work: a matching marker on every required
 store short-circuits, and the marker is written only after coverage is verified.
 
 Three states, three answers:
@@ -51,7 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from hashlib import sha256
 from time import monotonic
 from typing import Any, cast
@@ -66,6 +66,7 @@ from pydantic import BaseModel
 
 from tessera_embeddings.config.ingest import IngestSettings
 from tessera_embeddings.config.paths import BucketPaths
+from tessera_embeddings.config.providers import S2Source
 from tessera_embeddings.config.time_windows import parse_time_window
 from tessera_embeddings.errors import ConfigMismatchError, InsufficientCoverageError, ProviderRefusedReadsError
 from tessera_embeddings.inference.data_loading import (
@@ -77,6 +78,8 @@ from tessera_embeddings.inference.data_loading import (
 from tessera_embeddings.ingest.catalogue_refusal import RefusalKind, refusal_in, repeat_is_deterministic
 from tessera_embeddings.ingest.duplicates import unreadable_source_in
 from tessera_embeddings.ingest.land_mask import coverage_identity, export_zone_roi, live_chunk_count
+from tessera_embeddings.ingest.s2_roi import expected_s2_manifest
+from tessera_embeddings.ingest.stac import s2_source_for_window
 from tessera_embeddings.orchestration.prefect.flows._child_runs import (
     _check_completed,
     child_run_tag,
@@ -196,13 +199,40 @@ def _committed_date_count(
         return None
 
 
+def _check_named_s2_sources(
+    store_path: str,
+    window: tuple[str, str],
+    s2_sources: Mapping[int, S2Source] | None,
+    get_credentials: _Creds,
+    s3_region: str | None,
+) -> None:
+    """Refuse a complete optical store read from another source than the one this run names.
+
+    The source alone: a marker already vouches for everything else, and the full manifest check
+    would also refuse a store built by earlier code. Only when the run names a source for one of
+    the window's years, so a run naming none reads no store. A store recording no source cannot
+    be shown to match and is refused, as an append to it is.
+    """
+    years = range(int(window[0][:4]), int(window[1][:4]) + 1)
+    if not any(year in years for year in s2_sources or {}):
+        return
+    root = open_store_as_zarr_group(store_path, get_credentials=get_credentials, region=s3_region)
+    recorded = (extract_manifest(dict(root.attrs)) or {}).get("s2_source")
+    wanted = s2_source_for_window(*window, (None, None), s2_sources, recorded)
+    if recorded is None or tuple(recorded) != wanted:
+        raise ConfigMismatchError(
+            f"{store_path} is complete and read from {recorded}, but this run names {wanted} for it. "
+            f"Delete the store deliberately to rebuild it from the named source."
+        )
+
+
 def _assert_store_manifest_matches(
     store_path: str,
-    roi_zarr_path: str,
     *,
-    min_valid_coverage: float | None,
+    roi_zarr_path: str,
+    window: tuple[str, str],
+    ingest_settings: IngestSettings,
     allow_ingest_code_mismatch: bool,
-    provenance: bool,
     get_credentials: _Creds,
     s3_region: str | None,
 ) -> None:
@@ -219,20 +249,33 @@ def _assert_store_manifest_matches(
     So the same check runs HERE, on the zero-write path. A store with no manifest at all is a
     legacy store and passes with a warning, exactly as on the append path — the two must not
     disagree about what is acceptable. Same for ``allow_ingest_code_mismatch``: an override
-    the appends were given but this check was not would refuse to mark the store it wrote.
+    the appends were given but this check was not would refuse to mark the store it wrote. The
+    optical store's expected manifest comes from the leg's own builder, ``expected_s2_manifest``.
     """
-    expected = IngestManifest.from_roi_store(
-        roi_zarr_path,
-        min_valid_coverage=min_valid_coverage,
-        allow_ingest_code_mismatch=allow_ingest_code_mismatch,
-        provenance=provenance,
+    root = open_store_as_zarr_group(store_path, get_credentials=get_credentials, region=s3_region)
+    existing = extract_manifest(dict(root.attrs))
+    options: dict[str, Any] = {
+        "allow_ingest_code_mismatch": allow_ingest_code_mismatch,
+        "provenance": ingest_settings.provenance,
         # The ROI is a plain zarr and does not travel on the Icechunk callback. Without this
         # the check fails on a callback-only deployment, leaving the stores UNMARKED after a
         # successful ingest so every retry re-reads a finished mosaic as an interrupted one.
-        storage_options=plain_zarr_storage_options(roi_zarr_path, get_credentials, s3_region),
-    )
-    root = open_store_as_zarr_group(store_path, get_credentials=get_credentials, region=s3_region)
-    expected.validate_against(extract_manifest(dict(root.attrs)), store_path)
+        "storage_options": plain_zarr_storage_options(roi_zarr_path, get_credentials, s3_region),
+    }
+    if store_path.endswith("reflectance.zarr"):
+        # As the leg dispatches it: the zone-year names no provider or collection.
+        expected = expected_s2_manifest(
+            roi_zarr_path,
+            existing,
+            window,
+            (None, None),
+            ingest_settings.s2_sources,
+            min_valid_coverage=ingest_settings.min_valid_coverage,
+            **options,
+        )
+    else:  # the SAR legs apply no admission threshold and read no Sentinel-2 source
+        expected = IngestManifest.from_roi_store(roi_zarr_path, **options)
+    expected.validate_against(existing, store_path)
 
 
 def _write_ingest_marker(store_path: str, fingerprint: dict, *, get_credentials: _Creds, s3_region: str | None) -> None:
@@ -676,6 +719,15 @@ async def ingest_zone_year(
     # Skipping the call costs nothing: an incomplete store cannot match the fingerprint.
     resolved = None if (unmarked or mismatched) else _resolved_stores()
     if resolved is not None and all(probed[s][1] == fingerprint for s in resolved):
+        # A run naming Sentinel-2 sources must not be satisfied by a store read from another one.
+        # Not in the fingerprint, which would mismatch every marker already written.
+        _check_named_s2_sources(
+            _leg_store(mosaic_base, None),
+            (start_date, end_date),
+            ingest_settings.s2_sources,
+            iam_icechunk_credentials,
+            s3_region,
+        )
         log.info("Zone %s year %d already ingested for %s — skipping", zone, year, fingerprint["window"])
         return {"zone": zone, "year": year, "status": "already_ingested", "fingerprint": fingerprint}
 
@@ -800,6 +852,7 @@ async def ingest_zone_year(
             {
                 **common,
                 "min_valid_coverage": ingest_settings.min_valid_coverage,
+                "s2_sources": ingest_settings.s2_sources,
                 "perf_report_uri": f"{perf_base}/s2.html" if perf_base else None,
             },
             _leg_store(mosaic_base, None),
@@ -1189,12 +1242,10 @@ async def ingest_zone_year(
     for store in stores:
         _assert_store_manifest_matches(
             store,
-            roi_path,
-            # Optical only: the SAR legs apply no admission threshold, so their manifests
-            # carry none and expecting one would fail every radar store.
-            min_valid_coverage=ingest_settings.min_valid_coverage if store.endswith("reflectance.zarr") else None,
+            roi_zarr_path=roi_path,
+            window=(start_date, end_date),
+            ingest_settings=ingest_settings,
             allow_ingest_code_mismatch=allow_ingest_code_mismatch,
-            provenance=ingest_settings.provenance,
             get_credentials=iam_icechunk_credentials,
             s3_region=s3_region,
         )

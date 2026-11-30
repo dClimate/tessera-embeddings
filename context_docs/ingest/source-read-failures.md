@@ -1,17 +1,14 @@
-# Ingest source-read failures: twelve causes, and the retry budget they share
+# Ingest source-read failures: thirteen causes, and the retry budget they share
 
-**Investigation record.** Twelve ways a source read fails during ingest, how each was identified,
-what guard each earned, and — in §13 — the patience budget the imagery read path actually has,
-which is what every one of those guards sits on top of.
+**Investigation record.** Thirteen ways a source read fails during ingest, how each was identified,
+what guard each earned, and — in "What patience the imagery read path actually has" — the budget
+GDAL itself spends, which is what every one of those guards sits on top of.
 
 Investigation record. Causes 1 and 2 traced 2026-08-04/05 on `global-tessera-dev`; cause 3 absorbed
 2026-08-18 from its own document, for the reason given at that section; cause 4 traced 2026-08-20,
 cause 5 on 2026-08-21, causes 6 and 7 on 2026-08-22/23, causes 8, 9 and 10 on 2026-08-24, and causes
-11 and 12 on 2026-08-25, all from live campaign legs. **Corrected in place: this document said
-"three causes" until cause 4 was added, "four causes" until cause 5 joined it, "five causes" until
-cause 6 did, "six causes" until cause 7 did, "eight causes" until cause 9 did, "nine causes" until
-cause 10 did, "ten causes" until cause 11 did, and "eleven causes" until cause 12 did.** Causes 9,
-10, 11 and 12 are all later halves of cause 8 rather than new mechanisms: cause 9 is the same
+11 and 12 on 2026-08-25, all from live campaign legs; cause 13 on 2026-11-25, from a Planetary
+Computer dev test. Causes 9, 10, 11 and 12 are all later halves of cause 8 rather than new mechanisms: cause 9 is the same
 refusal classified correctly and then given a budget that could not act on the classification,
 cause 10 is the same refusal never classified at all because the evidence for it was never in the
 exception, cause 11 is the sensor built for cause 10 listening to a channel the evidence was not on,
@@ -1717,7 +1714,43 @@ about itself and wrong about the question. Before trusting a predicate, ask what
 evidence covers and whether that is the interval the decision is about — and if two readers of one
 failure can disagree, the narrower one is the one to widen, not the one to freeze.
 
-## 13. What patience the imagery read path actually has — and the three options odc shadows
+## Cause 13 — a lost connection read as an unrecognised file, 2026-11-25
+
+**A GDAL behaviour, first met on Planetary Computer.** Six 60-worker ingests behind one NAT address
+([dev tests §3](planetary-computer-dev-tests.md)) lost two runs to `RasterioIOError: '<url>' not
+recognized as being in a supported file format.` Nothing is wrong with the files: each of one
+write's three attempts failed on a different file, GDAL logged nothing about any of them, and the
+one read back afterwards is a sound 244 MB TIFF. Around them the workers logged 8,214 GDAL retries of
+range reads that got no HTTP status at all, the NAT instance dropping packets over its allowance.
+
+### How it was identified
+
+A local HTTP server served a tiled TIFF and misbehaved on chosen requests, read through rasterio
+1.5.0 and its GDAL 3.12.1, the versions the workers run:
+
+| What the server did | What GDAL reported | Logged at `WARNING` | Later opens in that process |
+|---|---|---|---|
+| dropped the size request (HEAD) | read on a second try, or `CURL error: Empty reply from server` | no | ask again |
+| answered the size request 200 with size 0 | not recognized | no | fail without asking: the size is cached |
+| dropped the header read (first 16 KB) twice | not recognized | no | ask again |
+| answered the header read 503 until retries ran out | not recognized | yes, `HTTP error code: 503 … Retrying` | ask again |
+| dropped a block read | retried up to `GDAL_HTTP_MAX_RETRY`, then `Chunk and warp failed` | yes | — |
+
+**GDAL tries a dropped header read twice, whatever `GDAL_HTTP_MAX_RETRY` says** (0, 2 and 10 all
+gave two attempts), logs nothing, and reports the file as in no supported format. The classifier
+reads "not recognized" as `UNDECIDABLE`, correctly, so the write was retried; but a write's retry
+re-reads hundreds of files, so under this load each attempt met a fresh lost connection and three
+attempts were not enough.
+
+### The guard
+
+`stac._SourceReader.read` retries the one source in place, re-signing its URL and clearing what GDAL
+cached about it (which also undoes a cached size of 0), and raises the last failure unchanged, so
+every verdict is the one it had before. An attempt with another to follow does not record the
+loader's abort line (`loader_failures.retried_read`), so an object that reads on a retry is never
+blamed. Radar reads go through odc's own reader and are not covered.
+
+## What patience the imagery read path actually has — and the three options odc shadows
 
 Record, 2026-08-27, from a live S3 us-west-2 degradation. **This shipped no code.** The scope is far
 smaller than the investigation first claimed, and every closure of the remaining gap was worse than

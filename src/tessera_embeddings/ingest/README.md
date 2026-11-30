@@ -215,13 +215,17 @@ Earth Search's `sentinel-1-grd`, `sentinel-2-l1c` and `landsat-c2-l2` entries ar
 **have no caller**: radar comes from OPERA, and `ingest_s1_roi_sar` names the `cmr-asf` provider
 directly rather than taking it as a parameter.
 
-**Collection 1 is the default** (`DEFAULT_S2_COLLECTION`): one producer at one baseline, so its
-offset rule is settled for the whole collection. Earth Search has not yet reprocessed two periods
-into it: everything before about April 2019, and 2022 until about mid-December. A window touching
-either period reads the legacy collection instead, for the whole window
-(`stac.collection_for_window`, configured by `CollectionConfig.incomplete` and `fallback`).
-The coverage measurements and the reasoning are in
-[ADR 044](../../../context_docs/decisions/044-sentinel-2-reads-collection-1-where-it-is-complete.md).
+**Which catalogue and collection a window reads is chosen per calendar year.** A run names a
+source for chosen years in `IngestSettings.s2_sources`; other years read the default table,
+`S2_SOURCE_BY_PERIOD` in `config/providers.py`, and otherwise Earth Search's Collection 1
+(`DEFAULT_S2_SOURCE`), whose single producer settles its offset rule for the whole collection. The
+table sends 2015 to 2019, and 2022, to the legacy collection, because Earth Search has reprocessed
+only part of those years into Collection 1. Each mosaic records its source (`s2_source` in its
+`_manifest`) and a resume keeps it; one naming a different source is refused, so one store never mixes producers. The full order of
+precedence is in `stac.s2_source_for_window`; the coverage measurements are in
+[ADR 044](../../../context_docs/decisions/044-sentinel-2-reads-collection-1-where-it-is-complete.md)
+and the rules in
+[ADR 045](../../../context_docs/decisions/045-sentinel-2-sources-are-chosen-per-calendar-year.md).
 
 **In the legacy collection, ESA's own products reach us through Earth Search, not through a
 separate catalogue.** The `sentinel-2-l2a` collection there indexes both Element 84's reprocessed COGs and items whose
@@ -237,10 +241,20 @@ Each `CollectionConfig` records: collection ID, band list, native resolution, ti
 (for S2/Landsat property-based queries), and correction parameters. For OPERA RTC-S1 on
 CMR-STAC there is no tile ID property, so the query falls back to a WGS84 bbox.
 
-`PROVIDERS` also carries a `planetary-computer` entry. **Nothing has ever run against it** — it
-is a sketch of a future path rather than a supported one, and the Cambridge TESSERA team's report
-that Microsoft throttles heavy outbound traffic from Planetary Computer is why the OPERA RTC route
-was built instead. Treat it as unvalidated configuration.
+**Microsoft Planetary Computer's `sentinel-2-l2a` is readable but in no default row**: a run
+reads it only by naming it. It differs from Earth Search in three ways, each handled in one place:
+
+- **It names assets natively** (`B02`, `SCL`) and declares no pixel type. Each item is re-keyed to
+  this repository's band names as it arrives (`stac._rekey_assets`, from `CollectionConfig.asset_keys`)
+  and declared `uint16` (`scl` `uint8`) with nodata 0, after which it is handled like Earth Search's.
+- **Its files need a read token**, added to each URL at the moment of reading
+  ([docs/ingest/authentication.md](../../../docs/ingest/authentication.md#planetary-computer-read-tokens)).
+- **Its copies of one image share their file names**, so a failed read is matched to its item by
+  the whole object key (`loader_failures.href_key`).
+
+Its pixels agree with Collection 1's to about half a percent where both hold the same images,
+because the two hold different ESA processing runs
+([dev tests](../../../context_docs/ingest/planetary-computer-dev-tests.md)).
 
 ---
 ## Detailed Ingestion Process

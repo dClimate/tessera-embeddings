@@ -70,6 +70,7 @@ def wired(monkeypatch):
         return SimpleNamespace(finding=mod.SourceFinding.PRESENT, reason="test default", probes=1)
 
     monkeypatch.setattr(mod, "preflight_optical_source", fake_preflight)
+    monkeypatch.setattr(mod, "get_root_attr", lambda *a, **k: None)  # no mosaic recorded yet
 
     def fake_no_cluster_fill(**kwargs):
         rec["no_cluster_fills"].append(kwargs)
@@ -369,6 +370,19 @@ def test_inconclusive_preflight_passes_the_cell_through(wired, monkeypatch):
     result = _run(zones=["01N"])
     assert result["no_optical"] == []
     assert [c.zone for c in wired["seq_kwargs"]["cells"]] == ["01N"]
+
+
+def test_the_preflight_probes_the_source_a_resumed_mosaic_records(wired, monkeypatch):
+    """A resume reads its store's recorded source, so the preflight must probe that one."""
+    seen = []
+    monkeypatch.setattr(mod, "get_root_attr", lambda *a, **k: {"s2_source": ["earth-search", "sentinel-2-l2a"]})
+    monkeypatch.setattr(
+        mod,
+        "preflight_optical_source",
+        lambda zone, window, **k: seen.append(k["recorded"]) or _finding(mod.SourceFinding.PRESENT),
+    )
+    _run(zones=["01N"])
+    assert seen == [["earth-search", "sentinel-2-l2a"]]
 
 
 def test_every_cell_refused_means_no_cluster(wired, monkeypatch):

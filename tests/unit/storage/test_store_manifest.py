@@ -256,18 +256,20 @@ class TestIngestCodeIsPartOfMosaicIdentity:
         with pytest.raises(ConfigMismatchError, match="ingest_code_identity"):
             IngestManifest.from_roi_store(roi).validate_against(stored, "s3://in/mosaics/33N/2025/reflectance.zarr")
 
-    def test_a_store_that_records_no_ingest_code_cannot_be_resumed(self, tmp_path):
+    @pytest.mark.parametrize("field", ["ingest_code_identity", "s2_source"])
+    def test_a_store_that_records_no_build_policy_cannot_be_resumed(self, tmp_path, field):
         """Absent here is "cannot be shown compatible", not "nothing to contradict".
 
-        A mosaic written before this field existed carries no record of the code that
-        built it — and the ingest source demonstrably changes mid-campaign, which is why
-        the field was added at all. Letting it through protected every mosaic EXCEPT the
-        ones whose provenance is unknown, which are the only ones that needed it. The
-        refusal is cheap where it fires: a store being appended to is incomplete anyway.
+        A mosaic written before one of these fields existed carries no record of the code or
+        the Sentinel-2 source that built it, and both change mid-campaign, which is why the
+        fields were added at all. Letting it through protected every mosaic EXCEPT the ones
+        whose provenance is unknown. The refusal is cheap where it fires: a store being
+        appended to is incomplete anyway.
         """
-        legacy = {"manifest_type": "IngestManifest", "roi_manifest_hash": None}
-        with pytest.raises(ConfigMismatchError, match="ingest_code_identity"):
-            IngestManifest.from_roi_store(self._roi(tmp_path)).validate_against(legacy, "legacy.zarr")
+        current = IngestManifest.from_roi_store(self._roi(tmp_path), s2_source=("earth-search", "sentinel-2-l2a"))
+        legacy = {k: v for k, v in current.to_dict().items() if k != field}
+        with pytest.raises(ConfigMismatchError, match=field):
+            current.validate_against(legacy, "legacy.zarr")
 
 
 class TestS2OnlyPolicyIsPartOfEmbeddingIdentity:

@@ -5,13 +5,16 @@ corrections, and filters by existing dates. Supports multiple providers (Earth S
 Computer) and collections (Sentinel-2 L2A, Sentinel-1 GRD, Landsat).
 """
 
+import ctypes
 import datetime
 import logging
+import random
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import count
 from typing import Any, final
@@ -31,6 +34,7 @@ from tessera_embeddings.config import (
 )
 from tessera_embeddings.config.environment import configure_gdal_environment
 from tessera_embeddings.config.ingest import INGEST_CHUNKS, SOURCE_INDEX_VAR
+from tessera_embeddings.config.providers import DEFAULT_S2_SOURCE, S2_L2A_SOURCES, S2_SOURCE_BY_PERIOD, S2Source
 from tessera_embeddings.ingest._http import make_logging_retry, spawn_abandonable
 from tessera_embeddings.ingest.asset_locations import (
     Harmonisation,
@@ -56,7 +60,7 @@ from tessera_embeddings.ingest.solar_days import (
     normalize_to_solar_day,
     owned_items,
     resolve_grouping_longitude,
-    whole_window_range,
+    validated_window,
 )
 
 # =============================================================================
@@ -68,6 +72,7 @@ from tessera_embeddings.ingest.solar_days import (
 configure_gdal_environment()
 
 import odc.stac  # noqa: E402
+import rasterio._base  # noqa: E402
 from odc.loader import RasterBandMetadata, RasterLoadParams, RioDriver, RioReader, resolve_src_nodata  # noqa: E402
 
 # Private, and the only private odc imports here. `_resolve_driver` uses a driver's own `md_parser`
@@ -77,8 +82,11 @@ from odc.loader import RasterBandMetadata, RasterLoadParams, RioDriver, RioReade
 # test, which the source index must reproduce exactly (see `_SourceReader`).
 from odc.loader._reader import nodata_mask, resolve_dst_fill_value  # noqa: E402
 from odc.stac._mdtools import StacMDParser  # noqa: E402
+from rasterio.errors import RasterioError  # noqa: E402
 
 # Below the GDAL configuration because it reaches rasterio, through `auth`'s odc reader session.
+from tessera_embeddings.ingest.auth import sign_azure_href  # noqa: E402
+from tessera_embeddings.ingest.loader_failures import retried_read  # noqa: E402
 from tessera_embeddings.ingest.opera_query import burst_fusion_sort_key  # noqa: E402
 
 #: The dtype odc loads a band in when its metadata names none (``odc.loader.resolve_load_cfg``).
@@ -265,29 +273,48 @@ def _get_collection_config(
     return provider.collections[collection_alias]
 
 
-def collection_for_window(provider_name: str, collection_alias: str, start_date: str, end_date: str) -> str:
-    """The collection to read ``start_date``..``end_date`` from: the one asked for, or its fallback.
+def s2_source_for_window(
+    start_date: str,
+    end_date: str,
+    requested: tuple[str | None, str | None] = (None, None),
+    s2_sources: Mapping[int, S2Source] | None = None,
+    recorded: S2Source | None = None,
+) -> S2Source:
+    """The Sentinel-2 source to read ``start_date``..``end_date`` from, as ``(provider, collection)``.
 
-    A window touching any range the collection's config marks ``incomplete`` reads the fallback
-    for the WHOLE window, never a mix: one run keeps one producer, so its offset rule and its
-    duplicate handling hold end to end. Every entry point that queries for a window resolves it
-    here, so the optical preflight probes the collection the ingest will read.
+    The first of these that applies decides, for the WHOLE window, so one run keeps one producer
+    and its offset rule and duplicate handling hold end to end:
 
-    The test runs from the query's first UTC date, the day before the window, because an image
-    dated then can belong to the window's first solar day (``solar_days``). It ends on the
-    window's last day, not the query's. An image dated the UTC day AFTER its solar day exists only
-    in the far-western high Arctic, and only between late February and October. No incomplete
-    range starts in those months, so the trailing day never holds an image the window needs, and
-    testing it would send every window ending the day before a range to the fallback. A range
-    starting between March and October would break this; see ADR 044 before adding one.
+    1. ``requested``, a ``(provider, collection)`` named together, read as given (a control arm);
+    2. ``s2_sources``, the run's ``{year: source}`` choice, for a window touching one of its years;
+    3. ``recorded``, the source a mosaic store being resumed was built from, so a resume keeps its
+       producer even after the default table changes;
+    4. the first row of :data:`~tessera_embeddings.config.providers.S2_SOURCE_BY_PERIOD` holding
+       any of the window's days, else :data:`~tessera_embeddings.config.providers.DEFAULT_S2_SOURCE`.
+
+    Every entry point that queries for a window resolves it here, so the optical preflight probes
+    the source the ingest will read, a resumed mosaic's recorded one included.
+
+    The window's own days are tested, not the padding day the catalogue query adds either side
+    (``solar_days``). The leading one is the last day of the previous year when the window starts
+    a year, and every source in the default table holds the last day of the year before its row.
+    The trailing one can hold an image of the window's last solar day only in the far-western high
+    Arctic between late February and October, so never on 1 January. Both are measured in ADR 044.
     """
-    config = _get_collection_config(provider_name, collection_alias)
-    window = whole_window_range(start_date, end_date)
-    start, end = window.query_start, window.own_end
-    if config.fallback is None or not any(start <= last and end >= first for first, last in config.incomplete):
-        return collection_alias
-    logger.info("%s is incomplete within %s..%s; reading %s instead", collection_alias, start, end, config.fallback)
-    return config.fallback
+    provider, collection = requested
+    if (provider is None) != (collection is None):
+        raise ValueError(f"Name both a provider and a collection, or neither: got {provider!r} and {collection!r}")
+    start, end = (day.isoformat() for day in validated_window(start_date, end_date))
+    rows = [(f"{year}-01-01", f"{year}-12-31", tuple(src)) for year, src in sorted((s2_sources or {}).items())]
+    if recorded is not None:
+        rows.append((start, end, tuple(recorded)))
+    rows += S2_SOURCE_BY_PERIOD
+    source = (provider, collection) if provider is not None and collection is not None else None
+    source = source or next((src for first, last, src in rows if start <= last and end >= first), DEFAULT_S2_SOURCE)
+    if source not in S2_L2A_SOURCES:
+        raise ValueError(f"{source[0]!r}/{source[1]!r} is not a Sentinel-2 L2A source")
+    logger.info("Sentinel-2 for %s..%s reads %s/%s", start, end, *source)
+    return source
 
 
 def split_antimeridian_bbox(
@@ -440,11 +467,11 @@ def extract_baselines(items: list[Any]) -> dict[str, int]:
 def selection_read_keys(config: CollectionConfig, extra_bands: "list[str] | None" = None) -> tuple[str, ...]:
     """The asset set duplicate selection may judge readability and locality over.
 
-    Empty where the collection's configured names are not its asset keys: Planetary Computer serves
-    the same bands as ``B02`` and ``SCL`` and relies on the loader's alias table, so looking those
-    names up directly reports every copy incomplete and remote — worse than not asking, because an
-    actually asset-incomplete copy could then win on the terms that remain. An empty set ties both
-    terms, so they decide nothing.
+    Empty where the collection's configured names are not its asset keys (a collection served
+    under native keys such as ``B02`` and ``SCL`` and not re-keyed by ``asset_keys``). Looking
+    those names up directly reports every copy incomplete and remote, which is worse than not
+    asking: an actually asset-incomplete copy could then win on the terms that remain. An empty set
+    ties both terms, so they decide nothing.
     """
     if not config.band_names_are_asset_keys:
         return ()
@@ -624,8 +651,6 @@ def _load_from_stac(
         # Kept exactly where the collection names a fusion order (`_FUSION_SORT_KEYS`), since the
         # fuser keeps the first valid source; elsewhere odc's `(time, id)` order makes the result a
         # function of the items, not of the provider's order.
-        # TODO: Planetary Computer's `sentinel-2-l2a` names none, so `id` rather than cloud cover
-        # decides its overlaps. Naming `"clearest_scene"` there fixes it; unexercised, so not made.
         "preserve_original_order": collection_config.fusion_order is not None,
     }
 
@@ -691,56 +716,6 @@ def correct_boa_dn(pixels: np.ndarray, offset: int) -> np.ndarray:
     # OverflowError under numpy 2.
     shifted = pixels.astype(np.int32) + offset
     return np.clip(shifted, _MIN_VALID_REFLECTANCE, None).astype(pixels.dtype)
-
-
-def _reflectance_asset_keys(items: list[Any], collection_config: CollectionConfig) -> frozenset[str]:
-    """The ASSET KEYS serving this collection's reflectance bands, through odc's alias table.
-
-    Not the configured band names, and the difference decides whether the correction fires at all.
-    Earth Search names its assets after the bands (``blue``), so the two coincide; Planetary
-    Computer serves ``blue`` as an asset called ``B02`` and relies on odc resolving the
-    ``eo:bands`` common name. Deciding the offset against configured names would match none of
-    that provider's assets and correct nothing, silently — hence odc's own resolution rather than
-    a mapping maintained here.
-
-    Resolved from ONE item rather than all of them: the assumption that assets of one name share a
-    structure across a collection is odc's own, the same one the load relies on, and a per-item
-    resolution would pay a full parse twice over.
-
-    ``scl`` is excluded by construction — only ``collection_config.bands`` is resolved — because it
-    is categorical and never corrected, though it is read and counts for locality.
-
-    Falls back to the configured band names when odc's resolution yields nothing, which is correct
-    wherever ``band_names_are_asset_keys`` is set. Where that flag is NOT set the fallback is known
-    to be wrong, so the caller refuses instead of correcting nothing — see :func:`load_stac_items`.
-
-    Returns:
-        The resolved asset keys, or an empty set when nothing could be resolved.
-    """
-    for item in items:
-        try:
-            metadata = odc.stac.extract_collection_metadata(item)
-        except Exception as exc:
-            # Deliberately broad: a best-effort read of a third party's metadata, where every
-            # failure has the same answer — try the next item, then fall back. A narrower list
-            # would turn one unforeseen shape into a failed ingest.
-            logger.debug("Could not read collection metadata from %s: %s", getattr(item, "id", "?"), exc)
-            continue
-        resolved: set[str] = set()
-        for band in collection_config.bands:
-            try:
-                asset_name, _ = metadata.band_key(band)
-            except ValueError:
-                # A band the items do not carry. Not fatal: `odc.stac.load` resolves the same
-                # names and raises "No such band/alias" for an asset-incomplete item, which
-                # `s2_roi` recovers from by stepping down to another copy. Refusing here would
-                # pre-empt that recovery with an error it does not know.
-                logger.debug("Band %r resolves to no asset on %s", band, getattr(item, "id", "?"))
-                continue
-            resolved.add(asset_name)
-        if resolved:
-            return frozenset(resolved)
-    return frozenset()
 
 
 #: Key under which the per-source offset rides on ``RasterSource.driver_data``.
@@ -842,10 +817,8 @@ class BoaOffsetParser(SourceParser):
 
         Args:
             cfg: odc's conversion config, passed through to :class:`StacMDParser`.
-            reflectance_assets: the ASSET KEYS of the reflectance bands, already resolved through
-                odc's alias table — not the configured band names, since Planetary Computer serves
-                ``blue`` as an asset called ``B02`` and a set of configured names would match none
-                of its assets.
+            reflectance_assets: the asset keys of the reflectance bands, which are the configured
+                band names for every corrected collection.
             threshold: baselines at or above this carry the offset.
             offset: the value to add, negative for a correction.
             known_harmonisation: the producer for every source, where the collection settles it.
@@ -903,6 +876,21 @@ class BoaOffsetParser(SourceParser):
         return {_OFFSET_KEY: self._offset if decision is OffsetDecision.OWED else 0}
 
 
+#: Tries per source read, with jittered waits of about 1, 2 and 4 s between them.
+_SOURCE_READ_TRIES = 4
+
+
+def _forget_cached_object(uri: str) -> None:
+    """Drop what GDAL cached about the remote object ``uri``, so the next open asks the server again.
+
+    A failed open can leave the object's size cached as zero, and every later open of it in this
+    process then reports an unrecognised format without a request. Called through the GDAL that
+    rasterio links, as :mod:`tessera_embeddings.ingest.loader_failures` does.
+    """
+    if uri.startswith(("http://", "https://")):
+        ctypes.CDLL(rasterio._base.__file__).VSICurlPartialClearCache(f"/vsicurl/{uri}".encode())
+
+
 class _SourceReader(RioReader):
     """One source's reader, doing to its pixels what the parser stamped on the source.
 
@@ -921,7 +909,50 @@ class _SourceReader(RioReader):
         dst: np.ndarray | None = None,
         selection: Any = None,  # noqa: ANN401 — odc's ReaderSubsetSelection
     ) -> tuple[tuple[slice, slice], np.ndarray]:
-        """Read this source, then correct or pack it, before anything fuses it with another."""
+        """Read this source, then correct or pack it, before anything fuses it with another.
+
+        Signed here, at the read, not when the source is opened: the loader opens every source of
+        a layer and then reads them one after another, so a URL signed at open could outlive its
+        token before its turn. Nothing but this read ever sees the signed URL.
+
+        Tried up to :data:`_SOURCE_READ_TRIES` times, because under load a read fails in transit
+        far more often than its object is bad, and GDAL does not retry every such failure itself:
+        a connection lost while it reads a file's header is reported as the file being in no
+        supported format, and logged nowhere. Retried here, one failure costs this source a few
+        seconds; raised, it costs a retry of the whole write, every source of every date in it.
+        Each retry re-signs the URL and clears what GDAL cached about the object. The last failure
+        is raised unchanged, so every verdict on it is the one it had before. See
+        ``context_docs/ingest/source-read-failures.md``, Cause 13.
+        """
+        for attempt in range(1, _SOURCE_READ_TRIES + 1):
+            self._src = replace(self._src, uri=sign_azure_href(self._src.uri))
+            last = attempt == _SOURCE_READ_TRIES
+            try:
+                with nullcontext() if last else retried_read():
+                    return self._read_once(cfg, dst_geobox, dst=dst, selection=selection)
+            except RasterioError:
+                if last:
+                    raise
+                _forget_cached_object(self._src.uri)
+                logger.warning(
+                    "Source read failed (try %d of %d), retrying: %s",
+                    attempt,
+                    _SOURCE_READ_TRIES,
+                    self._src.uri.split("?")[0],
+                    exc_info=True,
+                )
+                time.sleep(random.uniform(0.5, 1.5) * 2 ** (attempt - 1))
+        raise AssertionError("unreachable: the last try returns or raises")
+
+    def _read_once(
+        self,
+        cfg: Any,  # noqa: ANN401 — odc's RasterLoadParams
+        dst_geobox: Any,  # noqa: ANN401 — odc.geo GeoBox
+        *,
+        dst: np.ndarray | None,
+        selection: Any,  # noqa: ANN401 — odc's ReaderSubsetSelection
+    ) -> tuple[tuple[slice, slice], np.ndarray]:
+        """One read of this source, corrected or packed."""
         driver_data = self._src.driver_data if isinstance(self._src.driver_data, dict) else {}
         if (position := driver_data.get(_POSITION_KEY)) is not None:
             return self._read_packed(cfg, dst_geobox, selection, position, driver_data[_NATIVE_KEY])
@@ -1010,6 +1041,28 @@ def _requested_assets(collection_config: CollectionConfig, extra_bands: "list[st
     duplicate copy on that broader set penalises it for lacking an asset the load never reads.
     """
     return (*collection_config.bands, *(b for b in (extra_bands or ()) if b not in collection_config.bands))
+
+
+def _rekey_assets(item: dict[str, Any], config: CollectionConfig) -> dict[str, Any]:
+    """The item with its assets keyed by this repository's band names, as Earth Search keys them.
+
+    For a catalogue serving the bands under its own keys (``config.asset_keys``), so that pruning,
+    duplicate selection, the offset decision, provenance and the loader all see one item shape
+    whichever catalogue answered. Assets outside the mapping are dropped here, as pruning would
+    drop them. Each kept asset also gets the ``raster:bands`` entry Earth Search's carry: Planetary
+    Computer's carry none, and without it the loader reads every band as ``float32`` with no
+    nodata, so the zero fill outside a granule's swath would count as data and overwrite a
+    neighbouring granule's pixels.
+    """
+    if not config.asset_keys:
+        return item
+    assets = item.get("assets") or {}
+    renamed = {
+        ours: {**assets[theirs], "raster:bands": [{"data_type": "uint8" if ours == "scl" else "uint16", "nodata": 0}]}
+        for ours, theirs in config.asset_keys.items()
+        if theirs in assets
+    }
+    return {**item, "assets": renamed}
 
 
 def _prune_item_dict(item: dict[str, Any], keep_assets: frozenset[str]) -> dict[str, Any]:
@@ -1353,7 +1406,7 @@ def _walk_query_window(
             # assembly step, and defaulting it would collapse EVERY such item into one entry.
             if raw.get("id") is None:
                 raise ValueError(f"STAC item without an 'id' from {provider.catalog_url} — cannot dedupe it")
-            node.items.append(Item.from_dict(_prune_item_dict(raw, keep_assets)))
+            node.items.append(Item.from_dict(_prune_item_dict(_rekey_assets(raw, collection_config), keep_assets)))
         # Sized off the first page's match count, so a window too deep to walk is
         # re-cut before any deep cursor is requested rather than after one is refused.
         if page_no == 1 and (shorter := split_query_window(win_start, win_end, _parts_for_depth(page))):
@@ -1783,33 +1836,14 @@ def load_stac_items(
     # so no pixel is both corrected and uncorrected and a day mixing producers need not be
     # refused.
     parser: SourceParser | None = None if index_asset is None else SourceParser({}, index_asset)
-    reflectance_assets: frozenset[str] = frozenset()
     if collection_config.requires_baseline_correction:
-        reflectance_assets = _reflectance_asset_keys(items, collection_config)
-        if not reflectance_assets:
-            # Fall back to the configured band names rather than refusing. If these names really
-            # cannot be resolved, `odc.stac.load` fails on the SAME resolution a moment later with
-            # "No such band/alias" — a `ValueError` that `s2_roi` recognises as an
-            # asset-incomplete item and recovers from by stepping down to another copy. Raising
-            # here would replace that recoverable error with a refusal nothing retries, so one
-            # unreadable item would abort a leg that survives it today.
-            #
-            # Silent inertness is guarded from the other end instead: `driver_data` REFUSES a
-            # source it cannot classify rather than exempting it, and the count below says how
-            # many sources were actually decided.
-            reflectance_assets = frozenset(collection_config.bands)
-            logger.warning(
-                "Could not resolve which assets carry the reflectance bands for %s; falling back to "
-                "the configured band names %s. If those are not this collection's asset keys the "
-                "load will fail on the same resolution and report which band is missing.",
-                collection,
-                sorted(reflectance_assets),
-            )
+        # Every collection corrected keys its assets by band name (``asset_keys`` re-keys the one
+        # that does not), so the configured bands are the asset keys the offset applies to.
         parser = BoaOffsetParser(
             # `{}` and not `None`: odc's own resolver substitutes an empty dict for an absent
             # config, and `MDParseConfig.from_dict` does a containment test on it.
             {},
-            reflectance_assets,
+            frozenset(collection_config.bands),
             collection_config.baseline_threshold,  # ty: ignore[invalid-argument-type]
             collection_config.baseline_offset,
             collection_harmonisation(collection_config),
@@ -1838,13 +1872,11 @@ def load_stac_items(
         # an unresolvable band name fails the load.
         logger.warning(
             "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
-            "of these items are ESA originals at baseline >= %s their pixels are still %d too high. "
-            "Reflectance assets were resolved as %s.",
+            "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
             collection,
             len(items),
             collection_config.baseline_threshold,
             abs(collection_config.baseline_offset),
-            sorted(reflectance_assets),
         )
     elif isinstance(parser, BoaOffsetParser):
         logger.info(
