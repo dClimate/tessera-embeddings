@@ -1,12 +1,7 @@
 """Credentials for imagery that needs them: NASA Earthdata Login for OPERA, and Planetary Computer
-read tokens for Sentinel-2 on Azure.
+read tokens for Sentinel-2 on Azure (:func:`sign_azure_href`; docs/ingest/authentication.md).
 
-Planetary Computer refuses an unsigned read. Its token is free, anonymous and short-lived (about 45
-minutes), so it is appended to each URL at the moment of reading (:func:`sign_azure_href`), never
-when the item is queried: an ingest outlives many tokens. The token service throttles each public
-address, and a fleet's workers all leave through one NAT address, so a fleet shares one token.
-
-NASA Earthdata Login (EDL) authentication for ASF-hosted OPERA data has two access modes for OPERA RTC-S1 data on ASF:
+OPERA RTC-S1 data on ASF has two access modes:
 
 1. **S3 direct access** (preferred): temporary STS credentials from ASF's cumulus endpoint enable
    in-region S3 reads from us-west-2. One HTTP call per task (~0.5 s) replaces hundreds of

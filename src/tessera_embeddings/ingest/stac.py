@@ -467,10 +467,10 @@ def selection_read_keys(config: CollectionConfig, extra_bands: "list[str] | None
     """The asset set duplicate selection may judge readability and locality over.
 
     Empty where the collection's configured names are not its asset keys (a collection served
-    under native keys such as ``B02`` and ``SCL`` and not re-keyed by ``asset_keys``), because
-    looking those names up directly reports every copy incomplete and remote — worse than not asking, because an
-    actually asset-incomplete copy could then win on the terms that remain. An empty set ties both
-    terms, so they decide nothing.
+    under native keys such as ``B02`` and ``SCL`` and not re-keyed by ``asset_keys``). Looking
+    those names up directly reports every copy incomplete and remote, which is worse than not
+    asking: an actually asset-incomplete copy could then win on the terms that remain. An empty set
+    ties both terms, so they decide nothing.
     """
     if not config.band_names_are_asset_keys:
         return ()

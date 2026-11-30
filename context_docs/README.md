@@ -86,7 +86,7 @@ context_docs/
 │   │                                              limits it now — the graph budget, the catalogue
 │   │                                              budget, live-tile cropping, region writes
 │   ├── planetary-computer-dev-tests.md         Sentinel-2 from Planetary Computer on dev: pixels
-│   │                                              agree, 3.7–4.6× slower, NAT and token limits
+│   │                                              agree, 3.5× slower, ~1.3 GB/s per address, costs
 │   ├── source-read-failures.md                 thirteen ways a source read fails, the guard each
 │   │                                              earned, and the retry budget they share
 │   ├── solar-day-fusion-order.md               which scene or burst wins a contested pixel, and

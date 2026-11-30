@@ -15,6 +15,7 @@ Three layers, tested separately because they fail separately:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import pickle
 import time
@@ -527,7 +528,13 @@ class TestASourceReadIsRetried:
         item.properties["_bucket"] = _RAW_BUCKET
         path = Path(item.assets["blue"].href)
         hidden = path.rename(path.with_suffix(".gone"))
-        monkeypatch.setattr(time, "sleep", lambda _s: returns and hidden.exists() and hidden.rename(path))
+
+        def restore(_seconds: float) -> None:
+            if returns:
+                with contextlib.suppress(FileNotFoundError):  # several reading threads wait at once
+                    hidden.rename(path)
+
+        monkeypatch.setattr(time, "sleep", restore)
         loader_failures.install_capture()
         loader_failures.drain_local()
         return item
