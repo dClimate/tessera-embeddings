@@ -366,9 +366,9 @@ def test_a_token_that_expires_during_a_failed_refresh_is_not_used(
 ) -> None:
     failing = token_service(5, fail=True)
     failing.delay = 0.3
-    expiry = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=0.1)
+    expiry = time.time() + 0.1
     auth._sas_tokens[_KEY] = ("sig=old", expiry, expiry - auth._SAS_REFRESH_MARGIN)
-    auth._sas_records[_KEY] = {"token": "sig=old", "expiry": expiry.isoformat()}
+    auth._sas_records[_KEY] = {"token": "sig=old", "expiry": expiry}
     with pytest.raises(requests.ConnectionError):
         auth.sign_azure_href(_BLOB)
     assert failing.patient == [False]
