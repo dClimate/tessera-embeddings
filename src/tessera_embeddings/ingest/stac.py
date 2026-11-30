@@ -276,8 +276,7 @@ def _get_collection_config(
 def s2_source_for_window(
     start_date: str,
     end_date: str,
-    provider: str | None = None,
-    collection: str | None = None,
+    requested: tuple[str | None, str | None] = (None, None),
     s2_sources: Mapping[int, S2Source] | None = None,
     recorded: S2Source | None = None,
 ) -> S2Source:
@@ -286,7 +285,7 @@ def s2_source_for_window(
     The first of these that applies decides, for the WHOLE window, so one run keeps one producer
     and its offset rule and duplicate handling hold end to end:
 
-    1. a ``provider`` and ``collection`` given together, read as given (a control arm);
+    1. ``requested``, a ``(provider, collection)`` named together, read as given (a control arm);
     2. ``s2_sources``, the run's ``{year: source}`` choice, for a window touching one of its years;
     3. ``recorded``, the source a mosaic store being resumed was built from, so a resume keeps its
        producer even after the default table changes;
@@ -302,6 +301,7 @@ def s2_source_for_window(
     The trailing one can hold an image of the window's last solar day only in the far-western high
     Arctic between late February and October, so never on 1 January. Both are measured in ADR 044.
     """
+    provider, collection = requested
     if (provider is None) != (collection is None):
         raise ValueError(f"Name both a provider and a collection, or neither: got {provider!r} and {collection!r}")
     start, end = (day.isoformat() for day in validated_window(start_date, end_date))

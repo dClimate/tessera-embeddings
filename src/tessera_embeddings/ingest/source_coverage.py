@@ -236,7 +236,7 @@ def preflight_optical_source(
         blocks.sort(key=lambda entry: entry[1], reverse=True)
         if probe is None:
             probe = _make_default_probe(
-                *s2_source_for_window(*window.to_date_range(), provider, collection, s2_sources)
+                *s2_source_for_window(*window.to_date_range(), (provider, collection), s2_sources)
             )
     except Exception as exc:
         log.warning("Optical preflight for %s could not be set up — passing the cell through", zone, exc_info=True)

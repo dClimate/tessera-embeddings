@@ -443,7 +443,7 @@ def ingest_s2_roi_reflectance(
     # threshold would skip the dates the old one admitted and append new ones under the new rule.
     # Validated on every write, so the refusal lands before the resumed run commits a date.
     recorded = (get_root_attr(reflectance_store, "_manifest", s3_region=s3_region) or {}).get("s2_source")
-    provider, collection = s2_source_for_window(start_date, end_date, provider, collection, s2_sources, recorded)
+    provider, collection = s2_source_for_window(start_date, end_date, (provider, collection), s2_sources, recorded)
     ingest_manifest = IngestManifest.from_roi_store(
         roi_zarr_path,
         min_valid_coverage=min_valid_coverage,
