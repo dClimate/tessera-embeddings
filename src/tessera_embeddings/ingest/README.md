@@ -221,7 +221,7 @@ source for chosen years in `IngestSettings.s2_sources`; other years read the def
 (`DEFAULT_S2_SOURCE`), whose single producer settles its offset rule for the whole collection. The
 table sends 2015 to 2019, and 2022, to the legacy collection, because Earth Search has reprocessed
 only part of those years into Collection 1. Each mosaic records its source (`s2_source` in its
-`_manifest`) and a resume keeps it, so one store never mixes producers. The full order of
+`_manifest`) and a resume keeps it; one naming a different source is refused, so one store never mixes producers. The full order of
 precedence is in `stac.s2_source_for_window`; the coverage measurements are in
 [ADR 044](../../../context_docs/decisions/044-sentinel-2-reads-collection-1-where-it-is-complete.md)
 and the rules in

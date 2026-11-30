@@ -212,7 +212,7 @@ def test_dispatches_and_marks_on_success(wired, monkeypatch):
         "s3://in/mosaics/33N/2025/reflectance.zarr",
         "s3://in/mosaics/33N/2025/sar_ascending.zarr",
     ]
-    assert wired["manifests_checked"] == wired["markers_written"]  # each store checked before marking
+    assert wired["manifests_checked"] == wired["markers_written"]  # each marked store was checked
 
 
 def test_perf_report_uri_scoped_by_cell_then_child(wired, monkeypatch):

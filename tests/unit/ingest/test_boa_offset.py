@@ -143,9 +143,8 @@ def _item(
     hrefs: dict[str, str],
     baseline: str | None = "05.00",
     tile: str = "MGRS-33TWM",
-    eo_names: dict[str, str] | None = None,
 ) -> pystac.Item:
-    """A minimal S2-shaped item. ``eo_names`` gives an asset a common name, as Planetary Computer does."""
+    """A minimal S2-shaped item."""
     props: dict[str, Any] = {"grid:code": tile, "s2:sequence": "0", "datetime": "2017-11-16T12:00:00Z"}
     if baseline is not None:
         props["s2:processing_baseline"] = baseline
@@ -160,8 +159,6 @@ def _item(
     )
     for key, href in hrefs.items():
         extra: dict[str, Any] = {"raster:bands": [{"nodata": 0, "data_type": "uint16"}]}
-        if eo_names and key in eo_names:
-            extra["eo:bands"] = [{"name": key, "common_name": eo_names[key]}]
         item.add_asset(key, pystac.Asset(href=href, media_type=pystac.MediaType.COG, extra_fields=extra))
     return item
 
