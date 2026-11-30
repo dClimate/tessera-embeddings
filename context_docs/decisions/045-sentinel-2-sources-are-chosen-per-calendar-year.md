@@ -68,7 +68,8 @@ Four things now need more than that mechanism gives:
   neither.
 - Reading 2017, 2018 or 2026 from Planetary Computer needs no code change once that catalogue is
   readable and tested: a run names it in `s2_sources`, or a row makes it the default.
-- A mosaic written before this change records no source; a resume of it reads the default, as
-  before.
+- A Sentinel-2 mosaic written before this change records no source, so it cannot be resumed, even
+  with `allow_ingest_code_mismatch`: nothing shows it was read from the source a resume would
+  read. It is rebuilt.
 - The ingest code identity changes with this code, so an existing store resumes under it only with
   `allow_ingest_code_mismatch`, as with ADR 044.
