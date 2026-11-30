@@ -215,24 +215,14 @@ Earth Search's `sentinel-1-grd`, `sentinel-2-l1c` and `landsat-c2-l2` entries ar
 **have no caller**: radar comes from OPERA, and `ingest_s1_roi_sar` names the `cmr-asf` provider
 directly rather than taking it as a parameter.
 
-**Which catalogue and collection a window reads is chosen per calendar year**, by
-`stac.s2_source_for_window`, which takes the first of these that applies, for the whole window:
-
-1. a `provider` and `collection` named together, read as given (how a control arm reads a source of
-   its choosing);
-2. the run's own `{year: [provider, collection]}` choice, `IngestSettings.s2_sources` (or the S2
-   flow's `s2_sources` parameter), for a window touching one of its years;
-3. the source the mosaic store being resumed records, so a resume keeps its producer;
-4. the default table, `S2_SOURCE_BY_PERIOD` in `config/providers.py`, of whole calendar years, and
-   for a window touching none of its rows `DEFAULT_S2_SOURCE`, Earth Search's Collection 1, which
-   has one producer at one baseline, so its offset rule is settled for the whole collection.
-
-The default table sends 2015 to 2019, and 2022, to the legacy collection, because Earth Search has
-reprocessed only part of those years into Collection 1. Every window inside one calendar year reads
-the same source (a window spanning two years reads one source for both). Each Sentinel-2 mosaic
-records its source in its `_manifest` (`s2_source`), so a resume that names a different source for
-a year already begun is refused rather than mixing two producers in one store. The coverage
-measurements are in
+**Which catalogue and collection a window reads is chosen per calendar year.** A run names a
+source for chosen years in `IngestSettings.s2_sources`; other years read the default table,
+`S2_SOURCE_BY_PERIOD` in `config/providers.py`, and otherwise Earth Search's Collection 1
+(`DEFAULT_S2_SOURCE`), whose single producer settles its offset rule for the whole collection. The
+table sends 2015 to 2019, and 2022, to the legacy collection, because Earth Search has reprocessed
+only part of those years into Collection 1. Each mosaic records its source (`s2_source` in its
+`_manifest`) and a resume keeps it, so one store never mixes producers. The full order of
+precedence is in `stac.s2_source_for_window`; the coverage measurements are in
 [ADR 044](../../../context_docs/decisions/044-sentinel-2-reads-collection-1-where-it-is-complete.md)
 and the rules in
 [ADR 045](../../../context_docs/decisions/045-sentinel-2-sources-are-chosen-per-calendar-year.md).
@@ -251,25 +241,20 @@ Each `CollectionConfig` records: collection ID, band list, native resolution, ti
 (for S2/Landsat property-based queries), and correction parameters. For OPERA RTC-S1 on
 CMR-STAC there is no tile ID property, so the query falls back to a WGS84 bbox.
 
-**Microsoft Planetary Computer's `sentinel-2-l2a` is readable but not yet in the table.** It is
-read only when a caller names `provider="planetary-computer"` and `collection="sentinel-2-l2a"`,
-while its coverage and its speed at scale are tested. It differs from Earth Search in three ways,
-each handled at one place so that nothing else has to know which catalogue answered:
+**Microsoft Planetary Computer's `sentinel-2-l2a` is readable but in no default row**: a run
+reads it only by naming it. It differs from Earth Search in three ways, each handled in one place:
 
-- **It names assets natively** (`B02`, `SCL`) and declares no pixel type. The query layer re-keys
-  each item to this repository's band names as it arrives (`stac._rekey_assets`, driven by
-  `CollectionConfig.asset_keys`) and declares the bands `uint16`, and `scl` `uint8`, with nodata 0.
-  Without that the loader would read floats with no nodata, and a granule's empty area outside its
-  swath would overwrite its neighbour's pixels.
-- **Its files need a read token.** `stac._SourceReader` signs each Azure URL just before reading it
+- **It names assets natively** (`B02`, `SCL`) and declares no pixel type. Each item is re-keyed to
+  this repository's band names as it arrives (`stac._rekey_assets`, from `CollectionConfig.asset_keys`)
+  and declared `uint16` (`scl` `uint8`) with nodata 0, after which it is handled like Earth Search's.
+- **Its files need a read token**, added to each URL at the moment of reading
   ([docs/ingest/authentication.md](../../../docs/ingest/authentication.md#planetary-computer-read-tokens)).
 - **Its copies of one image share their file names**, so a failed read is matched to its item by
-  the whole object key (`loader_failures.href_key`), not the last two path segments.
+  the whole object key (`loader_failures.href_key`).
 
-Its pixels keep the reflectance offset from baseline 04.00, so the collection settles as
-unharmonised and the offset is removed per item by baseline. For 2023 it serves the same images as
-Collection 1, but from different ESA processing runs (and ESA's 2024 reprocessing for some dates),
-so the two agree to about half a percent rather than exactly.
+Its pixels agree with Collection 1's to about half a percent where both hold the same images,
+because the two hold different ESA processing runs
+([dev tests](../../../context_docs/ingest/planetary-computer-dev-tests.md)).
 
 ---
 ## Detailed Ingestion Process
