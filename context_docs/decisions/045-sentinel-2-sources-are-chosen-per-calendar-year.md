@@ -30,8 +30,8 @@ Four things now need more than that mechanism gives:
 
 1. **A run chooses each year's source; a table in code is the default.** A run passes
    `IngestSettings.s2_sources`, `{year: [provider, collection]}`, which every campaign flow carries
-   to the zone-year ingest and the optical preflight; unknown names are refused when the settings
-   are built, before any fleet starts. Years it does not name read `S2_SOURCE_BY_PERIOD` in
+   to the zone-year ingest and the optical preflight. A pair that is not a Sentinel-2 L2A collection
+   (`S2_L2A_SOURCES`) is refused when the settings are built, before any fleet starts. Years it does not name read `S2_SOURCE_BY_PERIOD` in
    `config/providers.py`: `(first day, last day, (provider, collection))` rows, first match wins,
    and `DEFAULT_S2_SOURCE`, Earth Search's Collection 1, where no row applies.
    `CollectionConfig.incomplete` and `fallback` are removed.

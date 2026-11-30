@@ -13,7 +13,15 @@ def test_sources_from_json_parameters_are_read_per_year() -> None:
     assert settings.s2_sources == {2017: ("planetary-computer", "sentinel-2-l2a")}
 
 
-@pytest.mark.parametrize("source", [["nowhere", "sentinel-2-l2a"], ["earth-search", "sentinel-2-c9"]])
-def test_an_unknown_source_is_refused_at_run_start(source: list[str]) -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        ["nowhere", "sentinel-2-l2a"],
+        ["earth-search", "sentinel-2-c9"],
+        ["planetary-computer", "landsat-c2-l2"],  # registered, but not Sentinel-2
+        ["earth-search", "sentinel-2-l1c"],  # Sentinel-2, but no scene classification
+    ],
+)
+def test_a_source_that_is_not_sentinel_2_l2a_is_refused_at_run_start(source: list[str]) -> None:
     with pytest.raises(ValidationError, match="s2_sources\\[2017\\]"):
         IngestSettings(s2_sources={2017: source})

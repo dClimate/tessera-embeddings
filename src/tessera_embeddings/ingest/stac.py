@@ -34,7 +34,7 @@ from tessera_embeddings.config import (
 )
 from tessera_embeddings.config.environment import configure_gdal_environment
 from tessera_embeddings.config.ingest import INGEST_CHUNKS, SOURCE_INDEX_VAR
-from tessera_embeddings.config.providers import DEFAULT_S2_SOURCE, S2_SOURCE_BY_PERIOD, S2Source
+from tessera_embeddings.config.providers import DEFAULT_S2_SOURCE, S2_L2A_SOURCES, S2_SOURCE_BY_PERIOD, S2Source
 from tessera_embeddings.ingest._http import make_logging_retry, spawn_abandonable
 from tessera_embeddings.ingest.asset_locations import (
     Harmonisation,
@@ -311,7 +311,8 @@ def s2_source_for_window(
     rows += S2_SOURCE_BY_PERIOD
     source = (provider, collection) if provider is not None and collection is not None else None
     source = source or next((src for first, last, src in rows if start <= last and end >= first), DEFAULT_S2_SOURCE)
-    _get_collection_config(*source)
+    if source not in S2_L2A_SOURCES:
+        raise ValueError(f"{source[0]!r}/{source[1]!r} is not a Sentinel-2 L2A source")
     logger.info("Sentinel-2 for %s..%s reads %s/%s", start, end, *source)
     return source
 

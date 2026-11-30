@@ -257,3 +257,13 @@ PROVIDERS: dict[str, STACProvider] = {
         },
     ),
 }
+
+#: Every source a Sentinel-2 window may read: each collection with the Sentinel-2 L2A bands and SCL,
+#: derived so a new one is included by configuring it. The run's ``s2_sources`` and a
+#: requested source are both held to it (``IngestSettings``, ``stac.s2_source_for_window``).
+S2_L2A_SOURCES: frozenset[S2Source] = frozenset(
+    (provider, alias)
+    for provider, catalogue in PROVIDERS.items()
+    for alias, config in catalogue.collections.items()
+    if config.bands == S2_L2A_BANDS and config.has_scl
+)

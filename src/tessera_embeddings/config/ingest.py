@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, model_validator
 from zarr.codecs import BloscCodec
 
 from tessera_embeddings.config.code_identity import source_identity
-from tessera_embeddings.config.providers import PROVIDERS
+from tessera_embeddings.config.providers import S2_L2A_SOURCES
 
 #: Source whose change alters which dates and pixels a MOSAIC holds.
 #:
@@ -321,10 +321,10 @@ class IngestSettings(BaseModel):
 
     @model_validator(mode="after")
     def _s2_sources_known(self) -> IngestSettings:
-        """Refuse an unknown Sentinel-2 source at run start, before any fleet is launched for it."""
+        """Refuse a source that is not Sentinel-2 L2A at run start, before any fleet is launched for it."""
         for year, (provider, collection) in (self.s2_sources or {}).items():
-            if collection not in getattr(PROVIDERS.get(provider), "collections", {}):
-                raise ValueError(f"s2_sources[{year}]: no collection {collection!r} for provider {provider!r}")
+            if (provider, collection) not in S2_L2A_SOURCES:
+                raise ValueError(f"s2_sources[{year}]: {provider!r}/{collection!r} is not a Sentinel-2 L2A source")
         return self
 
     def floor_for(self, derived_max: int) -> int:

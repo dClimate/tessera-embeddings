@@ -185,9 +185,16 @@ class TestProviderConfiguration:
     def test_s2_source_for_window_precedence(self, window, requested, run_years, recorded, expected):
         assert s2_source_for_window(*window, requested, run_years, recorded) == expected
 
-    @pytest.mark.parametrize("provider,collection", [("earth-search", None), (None, "sentinel-2-l2a")])
-    def test_s2_source_for_window_refuses_half_a_source(self, provider, collection):
-        with pytest.raises(ValueError, match="both a provider and a collection"):
+    @pytest.mark.parametrize(
+        "provider,collection,error",
+        [
+            ("earth-search", None, "both a provider and a collection"),
+            (None, "sentinel-2-l2a", "both a provider and a collection"),
+            ("planetary-computer", "landsat-c2-l2", "not a Sentinel-2 L2A source"),
+        ],
+    )
+    def test_s2_source_for_window_refuses_half_a_source_or_another_sensor(self, provider, collection, error):
+        with pytest.raises(ValueError, match=error):
             s2_source_for_window("2023-01-01", "2023-12-31", (provider, collection))
 
     def test_get_collection_config_raises_on_unknown_collection(self):
