@@ -37,7 +37,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
-from typing import final
+from typing import Any, cast, final
 
 import dask.array as da
 import dask.distributed
@@ -331,6 +331,26 @@ class _PreparedDate:
     """
 
 
+def expected_s2_manifest(
+    roi_zarr_path: str,
+    existing: Mapping[str, Any] | None,
+    window: tuple[str, str],
+    requested: tuple[str | None, str | None],
+    s2_sources: Mapping[int, S2Source] | None,
+    **options: Any,  # noqa: ANN401 — IngestManifest.from_roi_store's keyword options
+) -> IngestManifest:
+    """The manifest a Sentinel-2 store must match, including the source this run reads for it.
+
+    The one builder for it: the ingest validates its appends against this, and the zone-year
+    flow validates a store it is about to mark complete against it, so the two cannot disagree
+    about a store. ``existing`` is the store's ``_manifest`` (``None`` for a new store), whose
+    recorded source a resume keeps (:func:`~tessera_embeddings.ingest.stac.s2_source_for_window`).
+    """
+    recorded = (existing or {}).get("s2_source")
+    source = s2_source_for_window(*window, requested, s2_sources, recorded)
+    return IngestManifest.from_roi_store(roi_zarr_path, s2_source=source, **options)
+
+
 def ingest_s2_roi_reflectance(
     *,
     roi_zarr_path: str,
@@ -442,16 +462,18 @@ def ingest_s2_roi_reflectance(
     # holds, and an interrupted store records it nowhere else — so a resume at a different
     # threshold would skip the dates the old one admitted and append new ones under the new rule.
     # Validated on every write, so the refusal lands before the resumed run commits a date.
-    recorded = (get_root_attr(reflectance_store, "_manifest", s3_region=s3_region) or {}).get("s2_source")
-    provider, collection = s2_source_for_window(start_date, end_date, (provider, collection), s2_sources, recorded)
-    ingest_manifest = IngestManifest.from_roi_store(
+    ingest_manifest = expected_s2_manifest(
         roi_zarr_path,
+        get_root_attr(reflectance_store, "_manifest", s3_region=s3_region),
+        (start_date, end_date),
+        (provider, collection),
+        s2_sources,
         min_valid_coverage=min_valid_coverage,
         storage_options=resolve_storage_options(storage_options),
         allow_ingest_code_mismatch=allow_ingest_code_mismatch,
         provenance=provenance,
-        s2_source=(provider, collection),
     )
+    provider, collection = cast("tuple[str, str]", ingest_manifest.s2_source)
     catalogue = PROVIDERS[provider]
     #: Where every granule list says its items came from.
     source = {

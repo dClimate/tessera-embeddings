@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import zarr
 from prefect.client.schemas.objects import State
 from prefect.states import StateType, exception_to_failed_state
 from pystac_client.exceptions import APIError
@@ -849,21 +850,53 @@ def test_a_manifest_disagreement_stops_the_marker(wired, monkeypatch):
     assert wired["markers_written"] == []
 
 
-def test_only_the_optical_store_is_held_to_the_admission_threshold(wired, monkeypatch):
-    """The SAR legs apply no coverage threshold, so their manifests carry none —
-    expecting one would fail every radar store on a path that only exists to protect them.
-    """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
-    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
-    seen: dict[str, float | None] = {}
-    monkeypatch.setattr(
-        mod,
-        "_assert_store_manifest_matches",
-        lambda s, roi, *, min_valid_coverage, **kw: seen.update({s.rsplit("/", 1)[-1]: min_valid_coverage}),
-    )
+class TestTheMarkerCheckExpectsWhatTheLegWrote:
+    """The check before marking builds each store's expected manifest as its leg does.
 
-    _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(min_valid_coverage=0.25))
-    assert seen == {"reflectance.zarr": 0.25, "sar_ascending.zarr": None}
+    The optical store's comes from the leg's own builder, so a store this code wrote passes and a
+    store recording no Sentinel-2 source is refused, as an append to it would be. The SAR legs
+    apply no admission threshold and read no Sentinel-2 source, so expecting either would fail
+    every radar store.
+    """
+
+    _WINDOW = ("2024-01-01", "2024-12-31")
+    _SETTINGS = mod.IngestSettings(min_valid_coverage=0.25)
+
+    def _check(self, tmp_path, monkeypatch, store: str, stored: dict) -> None:
+        monkeypatch.setattr(
+            mod, "open_store_as_zarr_group", lambda *a, **k: SimpleNamespace(attrs={"_manifest": stored})
+        )
+        monkeypatch.setattr(mod, "plain_zarr_storage_options", lambda *a: None)
+        mod._assert_store_manifest_matches(
+            store,
+            self._roi,
+            window=self._WINDOW,
+            ingest_settings=self._SETTINGS,
+            allow_ingest_code_mismatch=False,
+            get_credentials=None,
+            s3_region=None,
+        )
+
+    @pytest.fixture(autouse=True)
+    def _roi_store(self, tmp_path):
+        self._roi = str(tmp_path / "roi.zarr")
+        zarr.open_group(self._roi, mode="w")
+
+    def _optical(self) -> dict:
+        built = mod.expected_s2_manifest(self._roi, None, self._WINDOW, (None, None), None, min_valid_coverage=0.25)
+        return built.to_dict()
+
+    def test_an_optical_store_this_code_wrote_passes(self, tmp_path, monkeypatch):
+        self._check(tmp_path, monkeypatch, "s3://b/m/reflectance.zarr", self._optical())
+
+    def test_an_optical_store_recording_no_source_is_refused(self, tmp_path, monkeypatch):
+        stored = {k: v for k, v in self._optical().items() if k != "s2_source"}
+        with pytest.raises(ConfigMismatchError, match="s2_source"):
+            self._check(tmp_path, monkeypatch, "s3://b/m/reflectance.zarr", stored)
+
+    def test_a_radar_store_is_held_to_neither_threshold_nor_source(self, tmp_path, monkeypatch):
+        stored = mod.IngestManifest.from_roi_store(self._roi).to_dict()
+        self._check(tmp_path, monkeypatch, "s3://b/m/sar_ascending.zarr", stored)
 
 
 class TestLegsRetryIndependently:
