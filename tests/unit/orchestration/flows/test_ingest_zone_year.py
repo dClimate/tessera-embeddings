@@ -212,6 +212,7 @@ def test_dispatches_and_marks_on_success(wired, monkeypatch):
         "s3://in/mosaics/33N/2025/reflectance.zarr",
         "s3://in/mosaics/33N/2025/sar_ascending.zarr",
     ]
+    assert wired["manifests_checked"] == wired["markers_written"]  # each store checked before marking
 
 
 def test_perf_report_uri_scoped_by_cell_then_child(wired, monkeypatch):
@@ -1461,13 +1462,19 @@ def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, 
     }
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
     manifest = {"ingest_code_identity": "ingcode-OLD", **({"s2_source": recorded} if recorded else {})}
-    monkeypatch.setattr(mod, "open_store_as_zarr_group", lambda *a, **k: SimpleNamespace(attrs={"_manifest": manifest}))
+    reads = []
+    monkeypatch.setattr(
+        mod,
+        "open_store_as_zarr_group",
+        lambda *a, **k: reads.append(a) or SimpleNamespace(attrs={"_manifest": manifest}),
+    )
     settings = mod.IngestSettings(s2_sources=s2_sources)
     if refused:
         with pytest.raises(ConfigMismatchError, match="names"):
             _run(s1_orbit="ascending", ingest_settings=settings)
     else:
         assert _run(s1_orbit="ascending", ingest_settings=settings)["status"] == "already_ingested"
+    assert bool(reads) == (2025 in (s2_sources or {}))  # a run naming no source for 2025 reads no store
 
 
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):
