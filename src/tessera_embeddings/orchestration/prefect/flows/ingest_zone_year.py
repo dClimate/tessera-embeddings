@@ -52,7 +52,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
-from functools import partial
 from hashlib import sha256
 from time import monotonic
 from typing import Any, cast
@@ -67,6 +66,7 @@ from pydantic import BaseModel
 
 from tessera_embeddings.config.ingest import IngestSettings
 from tessera_embeddings.config.paths import BucketPaths
+from tessera_embeddings.config.providers import S2Source
 from tessera_embeddings.config.time_windows import parse_time_window
 from tessera_embeddings.errors import ConfigMismatchError, InsufficientCoverageError, ProviderRefusedReadsError
 from tessera_embeddings.inference.data_loading import (
@@ -79,6 +79,7 @@ from tessera_embeddings.ingest.catalogue_refusal import RefusalKind, refusal_in,
 from tessera_embeddings.ingest.duplicates import unreadable_source_in
 from tessera_embeddings.ingest.land_mask import coverage_identity, export_zone_roi, live_chunk_count
 from tessera_embeddings.ingest.s2_roi import expected_s2_manifest
+from tessera_embeddings.ingest.stac import s2_source_for_window
 from tessera_embeddings.orchestration.prefect.flows._child_runs import (
     _check_completed,
     child_run_tag,
@@ -199,17 +200,30 @@ def _committed_date_count(
 
 
 def _check_named_s2_sources(
-    store_path: str, window: tuple[str, str], s2_sources: Mapping[int, Any] | None, check: Callable[[str], None]
+    store_path: str,
+    window: tuple[str, str],
+    s2_sources: Mapping[int, S2Source] | None,
+    get_credentials: _Creds,
+    s3_region: str | None,
 ) -> None:
-    """Refuse a complete optical store this run names a different Sentinel-2 source for.
+    """Refuse a complete optical store read from another source than the one this run names.
 
-    ``check`` is the run's :func:`_assert_store_manifest_matches`. Only when the run names a
-    source for one of the window's years: otherwise nothing has changed since the store was
-    marked, and every marked store would be re-checked on every run.
+    The source alone: a marker already vouches for everything else, and the full manifest check
+    would also refuse a store built by earlier code. Only when the run names a source for one of
+    the window's years, so a run naming none reads no store. A store recording no source cannot
+    be shown to match and is refused, as an append to it is.
     """
     years = range(int(window[0][:4]), int(window[1][:4]) + 1)
-    if any(year in years for year in s2_sources or {}):
-        check(store_path)
+    if not any(year in years for year in s2_sources or {}):
+        return
+    root = open_store_as_zarr_group(store_path, get_credentials=get_credentials, region=s3_region)
+    recorded = (extract_manifest(dict(root.attrs)) or {}).get("s2_source")
+    wanted = s2_source_for_window(*window, (None, None), s2_sources, recorded)
+    if recorded is None or tuple(recorded) != wanted:
+        raise ConfigMismatchError(
+            f"{store_path} is complete and read from {recorded}, but this run names {wanted} for it. "
+            f"Delete the store deliberately to rebuild it from the named source."
+        )
 
 
 def _assert_store_manifest_matches(
@@ -661,16 +675,6 @@ async def ingest_zone_year(
         # no longer matches and is refused below, rather than embedded with no record.
         **({"provenance": True} if ingest_settings.provenance else {}),
     }
-    # The check before marking, bound to this run: also run on the skip path below.
-    assert_manifest_matches = partial(
-        _assert_store_manifest_matches,
-        roi_zarr_path=roi_path,
-        window=(start_date, end_date),
-        ingest_settings=ingest_settings,
-        allow_ingest_code_mismatch=allow_ingest_code_mismatch,
-        get_credentials=iam_icechunk_credentials,
-        s3_region=s3_region,
-    )
 
     def _resolved_stores() -> list[str] | None:
         """Stores for the orbits actually present, or None if no SAR store exists yet.
@@ -716,10 +720,13 @@ async def ingest_zone_year(
     resolved = None if (unmarked or mismatched) else _resolved_stores()
     if resolved is not None and all(probed[s][1] == fingerprint for s in resolved):
         # A run naming Sentinel-2 sources must not be satisfied by a store read from another one.
-        # The source is not in the fingerprint, which would mismatch every marker already
-        # written, so the optical store's manifest is checked here as before marking it.
+        # Not in the fingerprint, which would mismatch every marker already written.
         _check_named_s2_sources(
-            _leg_store(mosaic_base, None), (start_date, end_date), ingest_settings.s2_sources, assert_manifest_matches
+            _leg_store(mosaic_base, None),
+            (start_date, end_date),
+            ingest_settings.s2_sources,
+            iam_icechunk_credentials,
+            s3_region,
         )
         log.info("Zone %s year %d already ingested for %s — skipping", zone, year, fingerprint["window"])
         return {"zone": zone, "year": year, "status": "already_ingested", "fingerprint": fingerprint}
@@ -1233,7 +1240,15 @@ async def ingest_zone_year(
     # every later run skip it. Two passes so a disagreement on the LAST store cannot leave the
     # earlier ones already marked.
     for store in stores:
-        assert_manifest_matches(store)
+        _assert_store_manifest_matches(
+            store,
+            roi_zarr_path=roi_path,
+            window=(start_date, end_date),
+            ingest_settings=ingest_settings,
+            allow_ingest_code_mismatch=allow_ingest_code_mismatch,
+            get_credentials=iam_icechunk_credentials,
+            s3_region=s3_region,
+        )
     for store in stores:
         _write_ingest_marker(store, fingerprint, get_credentials=iam_icechunk_credentials, s3_region=s3_region)
 

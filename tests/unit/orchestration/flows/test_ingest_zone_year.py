@@ -1433,17 +1433,23 @@ def test_the_provenance_switch_reaches_every_leg_and_the_fingerprint(wired, monk
     assert result["fingerprint"]["provenance"] is True
 
 
+_PC = ("planetary-computer", "sentinel-2-l2a")
+_ES = ("earth-search", "sentinel-2-l2a")
+
+
 @pytest.mark.parametrize(
-    "s2_sources,checked",
+    "s2_sources,recorded,refused",
     [
-        (None, []),
-        ({2017: ("planetary-computer", "sentinel-2-l2a")}, []),
-        ({2025: ("planetary-computer", "sentinel-2-l2a")}, ["reflectance.zarr"]),
+        (None, None, False),  # names nothing: the store is not read
+        ({2017: _PC}, None, False),  # names another year only
+        ({2025: _PC}, list(_PC), False),  # the store holds the named source
+        ({2025: _PC}, list(_ES), True),  # the store holds another source
+        ({2025: _PC}, None, True),  # the store records none, so cannot be shown to match
     ],
 )
-def test_a_complete_store_is_checked_against_a_source_the_run_names(wired, monkeypatch, s2_sources, checked):
-    """A marker carries no source, so a run naming one for the window's years checks the store's manifest
-    before skipping it; a run naming none, or another year, skips as before.
+def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, s2_sources, recorded, refused):
+    """A marker carries no source, so a run naming one for the window's years compares it with the
+    optical store's recorded source before skipping. Nothing else in the manifest is compared.
     """
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     fp = {
@@ -1454,9 +1460,14 @@ def test_a_complete_store_is_checked_against_a_source_the_run_names(wired, monke
         "coverage_sha256": "cov-sha-1",
     }
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
-    result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(s2_sources=s2_sources))
-    assert result["status"] == "already_ingested"
-    assert [s.rsplit("/", 1)[-1] for s in wired["manifests_checked"]] == checked
+    manifest = {"ingest_code_identity": "ingcode-OLD", **({"s2_source": recorded} if recorded else {})}
+    monkeypatch.setattr(mod, "open_store_as_zarr_group", lambda *a, **k: SimpleNamespace(attrs={"_manifest": manifest}))
+    settings = mod.IngestSettings(s2_sources=s2_sources)
+    if refused:
+        with pytest.raises(ConfigMismatchError, match="names"):
+            _run(s1_orbit="ascending", ingest_settings=settings)
+    else:
+        assert _run(s1_orbit="ascending", ingest_settings=settings)["status"] == "already_ingested"
 
 
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):
