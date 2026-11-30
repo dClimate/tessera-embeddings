@@ -109,7 +109,7 @@ def wired(monkeypatch):
     # Reads each store's existing manifest — an external touchpoint like the marker write,
     # and the one gate a zero-append resume has. A test about it overrides this itself.
     monkeypatch.setattr(
-        mod, "_assert_store_manifest_matches", lambda store, roi, **kw: rec["manifests_checked"].append(store)
+        mod, "_assert_store_manifest_matches", lambda store, **kw: rec["manifests_checked"].append(store)
     )
     # Fingerprint inputs: coverage sha + orbit resolution ("ascending" resolves to
     # itself without probing, so _resolved_stores is deterministic in tests).
@@ -826,7 +826,7 @@ def test_the_manifest_is_checked_before_any_marker_is_stamped(wired, monkeypatch
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))  # unmarked = resume
     order: list[tuple[str, str]] = []
-    monkeypatch.setattr(mod, "_assert_store_manifest_matches", lambda s, roi, **kw: order.append(("check", s)))
+    monkeypatch.setattr(mod, "_assert_store_manifest_matches", lambda s, **kw: order.append(("check", s)))
     monkeypatch.setattr(mod, "_write_ingest_marker", lambda s, fp, **kw: order.append(("mark", s)))
 
     _run(s1_orbit="ascending")
@@ -841,7 +841,7 @@ def test_a_manifest_disagreement_stops_the_marker(wired, monkeypatch):
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))
 
-    def refuse(store, roi, **kw):
+    def refuse(store, **kw):
         raise ConfigMismatchError(f"{store}: coverage_sha256 changed")
 
     monkeypatch.setattr(mod, "_assert_store_manifest_matches", refuse)
@@ -869,7 +869,7 @@ class TestTheMarkerCheckExpectsWhatTheLegWrote:
         monkeypatch.setattr(mod, "plain_zarr_storage_options", lambda *a: None)
         mod._assert_store_manifest_matches(
             store,
-            self._roi,
+            roi_zarr_path=self._roi,
             window=self._WINDOW,
             ingest_settings=self._SETTINGS,
             allow_ingest_code_mismatch=False,
@@ -1433,14 +1433,30 @@ def test_the_provenance_switch_reaches_every_leg_and_the_fingerprint(wired, monk
     assert result["fingerprint"]["provenance"] is True
 
 
-def test_a_named_sentinel_2_source_reaches_the_fingerprint_only_when_named(wired, monkeypatch):
-    """A marker from a run naming no source must not satisfy one that names a different one."""
+@pytest.mark.parametrize(
+    "s2_sources,checked",
+    [
+        (None, []),
+        ({2017: ("planetary-computer", "sentinel-2-l2a")}, []),
+        ({2025: ("planetary-computer", "sentinel-2-l2a")}, ["reflectance.zarr"]),
+    ],
+)
+def test_a_complete_store_is_checked_against_a_source_the_run_names(wired, monkeypatch, s2_sources, checked):
+    """A marker carries no source, so a run naming one for the window's years checks the store's manifest
+    before skipping it; a run naming none, or another year, skips as before.
+    """
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
-    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
-    pc = ("planetary-computer", "sentinel-2-l2a")
-    named = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(s2_sources={2025: pc, 2017: pc}))
-    assert named["fingerprint"]["s2_sources"] == {"2025": list(pc)}
-    assert "s2_sources" not in _run(s1_orbit="ascending")["fingerprint"]
+    fp = {
+        "window": ["2025-01-01", "2025-12-31"],
+        "min_valid_coverage": 0.1,
+        "s1_orbit": "ascending",
+        "allow_partial_window": False,
+        "coverage_sha256": "cov-sha-1",
+    }
+    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
+    result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(s2_sources=s2_sources))
+    assert result["status"] == "already_ingested"
+    assert [s.rsplit("/", 1)[-1] for s in wired["manifests_checked"]] == checked
 
 
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):
