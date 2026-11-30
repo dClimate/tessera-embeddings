@@ -351,6 +351,14 @@ def expected_s2_manifest(
     return IngestManifest.from_roi_store(roi_zarr_path, s2_source=source, **options)
 
 
+def _refuse_a_resume_under_other_inputs(
+    manifest: IngestManifest, existing: Mapping[str, Any] | None, store_path: str
+) -> None:
+    """Validate a resumed store before any work, as well as at each write: a resume may write nothing."""
+    if existing is not None:  # a new store has nothing to disagree with
+        manifest.validate_against(dict(existing), store_path)
+
+
 def ingest_s2_roi_reflectance(
     *,
     roi_zarr_path: str,
@@ -462,9 +470,10 @@ def ingest_s2_roi_reflectance(
     # holds, and an interrupted store records it nowhere else — so a resume at a different
     # threshold would skip the dates the old one admitted and append new ones under the new rule.
     # Validated on every write, so the refusal lands before the resumed run commits a date.
+    existing = get_root_attr(reflectance_store, "_manifest", s3_region=s3_region)
     ingest_manifest = expected_s2_manifest(
         roi_zarr_path,
-        get_root_attr(reflectance_store, "_manifest", s3_region=s3_region),
+        existing,
         (start_date, end_date),
         (provider, collection),
         s2_sources,
@@ -473,6 +482,7 @@ def ingest_s2_roi_reflectance(
         allow_ingest_code_mismatch=allow_ingest_code_mismatch,
         provenance=provenance,
     )
+    _refuse_a_resume_under_other_inputs(ingest_manifest, existing, reflectance_store)
     provider, collection = cast("tuple[str, str]", ingest_manifest.s2_source)
     catalogue = PROVIDERS[provider]
     #: Where every granule list says its items came from.

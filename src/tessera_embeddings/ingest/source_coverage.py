@@ -187,6 +187,7 @@ def preflight_optical_source(
     provider: str | None = None,
     collection: str | None = None,
     s2_sources: Mapping[int, S2Source] | None = None,
+    recorded: S2Source | None = None,
     block_tiles: int = BLOCK_TILES,
     budget_s: float = PROBE_BUDGET_S,
     probe: ExistenceProbe | None = None,
@@ -196,9 +197,11 @@ def preflight_optical_source(
 ) -> OpticalPreflight:
     """Ask the optical catalogue whether ``zone``'s live land has anything in ``window``.
 
-    Never raises: every failure mode of the preflight itself — an unreadable coverage bitmap,
-    a catalogue outage, an exhausted budget — returns INCONCLUSIVE, because its one hard
-    obligation is to refuse only on a positive finding of absence. Blocks are probed
+    Raises only on a source the ingest would refuse too (half a pair, or not Sentinel-2 L2A):
+    that is a configuration error, not a preflight failure. Every failure mode of the preflight
+    itself — an unreadable coverage bitmap, a catalogue outage, an exhausted budget — returns
+    INCONCLUSIVE, because its one hard obligation is to refuse only on a positive finding of
+    absence. Blocks are probed
     densest-first, so where the source publishes anything the sweep usually ends at its first
     probe. The module docstring says why a miss is decisive and a hit is provisional.
 
@@ -212,6 +215,7 @@ def preflight_optical_source(
             with ``collection`` or not at all, exactly as the ingest takes them.
         collection: Collection alias within the provider, same constraint.
         s2_sources: The run's per-year Sentinel-2 sources, as the ingest takes them.
+        recorded: The source the cell's existing optical mosaic records, which a resume reads.
         block_tiles: Block edge for the per-block sweep (see :data:`BLOCK_TILES`).
         budget_s: Wall-clock probe budget (see :data:`PROBE_BUDGET_S`).
         probe: Injectable catalogue probe; ``None`` builds the default from
@@ -221,6 +225,8 @@ def preflight_optical_source(
         log: Logger for probe failures and the verdict trail.
     """
     log = log or logger
+    # Resolved as the ingest resolves it, so a miss is decisive about the catalogue it will read.
+    source = s2_source_for_window(*window.to_date_range(), (provider, collection), s2_sources, recorded)
     try:
         spec = zone_grid.zone(zone)
         cov = open_store_as_zarr_group(land_mask_path, group=zone, get_credentials=get_credentials, region=s3_region)
@@ -235,9 +241,7 @@ def preflight_optical_source(
         # land, so the common case settles in one probe.
         blocks.sort(key=lambda entry: entry[1], reverse=True)
         if probe is None:
-            probe = _make_default_probe(
-                *s2_source_for_window(*window.to_date_range(), (provider, collection), s2_sources)
-            )
+            probe = _make_default_probe(*source)
     except Exception as exc:
         log.warning("Optical preflight for %s could not be set up — passing the cell through", zone, exc_info=True)
         return OpticalPreflight(zone, SourceFinding.INCONCLUSIVE, f"preflight setup failed: {exc!r}", 0)

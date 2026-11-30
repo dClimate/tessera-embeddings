@@ -112,6 +112,7 @@ from tessera_embeddings.storage.update import (
     load_update,
     update_states,
 )
+from tessera_embeddings.storage.zarr_store import get_root_attr
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
 if TYPE_CHECKING:
@@ -1224,6 +1225,15 @@ def fill_zones_sequential_flow(
                 _window_for(year),
                 land_mask_path=land_mask_path,
                 s2_sources=ingest_settings.s2_sources,
+                recorded=(
+                    get_root_attr(
+                        f"{mosaic_root.rstrip('/')}/mosaics/{zone}/{year}/reflectance.zarr",
+                        "_manifest",
+                        get_credentials=iam_icechunk_credentials,
+                        s3_region=s3_region,
+                    )
+                    or {}
+                ).get("s2_source"),
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
                 log=log,

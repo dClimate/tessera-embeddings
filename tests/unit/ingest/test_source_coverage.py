@@ -180,6 +180,14 @@ def test_unreadable_coverage_repo_is_inconclusive(tmp_path):
     assert result.probes == 0
 
 
+def test_a_source_the_ingest_would_refuse_raises_rather_than_passing_through(tmp_path):
+    """Half a pair is a configuration error, not a preflight failure, even with its own probe."""
+    with pytest.raises(ValueError, match="both a provider and a collection"):
+        preflight_optical_source(
+            ZONE, WINDOW, land_mask_path=str(tmp_path / "x"), provider="earth-search", probe=ScriptedProbe([])
+        )
+
+
 def test_all_ocean_zone_is_inconclusive_with_zero_probes(tmp_path):
     coverage = make_coverage(tmp_path, ZONE, [])
     probe = ScriptedProbe([False])

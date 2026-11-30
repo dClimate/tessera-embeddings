@@ -10,7 +10,8 @@ the S1/S2 ROI ingest deployments write onto it. Only orchestration lives here
 
 **Idempotent, and RESUMABLE.** A per-store completion marker (root attr
 ``ingest_marker``, fingerprinting window + min_valid_coverage + s1_orbit +
-allow_partial_window + coverage sha) gates the work: a matching marker on every required
+allow_partial_window + coverage sha, and provenance and Sentinel-2 sources when a run names them)
+gates the work: a matching marker on every required
 store short-circuits, and the marker is written only after coverage is verified.
 
 Three states, three answers:
@@ -195,6 +196,12 @@ def _committed_date_count(
             exc,
         )
         return None
+
+
+def _named_s2_sources(ingest_settings: IngestSettings, start_date: str, end_date: str) -> dict[str, list[str]]:
+    """The run's ``s2_sources`` entries for the years ``start_date``..``end_date`` touches, JSON-shaped."""
+    years = range(int(start_date[:4]), int(end_date[:4]) + 1)
+    return {str(y): list(src) for y, src in sorted((ingest_settings.s2_sources or {}).items()) if y in years}
 
 
 def _assert_store_manifest_matches(
@@ -645,6 +652,10 @@ async def ingest_zone_year(
         # mosaic marked without the record must not satisfy a run that wants it, so its marker
         # no longer matches and is refused below, rather than embedded with no record.
         **({"provenance": True} if ingest_settings.provenance else {}),
+        # The run's own Sentinel-2 choice for the window's years, only when it names one, for the
+        # same reason: a marker from a run that named none must not satisfy one that names a
+        # source, which is dispatched and refused by the manifest if the store holds another.
+        **({"s2_sources": named} if (named := _named_s2_sources(ingest_settings, start_date, end_date)) else {}),
     }
 
     def _resolved_stores() -> list[str] | None:

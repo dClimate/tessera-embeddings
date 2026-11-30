@@ -1433,6 +1433,16 @@ def test_the_provenance_switch_reaches_every_leg_and_the_fingerprint(wired, monk
     assert result["fingerprint"]["provenance"] is True
 
 
+def test_a_named_sentinel_2_source_reaches_the_fingerprint_only_when_named(wired, monkeypatch):
+    """A marker from a run naming no source must not satisfy one that names a different one."""
+    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
+    monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
+    pc = ("planetary-computer", "sentinel-2-l2a")
+    named = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(s2_sources={2025: pc, 2017: pc}))
+    assert named["fingerprint"]["s2_sources"] == {"2025": list(pc)}
+    assert "s2_sources" not in _run(s1_orbit="ascending")["fingerprint"]
+
+
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):
     """Otherwise the campaign would embed it and publish no record for the zone-year."""
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
