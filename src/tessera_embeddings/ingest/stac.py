@@ -718,56 +718,6 @@ def correct_boa_dn(pixels: np.ndarray, offset: int) -> np.ndarray:
     return np.clip(shifted, _MIN_VALID_REFLECTANCE, None).astype(pixels.dtype)
 
 
-def _reflectance_asset_keys(items: list[Any], collection_config: CollectionConfig) -> frozenset[str]:
-    """The ASSET KEYS serving this collection's reflectance bands, through odc's alias table.
-
-    Not the configured band names, and the difference decides whether the correction fires at all.
-    Earth Search names its assets after the bands (``blue``), as does any collection re-keyed by
-    ``asset_keys``, so the two coincide; a collection serving ``blue`` as an asset called ``B02``
-    relies on odc resolving the ``eo:bands`` common name. Deciding the offset against configured
-    names would match none of that collection's assets and correct nothing, silently — hence odc's
-    own resolution rather than a mapping maintained here.
-
-    Resolved from ONE item rather than all of them: the assumption that assets of one name share a
-    structure across a collection is odc's own, the same one the load relies on, and a per-item
-    resolution would pay a full parse twice over.
-
-    ``scl`` is excluded by construction — only ``collection_config.bands`` is resolved — because it
-    is categorical and never corrected, though it is read and counts for locality.
-
-    Falls back to the configured band names when odc's resolution yields nothing, which is correct
-    wherever ``band_names_are_asset_keys`` is set. Where that flag is NOT set the fallback is known
-    to be wrong, so the caller refuses instead of correcting nothing — see :func:`load_stac_items`.
-
-    Returns:
-        The resolved asset keys, or an empty set when nothing could be resolved.
-    """
-    for item in items:
-        try:
-            metadata = odc.stac.extract_collection_metadata(item)
-        except Exception as exc:
-            # Deliberately broad: a best-effort read of a third party's metadata, where every
-            # failure has the same answer — try the next item, then fall back. A narrower list
-            # would turn one unforeseen shape into a failed ingest.
-            logger.debug("Could not read collection metadata from %s: %s", getattr(item, "id", "?"), exc)
-            continue
-        resolved: set[str] = set()
-        for band in collection_config.bands:
-            try:
-                asset_name, _ = metadata.band_key(band)
-            except ValueError:
-                # A band the items do not carry. Not fatal: `odc.stac.load` resolves the same
-                # names and raises "No such band/alias" for an asset-incomplete item, which
-                # `s2_roi` recovers from by stepping down to another copy. Refusing here would
-                # pre-empt that recovery with an error it does not know.
-                logger.debug("Band %r resolves to no asset on %s", band, getattr(item, "id", "?"))
-                continue
-            resolved.add(asset_name)
-        if resolved:
-            return frozenset(resolved)
-    return frozenset()
-
-
 #: Key under which the per-source offset rides on ``RasterSource.driver_data``.
 #:
 #: An explicit sentinel rather than a bare number, and its ABSENCE is meaningful: a reflectance
@@ -867,9 +817,8 @@ class BoaOffsetParser(SourceParser):
 
         Args:
             cfg: odc's conversion config, passed through to :class:`StacMDParser`.
-            reflectance_assets: the ASSET KEYS of the reflectance bands, already resolved through
-                odc's alias table — not the configured band names, since a collection serving
-                ``blue`` as an asset called ``B02`` would match none of its assets by name.
+            reflectance_assets: the asset keys of the reflectance bands, which are the configured
+                band names for every corrected collection.
             threshold: baselines at or above this carry the offset.
             offset: the value to add, negative for a correction.
             known_harmonisation: the producer for every source, where the collection settles it.
@@ -1887,33 +1836,14 @@ def load_stac_items(
     # so no pixel is both corrected and uncorrected and a day mixing producers need not be
     # refused.
     parser: SourceParser | None = None if index_asset is None else SourceParser({}, index_asset)
-    reflectance_assets: frozenset[str] = frozenset()
     if collection_config.requires_baseline_correction:
-        reflectance_assets = _reflectance_asset_keys(items, collection_config)
-        if not reflectance_assets:
-            # Fall back to the configured band names rather than refusing. If these names really
-            # cannot be resolved, `odc.stac.load` fails on the SAME resolution a moment later with
-            # "No such band/alias" — a `ValueError` that `s2_roi` recognises as an
-            # asset-incomplete item and recovers from by stepping down to another copy. Raising
-            # here would replace that recoverable error with a refusal nothing retries, so one
-            # unreadable item would abort a leg that survives it today.
-            #
-            # Silent inertness is guarded from the other end instead: `driver_data` REFUSES a
-            # source it cannot classify rather than exempting it, and the count below says how
-            # many sources were actually decided.
-            reflectance_assets = frozenset(collection_config.bands)
-            logger.warning(
-                "Could not resolve which assets carry the reflectance bands for %s; falling back to "
-                "the configured band names %s. If those are not this collection's asset keys the "
-                "load will fail on the same resolution and report which band is missing.",
-                collection,
-                sorted(reflectance_assets),
-            )
+        # Every collection corrected keys its assets by band name (``asset_keys`` re-keys the one
+        # that does not), so the configured bands are the asset keys the offset applies to.
         parser = BoaOffsetParser(
             # `{}` and not `None`: odc's own resolver substitutes an empty dict for an absent
             # config, and `MDParseConfig.from_dict` does a containment test on it.
             {},
-            reflectance_assets,
+            frozenset(collection_config.bands),
             collection_config.baseline_threshold,  # ty: ignore[invalid-argument-type]
             collection_config.baseline_offset,
             collection_harmonisation(collection_config),
@@ -1942,13 +1872,11 @@ def load_stac_items(
         # an unresolvable band name fails the load.
         logger.warning(
             "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
-            "of these items are ESA originals at baseline >= %s their pixels are still %d too high. "
-            "Reflectance assets were resolved as %s.",
+            "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
             collection,
             len(items),
             collection_config.baseline_threshold,
             abs(collection_config.baseline_offset),
-            sorted(reflectance_assets),
         )
     elif isinstance(parser, BoaOffsetParser):
         logger.info(

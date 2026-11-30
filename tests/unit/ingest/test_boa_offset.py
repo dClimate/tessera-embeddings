@@ -41,7 +41,6 @@ from tessera_embeddings.ingest.stac import (
     BoaOffsetParser,
     HeterogeneousProducerError,
     _forget_cached_object,
-    _reflectance_asset_keys,
     _SourceDriver,
     collection_harmonisation,
     load_stac_items,
@@ -236,40 +235,11 @@ class TestTheParserStampsEachSource:
         assert len(pickle.dumps(_SourceDriver(parser))) < 2048
 
 
-class TestReflectanceAssetKeysComeFromOdc:
-    """Which assets carry the reflectance bands, resolved the way the loader will resolve them."""
-
-    def test_earth_search_names_its_assets_after_the_bands(self) -> None:
-        item = _item("es", hrefs=_s2_hrefs(_HARMONISED_BUCKET))
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        assert _reflectance_asset_keys([item], config) == frozenset(S2_L2A_BANDS)
-
-    def test_a_native_keyed_item_resolves_through_the_alias_table(self) -> None:
-        """A collection served under native keys names ``blue`` as an asset called ``B02``.
-
-        Deciding the offset against the CONFIGURED names would match none of its assets and correct
-        nothing, silently — so the resolution has to be odc's own rather than a mapping kept here.
-        """
-        config = PROVIDERS["planetary-computer"].collections["sentinel-2-l2a"]
-        native = {"B02": "blue", "B03": "green"}
-        item = _item(
-            "pc",
-            hrefs={k: f"https://x.blob.core.windows.net/{k}.tif" for k in (*native, "SCL")},
-            eo_names=native,
-        )
-        resolved = _reflectance_asset_keys([item], config)
-        assert "B02" in resolved and "B03" in resolved, resolved
-        assert "SCL" not in resolved, "scl is read but never corrected"
-
-    def test_an_unreadable_item_falls_through_to_the_next_one(self) -> None:
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        good = _item("good", hrefs=_s2_hrefs(_HARMONISED_BUCKET))
-        assert _reflectance_asset_keys([object(), good], config) == frozenset(S2_L2A_BANDS)
-
-    def test_nothing_resolvable_yields_an_empty_set(self) -> None:
-        """Which the caller turns into a refusal or a fallback — it never means "nothing to do"."""
-        config = PROVIDERS["earth-search"].collections["sentinel-2-l2a"]
-        assert _reflectance_asset_keys([object()], config) == frozenset()
+def test_every_corrected_collection_keys_its_assets_by_band_name() -> None:
+    """The offset is applied to the configured band names, so they must be the asset keys."""
+    for catalogue in PROVIDERS.values():
+        for alias, config in catalogue.collections.items():
+            assert not config.requires_baseline_correction or config.band_names_are_asset_keys, alias
 
 
 _UTM = "EPSG:32633"
