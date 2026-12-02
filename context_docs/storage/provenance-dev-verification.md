@@ -1,7 +1,7 @@
 # The provenance record: dev verification
 
 The end-to-end checks of the provenance record ([ADR 035](../decisions/035-a-provenance-record-for-the-published-store.md);
-PRs #253, #255 and #256) on global-tessera-dev, over five runs: the first layout on 2026-10-27,
+PRs #253, #255 and #256) on global-tessera-dev, over six runs: the first layout on 2026-10-27,
 its ingest cost on 2026-10-28, on 2026-11-10 the signed planes, the copies set aside with a
 status, and the days skipped whole, on twelve shards, and on 2026-11-12 `source_runs` derived from
 the store's shard commits, then planes holding the signed fusion order.
