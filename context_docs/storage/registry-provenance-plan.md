@@ -509,4 +509,5 @@ registry census, so a later repair can find a broken zone-year, is not built yet
 
 **Deploying.** The ingest stamps a fingerprint of its own code on every mosaic, and this change
 moves it, so the ingest half deploys while nothing is mid-ingest, as #240 and #250 do. The
-campaign's deployment in yield-embeddings turns the switch on, before its first ingest (§4).
+switch is on by default in the global store's flows (since 2026-12-02), so the campaign needs no
+setting of its own (§4).
