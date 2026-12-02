@@ -1,6 +1,6 @@
 # Recording which satellite images went into every TESSERA embedding
 
-**Status.** Built behind a switch that is off by default, and tested end to end on the dev
+**Status.** Built behind a switch (on by default in the global store's flows since 2026-12-02), and tested end to end on the dev
 deployment on 2026-10-27 ([`provenance-dev-verification.md`](provenance-dev-verification.md)).
 Not merged: it is three draft pull requests, [#253](https://github.com/dClimate/tessera-embeddings/pull/253)
 (ingest), [#255](https://github.com/dClimate/tessera-embeddings/pull/255) (model and publication)
