@@ -1,13 +1,12 @@
 # Recording which satellite images went into every TESSERA embedding
 
-**Status.** Built behind a switch (on by default in the global store's flows since 2026-12-02), and tested end to end on the dev
-deployment on 2026-10-27 ([`provenance-dev-verification.md`](provenance-dev-verification.md)).
-Not merged: it is three draft pull requests, [#253](https://github.com/dClimate/tessera-embeddings/pull/253)
-(ingest), [#255](https://github.com/dClimate/tessera-embeddings/pull/255) (model and publication)
-and [#256](https://github.com/dClimate/tessera-embeddings/pull/256) (one registry column and the
-reader helpers), stacked on two in review, [#240](https://github.com/dClimate/tessera-embeddings/pull/240)
-and [#250](https://github.com/dClimate/tessera-embeddings/pull/250). It is meant to start with the
-first zone-year of the v2 campaign. The decisions are recorded in
+**Status.** Merged ([#253](https://github.com/dClimate/tessera-embeddings/pull/253) ingest,
+[#255](https://github.com/dClimate/tessera-embeddings/pull/255) model and publication,
+[#256](https://github.com/dClimate/tessera-embeddings/pull/256) registry column and reader helpers),
+tested end to end on the dev deployment on 2026-10-27
+([`provenance-dev-verification.md`](provenance-dev-verification.md)), and on by default in the
+global store's flows since 2026-12-02, so it starts with the first zone-year of the v2 campaign.
+The decisions are recorded in
 [ADR 035](../decisions/035-a-provenance-record-for-the-published-store.md).
 
 **What we would like from a reviewer.** Whether the record answers the questions users will ask
