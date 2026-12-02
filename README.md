@@ -615,7 +615,11 @@ We don't accept:
 
 ## License
 
-Apache-2.0. See [`LICENSE`](LICENSE).
+This matches the original [TESSERA](https://github.com/ucam-eo/tessera#license)
+project. The software is MIT-licensed; see [`LICENSE`](LICENSE). The embeddings it
+publishes are released under
+[CC0](https://creativecommons.org/publicdomain/zero/1.0/): free for commercial and
+non-commercial use. Attribution is not legally required, but it is requested.
 
 ## Acknowledgments
 
