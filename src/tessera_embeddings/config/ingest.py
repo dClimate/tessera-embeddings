@@ -292,11 +292,13 @@ class IngestSettings(BaseModel):
     # (``s2.html``, ``s1-<orbit>.html``) under it.
     perf_report_uri: str | None = None
     # Write the provenance record into every mosaic: each date's granule list and a per-pixel
-    # source index, from which assembly publishes `provenance/` beside the registry. Off by
-    # default, because only the public global store needs it; that campaign's deployment turns it
-    # on. A mosaic records the setting and refuses a resume under the other one:
+    # source index, from which assembly publishes `provenance/` beside the registry. On by
+    # default: these settings drive only the global store's flows, whose store is published, and a
+    # default here survives a dispatch that passes other ingest settings, which a registered value
+    # would not. The single-area ingest flows keep their own switch, off. A mosaic records the
+    # setting and refuses a resume under the other one:
     # context_docs/storage/registry-provenance-plan.md §4.
-    provenance: bool = False
+    provenance: bool = True
     # Which Sentinel-2 source each named calendar year reads, as {year: [provider, collection]}
     # (e.g. {2017: ["planetary-computer", "sentinel-2-l2a"]}). Years not named read the default
     # table, `config.providers.S2_SOURCE_BY_PERIOD`. A mosaic records the source it was built from

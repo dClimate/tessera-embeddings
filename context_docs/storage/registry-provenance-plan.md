@@ -265,7 +265,9 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    for the retry, which publishes again. A record whose run never commits is never read: a reader
    reaches a run only through `source_runs`, which the store's own commits derive.
 
-**The switch.** One setting, `provenance`, off by default, is set in the ingest. Each mosaic
+**The switch.** One setting, `provenance`, is set in the ingest. It was off by default until
+2026-12-02, when it was turned on by default in the global store's flows (`IngestSettings`) ahead
+of the v2 campaign; the single-area flows keep it off. Each mosaic
 records whether it was built with the record, and a run that disagrees with an existing mosaic is
 refused with a reason rather than producing a half-recorded year. The model and publication
 follow the mosaics. A zone-year built with the switch off has no `provenance/` files and a null
@@ -402,7 +404,7 @@ The last column is the first draft's choice, where reviews of the plan or the bu
 | `source_runs` on the master only, recomputed at every merge and rebuild from the store's shard commits in the order they landed | also on run file rows, derived from the zone group's `runs` and `updates` records | the records keep a refill's earlier updates and name whichever refill recorded itself last, so they do not say which runs' shards a tile holds; a run file's copy would be a second account, and every merge rewrites the master's anyway | the master only |
 | a separate Icechunk store for the planes | arrays inside the published store | each run has its own dates; the published store and its conventions stay untouched | |
 | failure to publish fails the zone-year | publish best-effort and log | a zone-year can never be published without its record, and the retry repairs it | best-effort, then a gate |
-| one switch, off by default, recorded in the mosaic, mismatches refused | always on | internal and dev stores neither need it nor pay its ingest cost, and dev stores from before the change stay usable | always on, no ingest cost expected |
+| one switch, recorded in the mosaic, mismatches refused (off by default until 2026-12-02; now on in the global store's flows) | always on | internal and dev stores neither need it nor pay its ingest cost, and dev stores from before the change stay usable | always on, no ingest cost expected |
 
 ## 9. Left out
 

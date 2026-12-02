@@ -112,7 +112,7 @@ def ingest_s1_roi_sar(
         allow_ingest_code_mismatch: Resume a store built by different ingest code (off by
             default).
         provenance: Write the provenance record — each date's granule list and a per-pixel source
-            index — into the mosaic (off by default; the global store's campaign turns it on).
+            index — into the mosaic (off by default; on by default in the global store's flows).
 
         s3_region: S3 region for the mosaic Icechunk store. ``None`` uses the storage
             layer's default (us-west-2); set it when the input bucket lives elsewhere, or
