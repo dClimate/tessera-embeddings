@@ -266,6 +266,9 @@ prefect deployment run 'fill-zones-sequential/<deployment>' -p update=amazon-thi
 - **A `holes` update needs `allow_s2_only=true`**, which embeds pixels that have optical
   (Sentinel-2) observations but no radar (Sentinel-1) ones, as the campaign does. Without it the
   run refuses before doing any work.
+- **An update to the v1.1 store needs `-p ingest_settings='{"provenance": false}'`.** The global
+  flows record provenance by default, and v1.1 publishes no record
+  ([`ingest/provenance.md`](ingest/provenance.md)).
 - **Parameters you leave out keep the deployment's values.** Any parameter the deployment does
   not set, such as `paths` in some setups, must be passed with `-p` too. To run part of the plan, add
   `-p zones='["18S"]' -p years='[2024]'` to `run-global-campaign`, or `-p cells='[["18S", 2024]]'` to

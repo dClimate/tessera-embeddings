@@ -295,7 +295,8 @@ class IngestSettings(BaseModel):
     # source index, from which assembly publishes `provenance/` beside the registry. On by
     # default: these settings drive only the global store's flows, whose store is published, and a
     # default here survives a dispatch that passes other ingest settings, which a registered value
-    # would not. The single-area ingest flows keep their own switch, off. A mosaic records the
+    # would not. The single-area ingest flows keep their own switch, off. A targeted update to the
+    # v1.1 store passes False: v1.1 publishes no record. A mosaic records the
     # setting and refuses a resume under the other one:
     # context_docs/storage/registry-provenance-plan.md §4.
     provenance: bool = True

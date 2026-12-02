@@ -21,7 +21,9 @@ it is off.
 
 The default sits on `IngestSettings` rather than on a deployment because a dispatch that passes any
 `ingest_settings` replaces a registered dict whole. A dev test of the global store gets the record
-too; pass `ingest_settings.provenance=false` to leave it out.
+too; pass `ingest_settings.provenance=false` to leave it out. **A targeted update to the v1.1
+store must pass `ingest_settings.provenance=false`:** v1.1 publishes no record, and its mosaics were
+built without one.
 
 A mosaic records the choice in its ingest manifest as `provenance_version`, present only when the
 record is on. Like the manifest's other terms it is checked on every write, and its absence means
