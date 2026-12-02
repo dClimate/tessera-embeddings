@@ -145,6 +145,7 @@ def test_matching_markers_skip_ingest(wired, monkeypatch):
         "s1_orbit": "ascending",
         "allow_partial_window": False,
         "coverage_sha256": "cov-sha-1",
+        "provenance": True,
     }
     # Every candidate store exists and carries the exact fingerprint.
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
@@ -861,7 +862,7 @@ class TestTheMarkerCheckExpectsWhatTheLegWrote:
     """
 
     _WINDOW = ("2024-01-01", "2024-12-31")
-    _SETTINGS = mod.IngestSettings(min_valid_coverage=0.25)
+    _SETTINGS = mod.IngestSettings(min_valid_coverage=0.25, provenance=False)
 
     def _check(self, tmp_path, monkeypatch, store: str, stored: dict) -> None:
         monkeypatch.setattr(
@@ -1426,10 +1427,10 @@ class TestALegStillCommittingDatesEarnsWallClock:
         assert dispatched.count("s2") == 1, "the optical leg's own store never grew"
 
 
-def test_the_provenance_switch_reaches_every_leg_and_the_fingerprint(wired, monkeypatch):
+def test_provenance_is_on_by_default_and_reaches_every_leg_and_the_fingerprint(wired, monkeypatch):
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
-    result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(provenance=True))
+    result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings())
     assert [p["provenance"] for _, p in wired["arun"]] == [True, True]
     assert result["fingerprint"]["provenance"] is True
 
@@ -1459,6 +1460,7 @@ def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, 
         "s1_orbit": "ascending",
         "allow_partial_window": False,
         "coverage_sha256": "cov-sha-1",
+        "provenance": True,
     }
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, fp))
     manifest = {"ingest_code_identity": "ingcode-OLD", **({"s2_source": recorded} if recorded else {})}
@@ -1489,4 +1491,4 @@ def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it
     }
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, marked_off))
     with pytest.raises(ConfigMismatchError, match="different"):
-        _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(provenance=True))
+        _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings())

@@ -1,13 +1,12 @@
 # Recording which satellite images went into every TESSERA embedding
 
-**Status.** Built behind a switch that is off by default, and tested end to end on the dev
-deployment on 2026-10-27 ([`provenance-dev-verification.md`](provenance-dev-verification.md)).
-Not merged: it is three draft pull requests, [#253](https://github.com/dClimate/tessera-embeddings/pull/253)
-(ingest), [#255](https://github.com/dClimate/tessera-embeddings/pull/255) (model and publication)
-and [#256](https://github.com/dClimate/tessera-embeddings/pull/256) (one registry column and the
-reader helpers), stacked on two in review, [#240](https://github.com/dClimate/tessera-embeddings/pull/240)
-and [#250](https://github.com/dClimate/tessera-embeddings/pull/250). It is meant to start with the
-first zone-year of the v2 campaign. The decisions are recorded in
+**Status.** Merged ([#253](https://github.com/dClimate/tessera-embeddings/pull/253) ingest,
+[#255](https://github.com/dClimate/tessera-embeddings/pull/255) model and publication,
+[#256](https://github.com/dClimate/tessera-embeddings/pull/256) registry column and reader helpers),
+tested end to end on the dev deployment on 2026-10-27
+([`provenance-dev-verification.md`](provenance-dev-verification.md)), and on by default in the
+global store's flows since 2026-12-02, so it starts with the first zone-year of the v2 campaign.
+The decisions are recorded in
 [ADR 035](../decisions/035-a-provenance-record-for-the-published-store.md).
 
 **What we would like from a reviewer.** Whether the record answers the questions users will ask
@@ -265,7 +264,9 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    for the retry, which publishes again. A record whose run never commits is never read: a reader
    reaches a run only through `source_runs`, which the store's own commits derive.
 
-**The switch.** One setting, `provenance`, off by default, is set in the ingest. Each mosaic
+**The switch.** One setting, `provenance`, is set in the ingest. It was off by default until
+2026-12-02, when it was turned on by default in the global store's flows (`IngestSettings`) ahead
+of the v2 campaign; the single-area flows keep it off. Each mosaic
 records whether it was built with the record, and a run that disagrees with an existing mosaic is
 refused with a reason rather than producing a half-recorded year. The model and publication
 follow the mosaics. A zone-year built with the switch off has no `provenance/` files and a null
@@ -402,7 +403,7 @@ The last column is the first draft's choice, where reviews of the plan or the bu
 | `source_runs` on the master only, recomputed at every merge and rebuild from the store's shard commits in the order they landed | also on run file rows, derived from the zone group's `runs` and `updates` records | the records keep a refill's earlier updates and name whichever refill recorded itself last, so they do not say which runs' shards a tile holds; a run file's copy would be a second account, and every merge rewrites the master's anyway | the master only |
 | a separate Icechunk store for the planes | arrays inside the published store | each run has its own dates; the published store and its conventions stay untouched | |
 | failure to publish fails the zone-year | publish best-effort and log | a zone-year can never be published without its record, and the retry repairs it | best-effort, then a gate |
-| one switch, off by default, recorded in the mosaic, mismatches refused | always on | internal and dev stores neither need it nor pay its ingest cost, and dev stores from before the change stay usable | always on, no ingest cost expected |
+| one switch, recorded in the mosaic, mismatches refused (off by default until 2026-12-02; now on in the global store's flows) | always on | internal and dev stores neither need it nor pay its ingest cost, and dev stores from before the change stay usable | always on, no ingest cost expected |
 
 ## 9. Left out
 
@@ -508,4 +509,5 @@ registry census, so a later repair can find a broken zone-year, is not built yet
 
 **Deploying.** The ingest stamps a fingerprint of its own code on every mosaic, and this change
 moves it, so the ingest half deploys while nothing is mid-ingest, as #240 and #250 do. The
-campaign's deployment in yield-embeddings turns the switch on, before its first ingest (§4).
+switch is on by default in the global store's flows (since 2026-12-02), so the campaign needs no
+setting of its own (§4).

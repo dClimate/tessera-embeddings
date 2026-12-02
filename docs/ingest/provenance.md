@@ -9,14 +9,21 @@ document covers the ingest's half. The whole record, and why it is shaped as it 
 
 ## The switch
 
-The record is for the public global store. Dev runs and Arbol's own internal stores do not need
-it, so it is off by default and nothing about a mosaic changes while it is off.
+The record is for the public global store, so it is on by default in the global store's flows and
+off in the single-area ones, which Arbol's internal stores use. Nothing about a mosaic changes while
+it is off.
 
-| where | how it is set |
-|---|---|
-| the campaign flows (`ingest-zone-year`, `run-global-campaign`, `fill-zones-sequential`) | `ingest_settings.provenance` |
-| the base ingest flows and their tasks | a flat `provenance` parameter |
-| the domain functions | `ingest_s2_roi_reflectance(provenance=…)`, `ingest_s1_roi_sar(provenance=…)` |
+| where | how it is set | default |
+|---|---|---|
+| the global store's flows (`ingest-zone-year`, `run-global-campaign`, `fill-zones-sequential`, targeted updates) | `ingest_settings.provenance` | on |
+| the base ingest flows and their tasks | a flat `provenance` parameter | off |
+| the domain functions | `ingest_s2_roi_reflectance(provenance=…)`, `ingest_s1_roi_sar(provenance=…)` | off |
+
+The default sits on `IngestSettings` rather than on a deployment because a dispatch that passes any
+`ingest_settings` replaces a registered dict whole. A dev test of the global store gets the record
+too; pass `ingest_settings.provenance=false` to leave it out. **A targeted update to the v1.1
+store must pass `ingest_settings.provenance=false`:** v1.1 publishes no record, and its mosaics were
+built without one.
 
 A mosaic records the choice in its ingest manifest as `provenance_version`, present only when the
 record is on. Like the manifest's other terms it is checked on every write, and its absence means
@@ -25,7 +32,8 @@ off:
 - a run with the switch on refuses a store seeded with it off, or seeded before the field existed;
 - a run with the switch off refuses a store seeded with it on, so a granule list can never fall
   short of its time axis;
-- a store from before the field resumes with the switch off, so existing dev stores stay usable.
+- a store from before the field resumes only with the switch off, so an existing dev mosaic built
+  without the record needs `ingest_settings.provenance=false`.
 
 The zone-year completion marker carries `provenance: true` when the switch is on, so a finished
 mosaic marked without the record is refused by a run that wants it rather than embedded silently.
