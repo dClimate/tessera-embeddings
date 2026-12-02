@@ -10,7 +10,8 @@ ingest time at zone scale; the second day's paired runs put that inside run-to-r
 The plan's size for the `granules` table was low by about half. The third day measured the plane
 layouts: chunking all dates together would make one-pixel reads ten times faster (finding 8).
 The fifth run measured the fusion-order planes in the adopted layout, every date × 512²: 33–41% larger than the
-rank they replace (finding 9).
+rank they replace (finding 9). A sixth run, on 2026-12-02, checked the record on a v2 column filled
+as two halves, as the v2 campaign will write it ("A v2 column, both halves").
 
 ## Setup
 
@@ -181,6 +182,35 @@ published record against the mosaics; nothing failed:
 No copy was set aside as `duplicate`, `unreadable` or `missing_bands`, and no day was skipped for a
 producer conflict or a failed read, in this area and year; those paths have unit tests only.
 
+### A v2 column, both halves
+
+On 2026-12-02, before the v2 campaign, the record was checked on the layout that campaign writes:
+the `v2-large` model in a UTM column group filled as two halves (ADRs 037 and 038).
+
+- **Code.** tessera-embeddings `main` at `fefde969`, deployed from the yield-embeddings branch
+  `dev/global-tessera-prov-v2`, with `ingest_settings.provenance=true` passed at dispatch (it
+  became the default in the global flows the same day, #281).
+- **Area.** Column `utm33`, year 2019: one shard north of the equator (`chunk_209_14`, Slovenia)
+  and two south of it (`chunk_577_26` and `chunk_578_26`, Namibia), from a mask of those tiles.
+  Store and registry under `s3://global-tessera-embeddings-dev/_prov-v2/global/`.
+- **Runs.** One per half, `v2-utm33n-2019-a9527c5c` and `v2-utm33s-2019-45d890b4`. The fill of
+  both halves took 36 minutes.
+
+Every check passed, read from the published record alone:
+
+- the `granules` table names only `sentinel-2-l2a` for 2019, the collection the source table
+  assigns that year; every fused row has a fusion order and no other row does;
+- `shard_dates` holds exactly the two runs, each wrote only its own half's shard rows, and every
+  source it names is a `granules` row;
+- all 495 shard-date rows equal their `pixel_sources` planes (sources and valid-pixel counts, every
+  shard, every date), the planes are `int16`, and each run's group records `mode: fill` and the
+  snapshots of its rows;
+- the reader (`ProvenanceRecord`, `locate`) names a granule for every date at a point in each
+  half, through that half's own run, and the optical asset URLs it returns answered HTTP 200.
+
+One defect surfaced outside the record: yield-embeddings' per-cell validator could not read a v2
+store, so both cells finished without a verdict. Fixed in yield-embeddings #127.
+
 ## What it costs
 
 ### Ingest time
@@ -330,4 +360,6 @@ unregistered, and the yield-embeddings branch `dev/global-tessera-provenance` an
 including the layout test's planes, the 11 deployments of `dev/global-tessera-prov-signed`, and
 that branch. On the fourth day, `_prov-lineage/` in both dev buckets, the 11 deployments of
 `dev/global-tessera-prov-lineage`, and that branch. After the fifth run, `_prov-fusion/` in both
-dev buckets, the 11 deployments of `dev/global-tessera-prov-fusion`, and that branch.
+dev buckets, the 11 deployments of `dev/global-tessera-prov-fusion`, and that branch. After the
+sixth, `_prov-v2/` in both dev buckets, the 11 deployments of `dev/global-tessera-prov-v2`, and
+that branch.
