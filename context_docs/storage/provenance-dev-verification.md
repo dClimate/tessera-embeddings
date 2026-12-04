@@ -189,20 +189,24 @@ UTM zone, and fills each zone in two separate runs: one for the part north of th
 for the part south of it (ADRs 037 and 038). Before launching that campaign, on 2026-12-02, we
 checked that the provenance record still comes out right when a zone is written this way.
 
-**What we ran.** We filled UTM zone 33 for 2019 on the dev account, from three tiles: one north of
-the equator, in Slovenia, and two south of it, in Namibia. That took two runs, one per half, and 36
-minutes in all. The code was tessera-embeddings `main` at `fefde969`, with provenance switched on
+**What we ran.** We filled UTM zone 33 for 2019 on the dev account, from three shards (2048-pixel
+blocks): one north of the equator, in Slovenia, and two south of it, in Namibia. That took two
+runs, one per half, and 36 minutes in all. The code was tessera-embeddings `main` at `fefde969`, with provenance switched on
 at dispatch; it became the default for global runs the same day (#281).
 
 **What we checked.** Everything below was read from the published provenance record alone, and all
 of it passed:
 
 - Every 2019 image came from the collection the source table assigns that year, Earth Search's
-  `sentinel-2-l2a`. Where several images from one day were merged, the record gives the order.
-- Each run recorded only the tiles in its own half, and neither overwrote the other's records.
-- For all 495 tile-dates, the table of which images were used matches the per-pixel record exactly.
+  `sentinel-2-l2a`. Only images merged with others on the same day carry a merge order.
+- Each run recorded only the shards in its own half, and neither overwrote the other's records.
+- For all 495 shard-dates, the table of which images were used matches the per-pixel record exactly.
 - Asking the record which image was used at a given point and date gave an answer in both halves,
   and the image links it returned worked.
+
+Smaller checks also passed: every image the per-day table names is in the image table, the
+per-pixel planes are 16-bit integers, and each run's record says it was a fill and names the
+snapshots of its rows.
 
 **What went wrong.** Nothing in the record. The test did show that the yield-embeddings tool that
 checks each finished zone-year could not read a v2 store, so neither half got a check result. That
