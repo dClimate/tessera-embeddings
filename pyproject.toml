@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Distributed satellite data ingestion and Tessera embedding generation"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 authors = [
     { name = "Evan Schechter", email = "evan@arbol.io" },
     { name = "Robert Banick", email = "robert.banick@arbol.io" },
@@ -15,7 +15,7 @@ classifiers = [
     # Versions must match the CI matrix in .github/workflows/unit.yml.
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Topic :: Scientific/Engineering :: GIS",
