@@ -1,7 +1,7 @@
 # The provenance record: dev verification
 
 The end-to-end checks of the provenance record ([ADR 035](../decisions/035-a-provenance-record-for-the-published-store.md);
-PRs #253, #255 and #256) on global-tessera-dev, over five runs: the first layout on 2026-10-27,
+PRs #253, #255 and #256) on global-tessera-dev, over six runs: the first layout on 2026-10-27,
 its ingest cost on 2026-10-28, on 2026-11-10 the signed planes, the copies set aside with a
 status, and the days skipped whole, on twelve shards, and on 2026-11-12 `source_runs` derived from
 the store's shard commits, then planes holding the signed fusion order.
@@ -10,7 +10,8 @@ ingest time at zone scale; the second day's paired runs put that inside run-to-r
 The plan's size for the `granules` table was low by about half. The third day measured the plane
 layouts: chunking all dates together would make one-pixel reads ten times faster (finding 8).
 The fifth run measured the fusion-order planes in the adopted layout, every date × 512²: 33–41% larger than the
-rank they replace (finding 9).
+rank they replace (finding 9). A sixth run, on 2026-12-02, checked the record on the v2 store layout,
+where each UTM zone is filled in two runs, one each side of the equator ("The v2 layout").
 
 ## Setup
 
@@ -181,6 +182,40 @@ published record against the mosaics; nothing failed:
 No copy was set aside as `duplicate`, `unreadable` or `missing_bands`, and no day was skipped for a
 producer conflict or a failed read, in this area and year; those paths have unit tests only.
 
+### The v2 layout
+
+The v2 campaign stores its data differently from v1.1. It uses the v2 model, groups the data by
+UTM zone, and fills each zone in two separate runs: one for the part north of the equator and one
+for the part south of it (ADRs 037 and 038). Before launching that campaign, on 2026-12-02, we
+checked that the provenance record still comes out right when a zone is written this way.
+
+**What we ran.** We filled UTM zone 33 for 2019 on the dev account, from three shards (2048-pixel
+blocks): one north of the equator, in Slovenia, and two south of it, in Namibia. That took two
+runs, one per half, and 36 minutes in all. The code was tessera-embeddings `main` at `fefde969`, with provenance switched on
+at dispatch; it became the default for global runs the same day (#281).
+
+**What we checked.** Everything below was read from the published provenance record alone, and all
+of it passed:
+
+- Every 2019 image came from the collection the source table assigns that year, Earth Search's
+  `sentinel-2-l2a`. Only images merged with others on the same day carry a merge order.
+- Each run recorded only the shards in its own half, and neither overwrote the other's records.
+- For all 495 shard-dates, the table of which images were used matches the per-pixel record exactly.
+- Asking the record which image was used at a given point and date gave an answer in both halves,
+  and the image links it returned worked.
+
+Smaller checks also passed: every image the per-day table names is in the image table, the
+per-pixel planes are 16-bit integers, and each run's record says it was a fill and names the
+snapshots of its rows.
+
+**What went wrong.** Nothing in the record. The test did show that the yield-embeddings tool that
+checks each finished zone-year could not read a v2 store, so neither half got a check result. That
+is fixed in Arbol-Project/yield-embeddings#127.
+
+For audit: the runs were `v2-utm33n-2019-a9527c5c` and `v2-utm33s-2019-45d890b4`, deployed from
+the yield-embeddings branch `dev/global-tessera-prov-v2`, and the store and registry were under
+`s3://global-tessera-embeddings-dev/_prov-v2/global/` (since deleted).
+
 ## What it costs
 
 ### Ingest time
@@ -330,4 +365,6 @@ unregistered, and the yield-embeddings branch `dev/global-tessera-provenance` an
 including the layout test's planes, the 11 deployments of `dev/global-tessera-prov-signed`, and
 that branch. On the fourth day, `_prov-lineage/` in both dev buckets, the 11 deployments of
 `dev/global-tessera-prov-lineage`, and that branch. After the fifth run, `_prov-fusion/` in both
-dev buckets, the 11 deployments of `dev/global-tessera-prov-fusion`, and that branch.
+dev buckets, the 11 deployments of `dev/global-tessera-prov-fusion`, and that branch. After the
+sixth, `_prov-v2/` in both dev buckets, the 11 deployments of `dev/global-tessera-prov-v2`, and
+that branch.
