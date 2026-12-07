@@ -185,7 +185,8 @@ readable without an account) is the backup if Source Cooperative fails.
 
 **A check that the readings sit in the right place.** A mistake in our reading code, such as
 reading a file upside down, would go unnoticed in the scores, so a few dozen readings are checked
-for position: each 10 m reading is compared with the file's own low-resolution version of the same
+for position: each 10 m reading is compared with the same Source Cooperative file's own
+low-resolution version of the same
 spot, and a few points on coastlines are read to confirm land and water fall on the right side.
 Our store's readings get the same check.
 
