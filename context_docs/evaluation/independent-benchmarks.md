@@ -393,7 +393,8 @@ be fetched is a stored chunk of 256 × 256 pixels
 about 5%. Labels in the same chunk share a fetch, so the whole read is at most about 6 TB. The store
 is in AWS us-west-2. Reading 6 TB in a few hours needs many reads at once and about 5 gigabits a
 second of network. One AlphaEarth pixel fetches perhaps 30–60 MB (one compressed square from each
-of 64 layers); labels within about 10 km of each other share the fetches.
+of 64 layers); labels within about 10 km of each other share the fetches. Both buckets are in us-west-2, so there
+is no transfer charge and the cost is mostly machine time.
 
 ## Appendix: where Clay's TESSERA figures came from
 
