@@ -27,7 +27,7 @@ what was there on a given day, unless that version has since been deleted (see
 [step 4](#4-record-where-every-number-came-from)). The store follows the standard UTM map
 projection: it divides the world into 60 north–south strips, each 6° of longitude wide (the UTM
 zones), and splits each strip into a northern and a southern half, each with its own flat map grid
-in metres: 120 **groups** in all. It is built in **tiles**: squares of 2048 × 2048 pixels, about
+in metres: 120 **groups** in all. It is built in **processing shards**: squares of 2048 × 2048 pixels, about
 20 km a side. The store proposed for scoring holds TESSERA v1.1. A newer model, TESSERA v2, is
 being run worldwide; its store is not yet complete.
 
@@ -158,7 +158,7 @@ labels can be scored apart.
 
 **One place follows a looser rule.** In October 2026 three updates embedded any pixel with at
 least one clear view. Two of them, which refilled gaps in Latin America and added small islands,
-cover only 2024–2025, after the label years. The third, on 23 October, refilled the 679 tiles
+cover only 2024–2025, after the label years. The third, on 23 October, refilled the 679 processing shards
 touching Kenya for 2020, which falls within the label years. The store records each update against
 the groups and years it changed, and the table keeps each pixel's number of views, so labels read
 from those pixels can be picked out.
@@ -251,8 +251,8 @@ Each results file records:
 
 Old store versions can be deleted during routine maintenance. This proposal commits us to give
 each version that gets scored a permanent name (for example `benchmark-v1.1-2026-12`) and never to
-delete a named version, as was already done for the store as it stood before the Kenya update
-(`update-infill-kenya-2020-base`). If nothing has changed since the last update, the new name points
+delete a named version. The store as it stood before the Kenya update has been kept the same way so
+far (`update-infill-kenya-2020-base`), though that tag is not yet protected. If nothing has changed since the last update, the new name points
 at the same version as that update's closing tag. A kept version holds the data later updates
 replace: about 365 GB for an update the size of Kenya's. These names are listed as permanent in
 [`docs/updates.md`](../../docs/updates.md), the steps maintainers follow. This matters because the v1.1 store has already changed since its
@@ -289,9 +289,9 @@ share the list of labels they scored, a label-for-label check becomes possible.
 ## Where this fits, and its limits
 
 Our six-area test decides, before a worldwide run, whether a new version of the pipeline is fit to
-run. It produces embeddings for 1,099 tiles: every tile in six areas chosen because they hold many
+run. It produces embeddings for 1,099 processing shards: every one in six areas chosen because they hold many
 labels. This benchmark instead describes a finished product to others. Its labels are scattered
-over about 79,000 tiles, so it is scored only on stores already produced: v1.1 now, and v2 once its
+over about 79,000 processing shards, so it is scored only on stores already produced: v1.1 now, and v2 once its
 worldwide store is complete.
 
 **The benchmark may favour AlphaEarth.** These are the labels AlphaEarth's own team chose to
@@ -317,7 +317,7 @@ but it needs beside it a benchmark that was never used to choose v2.
 | Reading AlphaEarth through Google Earth Engine | Rejected: it charges for use, is awkward to script, and is not how files are read anywhere else in this work. |
 | Benchmarks of image snippets (such as the SatML leaderboard and GEO-Bench, two public collections of image-based tasks), run through our model | Not possible: our model needs a year of images of each pixel, and a snippet holds one date. |
 | The same benchmarks, read from our store over each snippet's area | Possible for snippets with a location and a date from 2017 on, though one date is then compared with a year's summary. A later step, if this benchmark leaves a gap. |
-| Producing embeddings early to score v2 before its worldwide run | The labels are spread over about 79,000 tiles. Only finished stores are scored. |
+| Producing embeddings early to score v2 before its worldwide run | The labels are spread over about 79,000 processing shards. Only finished stores are scored. |
 | A TorchGeo reader for our store | TorchGeo, a widely used library for machine learning on maps, has included a TESSERA dataset since version 0.9 (released 14 February 2026), but it reads Cambridge's downloadable image files, not our store. A reader for our store would be more code to maintain and would not help this comparison. |
 
 ## Risks
@@ -443,7 +443,7 @@ From Table 2 of the Clay v1.5 paper and its caption:
 - TorchGeo's TESSERA dataset:
   [`torchgeo/datasets/tessera.py`](https://github.com/microsoft/torchgeo/blob/v0.9.0/torchgeo/datasets/tessera.py)
   at version 0.9.0.
-- Label and tile counts: computed on 2026-12-04 from the label files; to be replaced by the
+- Label and processing-shard counts: computed on 2026-12-04 from the label files; to be replaced by the
   reading's own counts. Coverage: estimated the same day from the store's records.
 - The October 2026 updates: [`context_docs/campaign/latin-america-update.md`](../campaign/latin-america-update.md)
   for Latin America; the Kenya update is recorded in the store itself (see the first appendix).
