@@ -233,7 +233,9 @@ squares of labels for both models.
 Each results file records:
 
 - the version of our code, with fingerprints of our scoring script and of the copied Clay file;
-- the settings that change the results, and the versions of the software used;
+- the scoring choices: the training sizes, the random seeds, the number of re-picks of test labels
+  and the size of the squares they are drawn in, and the classifier settings;
+- the versions of the software used;
 - the label set's version and a fingerprint of its files;
 - the store and the version read;
 - each AlphaEarth file read, with the storage service's fingerprint of it and which copy it came
