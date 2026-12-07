@@ -392,3 +392,14 @@ class TestSavedManifestPreload:
         monkeypatch.setattr(icechunk.Repository, "save_config", lambda self: None)
         with pytest.raises(RuntimeError, match="preload did not change"):
             global_store.set_saved_manifest_preload(seeded, enabled=False)
+
+
+def test_the_seed_s_land_mask_is_recorded_on_the_root(seeded_store):
+    """No mask records nothing; a mask is recorded once, and recording it again writes nothing."""
+    store = seeded_store([_ZA], years=(2025,))
+    repo = global_store.open_global_repo(store)
+    mask = {"registry": "s3://bucket/land-mask.txt", "sha256": "ab" * 32, "cells": 3}
+    assert global_store.record_land_mask(repo, None) is None
+    assert global_store.record_land_mask(repo, mask) is not None
+    assert zarr_store.open_store_as_zarr_group(store).attrs[global_store.LAND_MASK_ATTR] == mask
+    assert global_store.record_land_mask(repo, mask) is None

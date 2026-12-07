@@ -30,6 +30,8 @@ The store records all of this in its root attributes, so you can check it agains
 `geoemb:dimensions`, `geoemb:source_data` listing the Sentinel-2 and OPERA archives it read,
 `optical_min_obs`, the quality rule described below, and, where recorded, `inference_stack`, the
 PyTorch and CUDA that computed the embeddings (every published year: PyTorch 2.5.1 with CUDA 12.1).
+A store seeded with a land mask also records it as `land_mask`: the registry's address, SHA-256 and
+cell count, as given to the seed. Nothing checks later fills or updates against it, and an update may use another mask. The v1.1 store predates this and records none (see "What counts as land").
 Every write into the store must match all of these; moving the store to another PyTorch is a
 deliberate restamp after an equivalence check, not a flag. Each zone group adds its own `crs`, `proj:*` and `spatial:*` metadata, plus `years_complete` and `runs`, the fill behind each
 year. A year a targeted update has since rewritten in part also has `updates`, a list per year of
@@ -46,7 +48,9 @@ group's `years_complete` before using it**. 2022 onwards covers all 120 zones.
 The mask arrives from GeoTESSERA as about 1.59 million GeoTIFFs, one per 0.1° cell, at
 `s3://tessera-embeddings/v1.1/global_0.1_degree_tiff_all/` alongside a `registry.txt` listing
 them. Every listed tile is entirely ones, so the listing itself is the mask and there is no
-per-pixel land signal to read.
+per-pixel land signal to read. The seed records the registry it is given (`land_mask` on the
+`seed-global-store` flow) on the store's root; the v1.1 store was seeded before it could, so its
+mask is the one named here.
 
 Coverage extends about one cell, roughly 11 km, into the sea, since some users wanted a
 generous ocean margin. A tile counts as live when any cell's footprint touches it, so expect

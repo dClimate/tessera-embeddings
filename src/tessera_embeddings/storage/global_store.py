@@ -543,6 +543,26 @@ def stamp_root_identity(
     return session.commit(commit_msg or "stamp root identity on an already-seeded store")
 
 
+#: Root attribute naming the land mask a store was built from: the registry's address, its
+#: SHA-256 and its cell count. Descriptive only — no fill or update reads it.
+LAND_MASK_ATTR = "land_mask"
+
+
+def record_land_mask(repo: icechunk.Repository, mask: Mapping[str, str | int] | None) -> str | None:
+    """Record ``mask`` on the store's root as :data:`LAND_MASK_ATTR`, in its own commit.
+
+    Returns the snapshot, or ``None`` when there is no mask or the root already records it.
+    """
+    if mask is None:
+        return None
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    if root.attrs.get(LAND_MASK_ATTR) == dict(mask):
+        return None
+    root.attrs[LAND_MASK_ATTR] = dict(mask)
+    return session.commit(f"record land mask {mask.get('registry')}")
+
+
 def _stamp_identity(
     root: zarr.Group,
     layout: StoreLayout,

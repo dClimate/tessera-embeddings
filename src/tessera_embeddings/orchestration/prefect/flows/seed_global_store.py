@@ -23,6 +23,7 @@ from tessera_embeddings.config.inference import DEFAULT_MODEL_VERSION, ModelVers
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.config.store_geometry import level0, spatial_dims_of
 from tessera_embeddings.config.store_layout import layout_for
+from tessera_embeddings.ingest.land_mask import read_registry
 from tessera_embeddings.storage.campaign import campaign_status
 from tessera_embeddings.storage.global_store import (
     _check_layout_matches,
@@ -30,12 +31,21 @@ from tessera_embeddings.storage.global_store import (
     create_global_repo,
     missing_seeded_arrays,
     open_global_repo,
+    record_land_mask,
     seed_zone_groups,
     stamp_root_identity,
 )
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS, read_time_values, year_of
 from tessera_embeddings.storage.zarr_store import is_missing_repo
 from tessera_embeddings.storage.zone_grid import zone_layout_of, zones
+
+
+def _land_mask_record(address: str | None) -> dict[str, str | int] | None:
+    """The ``land_mask`` root attr for the registry at ``address``: address, SHA-256, cell count."""
+    if not address:
+        return None
+    names, sha = read_registry(address)
+    return {"registry": address, "sha256": sha, "cells": len(names)}
 
 
 @flow(name="seed-global-store")
@@ -46,6 +56,7 @@ def seed_global_store(
     years: tuple[int, ...] = CAMPAIGN_YEARS,
     model_version: ModelVersion = DEFAULT_MODEL_VERSION,
     optical_min_obs: int | None = None,
+    land_mask: str | None = None,
     s3_region: str | None = None,
 ) -> dict[str, Any]:
     """Create the global-store repo (if absent) and seed every unseeded zone group.
@@ -66,6 +77,10 @@ def seed_global_store(
             contains, can never be changed for this store afterwards, and a value inherited
             from whatever a module happened to hold is not a decision anyone took. ``None``
             seeds a store with no such rule, as older stores have.
+        land_mask: Address of the land-mask cell list the store's cells come from (one
+            ``grid_<lon>_<lat>.tiff`` name per line). The seed reads it and records its address,
+            SHA-256 and cell count on the root as ``land_mask``, so the published store names its
+            own mask. ``None`` records nothing.
         s3_region: Optional S3 region for the global store, forwarded to open/create — like
             the campaign and fill paths, so a non-default-region deployment can seed at all.
 
@@ -87,6 +102,10 @@ def seed_global_store(
     # returns the task-role provider unchanged for our own buckets, so the substitution only
     # happens where it is required.
     store_credentials = icechunk_credentials_for(store_path, iam_icechunk_credentials)
+
+    # Read before anything is created, so a wrong address fails the seed rather than leaving a
+    # store that names no mask.
+    mask = _land_mask_record(land_mask)
 
     # Open-or-create with the global config (manifest split + preload). A missing repo raises
     # on open; create_global_repo persists the config via save_config.
@@ -225,6 +244,7 @@ def seed_global_store(
                 snapshot,
                 optical_min_obs if optical_min_obs is not None else "no rule",
             )
+        record_land_mask(repo, mask)
         log.info("All %d zone groups already seeded in %s", len(all_zones), store_path)
         return {"store_path": store_path, "seeded_now": 0, "already_seeded": len(seeded), "total": len(all_zones)}
 
@@ -244,6 +264,7 @@ def seed_global_store(
         optical_min_obs=optical_min_obs,
         commit_msg=f"seed {len(todo)} zone group(s)",
     )
+    record_land_mask(repo, mask)
     log.info(
         "Seeded %d zone group(s) into %s (%s); minimum optical depth %s",
         len(todo),
