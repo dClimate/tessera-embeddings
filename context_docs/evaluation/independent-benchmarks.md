@@ -275,7 +275,7 @@ Source Cooperative, through geotessera. Our numbers will
 differ from Clay's, for four reasons:
 
 - Clay tested on at most 50 labels per class (500 for the number-valued tasks), a small share of
-  the published test sets; we use the published test sets, less the labels either model cannot
+  the published test sets; we use the published test sets, less the labels any of the three models cannot
   read.
 - Clay kept only the labels every model in its comparison could read; we compare three models.
 - Clay's records disagree on which year it read for each label
@@ -322,7 +322,7 @@ but it needs beside it a benchmark that was never used to choose v2.
 |---|---|
 | Inventing our own scoring method | Others would have to check a new method. Clay's is short, openly licensed, and already used on these labels by an independent group. |
 | The AlphaEarth paper's or the TESSERA v2 paper's own scoring | Each would line our numbers up with that one paper. The cost of choosing Clay's: our numbers do not sit directly beside those papers' figures. |
-| Clay's smaller test sets | The published test sets, less the labels either model cannot read, give steadier scores that line up with anyone using the published split. |
+| Clay's smaller test sets | The published test sets, less the labels any of the three models cannot read, give steadier scores that line up with anyone using the published split. |
 | Counting a label with no embedding as a wrong answer | A stricter comparison that rewards coverage. Reporting coverage separately shows the same thing without mixing it into accuracy. |
 | Reading with `geotessera`, the library Clay used | By default it reads a copy of the store that keeps no past versions ([`store.py`](https://github.com/ucam-eo/geotessera/blob/db254871a12dff3d02478c439fa4ac0b033e90cd/geotessera/store.py)), so a score could not be tied to a version. The plain reading code in our own docs is what users run. |
 | Reading the second copy of our store on Source Cooperative, in a simpler format | It keeps no past versions, so a score could not be tied to a version. |
