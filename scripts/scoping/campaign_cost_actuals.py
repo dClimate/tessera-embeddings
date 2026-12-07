@@ -62,6 +62,7 @@ PRICING_LOCATION = "US West (Oregon)"
 EC2_TYPES = {
     "USW2-BoxUsage:g5.2xlarge": "g5.2xlarge",
     "USW2-BoxUsage:g6e.xlarge": "g6e.xlarge",
+    "USW2-BoxUsage:g7e.2xlarge": "g7e.2xlarge",
     "USW2-BoxUsage:m5.2xlarge": "m5.2xlarge",
     "USW2-BoxUsage:c8gn.48xlarge": "c8gn.48xlarge",
 }
@@ -91,7 +92,7 @@ STORAGE_TYPE = "USW2-TimedStorage-ByteHrs"
 #: whose only total silently includes it invites that total to be quoted as the campaign's cost.
 #: Both subtotals are printed; only the campaign one is comparable with the cost model.
 GROUPS = (
-    ("graphics cards", ("USW2-BoxUsage:g5.2xlarge", "USW2-BoxUsage:g6e.xlarge"), True),
+    ("graphics cards", ("USW2-BoxUsage:g5.2xlarge", "USW2-BoxUsage:g6e.xlarge", "USW2-BoxUsage:g7e.2xlarge"), True),
     ("Fargate containers", ("USW2-Fargate-vCPU-Hours:perCPU", "USW2-Fargate-GB-Hours"), True),
     ("Fargate containers, ARM", ("USW2-Fargate-ARM-vCPU-Hours:perCPU", "USW2-Fargate-ARM-GB-Hours"), True),
     ("S3 storage", (STORAGE_TYPE,), True),
