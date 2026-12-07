@@ -394,13 +394,21 @@ class TestSavedManifestPreload:
             global_store.set_saved_manifest_preload(seeded, enabled=False)
 
 
-def test_the_land_mask_is_recorded_once_and_never_replaced(seeded_store):
-    """The root names its mask; recording the same one again is a no-op, a different one is refused."""
+@pytest.mark.parametrize(
+    ("first", "holds_data", "recorded"),
+    [
+        pytest.param(None, False, "mask", id="unrecorded-and-empty: recorded"),
+        pytest.param("other", False, "other", id="different-mask: kept, warned"),
+        pytest.param(None, True, None, id="holds-data: not recorded, warned"),
+    ],
+)
+def test_only_an_empty_store_naming_no_mask_gets_one(seeded_store, caplog, first, holds_data, recorded):
+    """The root names the mask it was seeded with; anything later warns and changes nothing."""
     store = seeded_store([_ZA], years=(2025,))
     repo = global_store.open_global_repo(store)
-    mask = {"registry": "s3://bucket/v2/registry.txt", "sha256": "ab" * 32, "cells": 3}
-    assert global_store.record_land_mask(repo, mask) is not None
-    assert zarr_store.open_store_as_zarr_group(store).attrs[global_store.LAND_MASK_ATTR] == mask
-    assert global_store.record_land_mask(repo, mask) is None
-    with pytest.raises(ValueError, match="already records land mask"):
-        global_store.record_land_mask(repo, {**mask, "sha256": "cd" * 32})
+    masks = {k: {"registry": f"s3://bucket/{k}.txt", "sha256": k, "cells": 1} for k in ("mask", "other")}
+    if first:
+        global_store.record_land_mask(repo, masks[first], holds_data=False)
+    global_store.record_land_mask(repo, masks["mask"], holds_data=holds_data)
+    assert zarr_store.open_store_as_zarr_group(store).attrs.get(global_store.LAND_MASK_ATTR) == masks.get(recorded)
+    assert ("Not recording land mask" in caplog.text) == (recorded != "mask")

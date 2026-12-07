@@ -26,7 +26,6 @@ from tessera_embeddings.config.store_layout import layout_for
 from tessera_embeddings.ingest.land_mask import read_registry
 from tessera_embeddings.storage.campaign import campaign_status
 from tessera_embeddings.storage.global_store import (
-    LAND_MASK_ATTR,
     _check_layout_matches,
     check_root_identity,
     create_global_repo,
@@ -39,6 +38,14 @@ from tessera_embeddings.storage.global_store import (
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS, read_time_values, year_of
 from tessera_embeddings.storage.zarr_store import is_missing_repo
 from tessera_embeddings.storage.zone_grid import zone_layout_of, zones
+
+
+def _land_mask_record(address: str | None) -> dict[str, str | int] | None:
+    """The ``land_mask`` root attr for the registry at ``address``: address, SHA-256, cell count."""
+    if not address:
+        return None
+    names, sha = read_registry(address)
+    return {"registry": address, "sha256": sha, "cells": len(names)}
 
 
 @flow(name="seed-global-store")
@@ -70,10 +77,11 @@ def seed_global_store(
             contains, can never be changed for this store afterwards, and a value inherited
             from whatever a module happened to hold is not a decision anyone took. ``None``
             seeds a store with no such rule, as older stores have.
-        land_mask: Address of the land-mask registry (``registry.txt``) the store's cells come
-            from. The seed reads it and records its address, SHA-256 and cell count on the root
-            as ``land_mask``, so the published store names its own mask. Refused if the store
-            already records a different one. ``None`` records nothing.
+        land_mask: Address of the land-mask cell list the store's cells come from (one
+            ``grid_<lon>_<lat>.tiff`` name per line). The seed reads it and records its address,
+            SHA-256 and cell count on the root as ``land_mask``, so the published store names its
+            own mask. A store that already records a different mask, or holds data and records
+            none, is left as it is with a warning. ``None`` records nothing.
         s3_region: Optional S3 region for the global store, forwarded to open/create — like
             the campaign and fill paths, so a non-default-region deployment can seed at all.
 
@@ -98,10 +106,7 @@ def seed_global_store(
 
     # Read before anything is created, so a wrong address fails the seed rather than leaving a
     # store that names no mask.
-    mask: dict[str, str | int] | None = None
-    if land_mask:
-        names, sha = read_registry(land_mask)
-        mask = {"registry": land_mask, "sha256": sha, "cells": len(names)}
+    mask = _land_mask_record(land_mask)
 
     # Open-or-create with the global config (manifest split + preload). A missing repo raises
     # on open; create_global_repo persists the config via save_config.
@@ -240,13 +245,7 @@ def seed_global_store(
                 snapshot,
                 optical_min_obs if optical_min_obs is not None else "no rule",
             )
-        if mask:
-            if cells_landed and LAND_MASK_ATTR not in root_attrs:
-                raise ValueError(
-                    f"Store {store_path} holds {cells_landed} landed cell(s) and records no land mask; "
-                    "refusing to name one after the fact"
-                )
-            record_land_mask(repo, mask)
+        record_land_mask(repo, mask, holds_data=bool(cells_landed))
         log.info("All %d zone groups already seeded in %s", len(all_zones), store_path)
         return {"store_path": store_path, "seeded_now": 0, "already_seeded": len(seeded), "total": len(all_zones)}
 
@@ -266,8 +265,7 @@ def seed_global_store(
         optical_min_obs=optical_min_obs,
         commit_msg=f"seed {len(todo)} zone group(s)",
     )
-    if mask:
-        record_land_mask(repo, mask)
+    record_land_mask(repo, mask, holds_data=bool(cells_landed))
     log.info(
         "Seeded %d zone group(s) into %s (%s); minimum optical depth %s",
         len(todo),
