@@ -67,8 +67,7 @@ our store a published number was read from.
 2. It does not score benchmarks made of image snippets (see
    [Alternatives considered](#alternatives-considered)).
 3. It does not test the TESSERA model run in other ways, only the yearly embeddings we publish.
-4. It does not change our six-area test. Problems found in that test's scoring while writing this
-   are left for a separate proposal.
+4. It does not change our six-area test.
 
 ## The benchmark: the AlphaEarth evaluation labels
 
