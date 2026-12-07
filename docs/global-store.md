@@ -31,7 +31,7 @@ The store records all of this in its root attributes, so you can check it agains
 `optical_min_obs`, the quality rule described below, and, where recorded, `inference_stack`, the
 PyTorch and CUDA that computed the embeddings (every published year: PyTorch 2.5.1 with CUDA 12.1).
 A store seeded with a land mask also records it as `land_mask`: the registry's address, SHA-256 and
-cell count, as given to the seed. It names the mask the store was seeded for; nothing checks later fills or updates against it, and an update may deliberately use another. The v1.1 store predates this and records none (see "What counts as land").
+cell count, as given to the seed. Nothing checks later fills or updates against it, and an update may use another mask. The v1.1 store predates this and records none (see "What counts as land").
 Every write into the store must match all of these; moving the store to another PyTorch is a
 deliberate restamp after an equivalence check, not a flag. Each zone group adds its own `crs`, `proj:*` and `spatial:*` metadata, plus `years_complete` and `runs`, the fill behind each
 year. A year a targeted update has since rewritten in part also has `updates`, a list per year of

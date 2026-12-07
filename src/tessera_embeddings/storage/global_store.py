@@ -548,31 +548,19 @@ def stamp_root_identity(
 LAND_MASK_ATTR = "land_mask"
 
 
-def record_land_mask(
-    repo: icechunk.Repository, mask: Mapping[str, str | int] | None, *, holds_data: bool
-) -> str | None:
+def record_land_mask(repo: icechunk.Repository, mask: Mapping[str, str | int] | None) -> str | None:
     """Record ``mask`` on the store's root as :data:`LAND_MASK_ATTR`, in its own commit.
 
-    Returns the snapshot, or ``None`` when nothing was written. Only a store that records no mask
-    and holds no data is written to: the attr says which cells the store was seeded for, so a
-    different mask, or one named after cells have landed, only logs a warning and leaves the root
-    as it is. Using another mask later (an update over a different cell list) is allowed.
+    Returns the snapshot, or ``None`` when there is no mask or the root already records it.
     """
     if mask is None:
         return None
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="a")
-    recorded = root.attrs.get(LAND_MASK_ATTR)
-    if recorded is None and not holds_data:
-        root.attrs[LAND_MASK_ATTR] = dict(mask)
-        return session.commit(f"record land mask {mask.get('registry')}")
-    if recorded != dict(mask):
-        logger.warning(
-            "Not recording land mask %s: the store %s. Its root is left as it is.",
-            mask.get("registry"),
-            f"already records {recorded.get('registry')}" if isinstance(recorded, dict) else "already holds data",
-        )
-    return None
+    if root.attrs.get(LAND_MASK_ATTR) == dict(mask):
+        return None
+    root.attrs[LAND_MASK_ATTR] = dict(mask)
+    return session.commit(f"record land mask {mask.get('registry')}")
 
 
 def _stamp_identity(

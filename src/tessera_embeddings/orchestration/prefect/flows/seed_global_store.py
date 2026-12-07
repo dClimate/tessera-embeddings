@@ -80,8 +80,7 @@ def seed_global_store(
         land_mask: Address of the land-mask cell list the store's cells come from (one
             ``grid_<lon>_<lat>.tiff`` name per line). The seed reads it and records its address,
             SHA-256 and cell count on the root as ``land_mask``, so the published store names its
-            own mask. A store that already records a different mask, or holds data and records
-            none, is left as it is with a warning. ``None`` records nothing.
+            own mask. ``None`` records nothing.
         s3_region: Optional S3 region for the global store, forwarded to open/create — like
             the campaign and fill paths, so a non-default-region deployment can seed at all.
 
@@ -245,7 +244,7 @@ def seed_global_store(
                 snapshot,
                 optical_min_obs if optical_min_obs is not None else "no rule",
             )
-        record_land_mask(repo, mask, holds_data=bool(cells_landed))
+        record_land_mask(repo, mask)
         log.info("All %d zone groups already seeded in %s", len(all_zones), store_path)
         return {"store_path": store_path, "seeded_now": 0, "already_seeded": len(seeded), "total": len(all_zones)}
 
@@ -265,7 +264,7 @@ def seed_global_store(
         optical_min_obs=optical_min_obs,
         commit_msg=f"seed {len(todo)} zone group(s)",
     )
-    record_land_mask(repo, mask, holds_data=bool(cells_landed))
+    record_land_mask(repo, mask)
     log.info(
         "Seeded %d zone group(s) into %s (%s); minimum optical depth %s",
         len(todo),

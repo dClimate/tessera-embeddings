@@ -307,17 +307,6 @@ def test_the_seed_records_the_land_mask_it_is_given(monkeypatch, land_mask):
     _capture_seed(monkeypatch)
     monkeypatch.setattr(mod, "read_registry", lambda uri: (["grid_0.05_0.05.tiff", "grid_0.15_0.05.tiff"], "ab" * 32))
     recorded: list = []
-    monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask, holds_data: recorded.append((mask, holds_data)))
+    monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask: recorded.append(mask))
     mod.seed_global_store.fn(paths=_PATHS, model_version="v2-large", land_mask=land_mask)
-    expected = {"registry": land_mask, "sha256": "ab" * 32, "cells": 2} if land_mask else None
-    assert recorded == [(expected, False)]
-
-
-def test_a_filled_store_tells_the_record_it_holds_data(monkeypatch):
-    """The refusal to name a mask after the fact needs to know the store already holds cells."""
-    _seeded(monkeypatch, {"geoemb:model": "tessera-v1.1"}, cells_landed=4, seeded_zones=120)
-    monkeypatch.setattr(mod, "check_root_identity", lambda *a, **k: None)
-    seen: list = []
-    monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask, holds_data: seen.append(holds_data))
-    mod.seed_global_store.fn(paths=_PATHS, model_version="v1.1")
-    assert seen == [True]
+    assert recorded == [{"registry": land_mask, "sha256": "ab" * 32, "cells": 2} if land_mask else None]
