@@ -339,6 +339,8 @@ bug to report.
 2. **Delete the base tag once you are satisfied:** `repo.delete_tag("update-amazon-thin-2024-base")`.
    Until then the store keeps the old version of every tile the update rewrote, and you pay to store
    it.
+   Never delete a `benchmark-*` tag: each holds a store version that published scores were read from
+   ([independent benchmarks](../context_docs/evaluation/independent-benchmarks.md)).
 3. **Reclaim the space,** if you want it back now. This permanently deletes every version of the
    store older than the update's completion that no tag holds, not only this update's, and there is
    no preview: `dry_run=True` skips deleting the old versions and reports only data nothing uses
