@@ -5,9 +5,8 @@
 **Decision asked of the reviewer:** whether to score our published TESSERA v1.1 embeddings, side
 by side with Google's AlphaEarth embeddings, on the AlphaEarth evaluation labels, following the
 scoring method published with the Clay v1.5 paper (Clay is another open embedding model, from the
-Clay Foundation). The work reads public data only. Reading both
-our store and AlphaEarth's files should cost under $100, mostly machine time; the AlphaEarth read
-is the larger and less certain of the two, so its cost should be watched as it runs.
+Clay Foundation). The work reads public data only. We intend the
+whole read to cost under $100.
 
 ## Background
 
@@ -162,10 +161,6 @@ touching Kenya for 2020, which falls within the label years. The store records e
 the groups and years it changed, and the table keeps each pixel's number of views, so labels read
 from those pixels can be picked out.
 
-**Cost.** At most about 6 TB, read from a machine in the store's own cloud region, so there is no
-transfer charge: about $3 in request charges and a few dollars of machine time. The appendix shows
-the sizing.
-
 **What is kept.** One table, one row per reading: the embedding, whether one exists, and how many
 optical and radar views the pixel had that year. It holds no labels, only each label's task and row
 number and a fingerprint of its location, so anyone can check each reading is matched to the right
@@ -183,23 +178,16 @@ group, with 64 numbers per 10 m pixel. AlphaEarth's grid is not ours, so each la
 AlphaEarth pixel that contains its point, from the file for the label's own strip and half, into a
 second table of the same shape.
 
-**Their layout makes them dearer to read than our store**: in the worst case tens of terabytes.
-Source Cooperative, a public data-hosting service, keeps them in the same cloud region as our store,
-so there is no transfer charge, and the request charges fall on the service: the cost is machine
-time, about half a day, tens of dollars. A small sample is read first to measure the cost per label
-and how often reads fail, and the cost should be watched as the full read runs.
+Source Cooperative, a public data-hosting service, keeps them in the same cloud region as our
+store. Reads that fail are retried. Google's own copy of the same files
+([`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme),
+readable without an account) is the backup if Source Cooperative fails.
 
-**The copy is unofficial.** Source Cooperative's copy was made by a third party, and Clay's reads
-from it failed in bursts. A few dozen labels are checked against Google's own Cloud Storage copy of
-the same files, to confirm the two agree. That cannot catch a mistake in our reading code, which
-would misread both copies alike, so a few dozen readings are also checked for position: each 10 m
-reading is compared with the file's own low-resolution version of the same spot, and a few points on
-coastlines are read to confirm land and water fall on the right side. Our store's readings get the
-same position check. Google's copy
-([`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme))
-is also the backup if Source Cooperative fails. It is readable without an account, and Google's
-documentation says Google, not the reader, pays for downloads from it, so a full read from it would
-also cost only machine time, though over a slower path from outside Google's cloud.
+**A check that the readings sit in the right place.** A mistake in our reading code, such as
+reading a file upside down, would go unnoticed in the scores, so a few dozen readings are checked
+for position: each 10 m reading is compared with the file's own low-resolution version of the same
+spot, and a few points on coastlines are read to confirm land and water fall on the right side.
+Our store's readings get the same check.
 
 The files need care in reading: they are stored upside down and their values are coded. The
 appendix gives the details.
@@ -330,10 +318,8 @@ but it needs beside it a benchmark that was never used to choose v2.
 | Some labels were read from pixels filled under the looser October rule, or without radar | Each reading keeps its pixel's view counts, so those labels can be scored apart. |
 | The benchmark favours AlphaEarth | Said beside every published comparison. |
 | The benchmark is used to judge v2 alone | A v2 score is published only beside a benchmark never used to choose v2 (open question 2). |
-| The AlphaEarth read costs more than expected | A priced sample comes first, and the cost is watched as the full read runs. |
-| Reads from Source Cooperative fail in bursts | Every read is retried, and the read is saved as it goes; Google's Cloud Storage copy is the backup. |
+| Reads from Source Cooperative fail | Every read is retried, and the read is saved as it goes; Google's Cloud Storage copy is the backup. |
 | AlphaEarth's files are read upside down or wrongly decoded | A few dozen readings are checked for position against the files' low-resolution versions and against coastlines. |
-| The two AlphaEarth copies differ | A few dozen labels are checked against Google's copy. |
 | AlphaEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading table keeps the values read. |
 | A maintainer names the wrong version, or writes to the store during the read | Naming is a separate step after the read, done by a maintainer, and only adds a name. |
 | The scored store version is deleted in maintenance | It carries a permanent name, and named versions are never deleted. |
