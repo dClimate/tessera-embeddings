@@ -1,9 +1,10 @@
 # Scoring TESSERA on a published benchmark
 
-**Status:** proposed 2026-12-04, revised 2026-12-07. Nothing here is built yet.
+**Status:** proposed 2026-12-04, revised 2026-12-08. Nothing here is built yet.
 
 **Decision asked of the reviewer:** whether to score our published TESSERA v1.1 embeddings, side
-by side with Google's AlphaEarth embeddings, on the AlphaEarth evaluation labels, following the
+by side with Google's AlphaEarth embeddings and the Allen Institute for AI's OlmoEarth embeddings,
+on the AlphaEarth evaluation labels, following the
 scoring method published with the Clay v1.5 paper (Clay is another open embedding model, from the
 Clay Foundation). The work reads public data only. We intend the
 whole read to cost under $100.
@@ -23,7 +24,7 @@ We publish these embeddings for the whole world in a **store**: a large collecti
 cloud bucket that anyone can read without an account. The store is kept with Icechunk, a format
 that keeps every past state of the data as a saved **version**, so a reader can go back to exactly
 what was there on a given day, unless that version has since been deleted (see
-[step 4](#4-record-where-every-number-came-from)). The store follows the standard UTM map
+[step 5](#5-record-where-every-number-came-from)). The store follows the standard UTM map
 projection: it divides the world into 60 north–south strips, each 6° of longitude wide (the UTM
 zones), and splits each strip into a northern and a southern half, each with its own flat map grid
 in metres: 120 **groups** in all. It is built in **processing shards**: squares of 2048 × 2048 pixels, about
@@ -49,14 +50,15 @@ our store a published number was read from.
 
 1. **Our embeddings read at every label in the benchmark**, with a mark on each label saying
    whether our store holds an embedding there.
-2. **Scores for TESSERA and AlphaEarth on all 15 tasks**, each with a 95% range showing how much it
-   depends on which test places happened to be sampled, and a range on the difference between the
-   two models' scores, all computed the same way for both.
+2. **Scores for TESSERA, AlphaEarth and OlmoEarth on all 15 tasks**, each with a 95% range
+   showing how much it depends on which test places happened to be sampled, and a range on the
+   difference between TESSERA's score and each other model's, all computed the same way for every
+   model.
 3. **Anyone can repeat the scores** from public data and public code, and get the same numbers
    when running the recorded software versions. Our readings repeat exactly from a named version of
-   the store. AlphaEarth's files keep no past versions, so both reading tables are published,
-   named by store version; the scores can then be repeated from them even if AlphaEarth's files
-   change.
+   the store. AlphaEarth's and OlmoEarth's files keep no past versions, so all three reading
+   tables are published, named by store version; the scores can then be repeated from them even if
+   those files change.
 4. **Each score also given without the labels read from less certain pixels**: those filled by
    the October 2026 updates, which accepted pixels with a single clear view (see step 1), and those
    with no radar views.
@@ -102,8 +104,8 @@ for the year before and the year after, so the whole set needs 676,866 readings.
 
 ## How it works
 
-Our store is read once at every label, and AlphaEarth's published embeddings once at every label.
-Both are kept in tables. The scores are computed from those tables by a short script of our own
+Our store, AlphaEarth's published embeddings and OlmoEarth's published embeddings are each read
+once at every label, and each set of readings is kept in a table. The scores are computed from those tables by a short script of our own
 that follows Clay's published method, and written to a results file that records exactly what
 produced them. The exact formats are in
 [Details for whoever builds it](#appendix-details-for-whoever-builds-it).
@@ -117,7 +119,7 @@ in. Its latitude and longitude are converted to that group's grid, and the pixel
 point is read. The year read is the calendar year of the midpoint of the label's date range, the
 rule Clay's published list of label years uses. (Our six-area test uses each label's starting year
 instead, which is why it gives LUCAS as 2017–2018.) LUCAS points are the survey's planned spots,
-not where the surveyor stood, so a few fall in the neighbouring field; this affects both models
+not where the surveyor stood, so a few fall in the neighbouring field; this affects every model
 alike.
 
 **How the store is read.** With the short, standard code that
@@ -167,9 +169,10 @@ optical and radar views the pixel had that year. It holds no labels, only each l
 number and a fingerprint of its location, so anyone can check each reading is matched to the right
 label. One label set, the US tree genera, comes from iNaturalist observations and
 may not be used commercially (CC BY-NC 4.0); a table that copied those labels would carry that
-restriction. Both reading tables, ours and AlphaEarth's, are published beside the store, named by
-store version, AlphaEarth's with the credit its CC BY 4.0 licence asks for (anyone may reuse it if
-AlphaEarth is credited). Together they come to about half a gigabyte.
+restriction. All three reading tables, ours, AlphaEarth's and OlmoEarth's, are published beside the store,
+named by store version. AlphaEarth's carries the credit its CC BY 4.0 licence asks for (anyone may
+reuse it if AlphaEarth is credited). OlmoEarth's carries what its licence asks for (see step 3).
+Together they come to under a gigabyte.
 
 ### 2. Read AlphaEarth's embeddings at the same labels
 
@@ -180,29 +183,42 @@ AlphaEarth pixel that contains its point, from the file for the label's own stri
 second table of the same shape.
 
 Source Cooperative, a public data-hosting service, keeps them in the same cloud region as our
-store. Reads that fail are retried. Google's own copy of the same files
-([`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme),
-readable without an account) is the backup if Source Cooperative fails.
+store. Reads that fail are retried.
 
 **A check that the readings sit in the right place.** A mistake in our reading code, such as
 reading a file upside down, would go unnoticed in the scores, so a few dozen readings are checked
 for position: each 10 m reading is compared with the same Source Cooperative file's own
 low-resolution version of the same
 spot, and a few points on coastlines are read to confirm land and water fall on the right side.
-Our store's readings get the same check.
+Our store's and OlmoEarth's readings are checked against coastlines the same way.
 
 The files need care in reading: they are stored upside down, and their values are stored as whole numbers that must be converted back. The
 appendix gives the details.
 
-### 3. Score both
+### 3. Read OlmoEarth's embeddings at the same labels
+
+The Allen Institute for AI (Ai2) publishes yearly OlmoEarth v1.3 embeddings on Source Cooperative
+([`olmoearth/olmoearth-v1-3-embeddings`](https://source.coop/olmoearth/olmoearth-v1-3-embeddings)):
+128 numbers per 10 m pixel, for every year from 2017 to 2025, worldwide. The store is laid out much
+like ours: one group per UTM strip, processing shards of 2048 × 2048 pixels, and values stored as
+whole numbers decoded the same way as AlphaEarth's. It sits in the same cloud region as our store.
+Its grid is not ours, so each label is read at the OlmoEarth pixel that contains its point, into a
+third table of the same shape. All 128 numbers are read. Reads that fail are retried.
+
+OlmoEarth's licence lets anyone use and share the embeddings, on three conditions that also apply
+to its published reading table: Ai2 is credited, the licence is linked, and its two restrictions
+are kept (no military use, and no use to extract oil, gas or minerals).
+
+### 4. Score all three
 
 The scoring is a short script of our own. It uses Clay's published building blocks (one 88-line
 file, Apache-2.0, copied unchanged at a fixed version of Clay's repository) and follows the
 choices made in Clay's main scoring script. That script cannot be run as it is, because it reads
 Clay's own unpublished cached embeddings. For each task and model the script:
 
-- **uses the same labels for both models**: both train on the training labels both can read,
-  with the same randomly chosen training labels, and are tested on the test labels both can read;
+- **uses the same labels for every model**: each trains on the training labels all three can
+  read, with the same randomly chosen training labels, and is tested on the test labels all three
+  can read;
 - **trains a simple classifier** on the embeddings: logistic regression (a standard method for
   sorting into classes) for classes, ridge regression (a standard method for predicting a number,
   which tunes itself on the training labels) for numbers, after rescaling each of the embedding's numbers to average 0 and spread 1;
@@ -223,13 +239,13 @@ Clay's own unpublished cached embeddings. For each task and model the script:
   rather than single labels, because neighbouring labels tend to be right or wrong together and
   would otherwise count as more evidence than they are.
 
-**Comparing the two models.** Because both use the same labels, neither is scored on easier ground
-than the other. Each model's share of the published
-test set that it can read is reported beside its score, so gaps are not hidden. The difference
-between their scores gets its own range, made, as Clay's script does, by using the same re-picked
-squares of labels for both models.
+**Comparing the models.** Because all three use the same labels, none is scored on easier ground
+than another. Each model's share of the published
+test set that it can read is reported beside its score, so gaps are not hidden. The
+difference between TESSERA's score and each other model's gets its own range, made, as Clay's
+script does, by using the same re-picked squares of labels for every model.
 
-### 4. Record where every number came from
+### 5. Record where every number came from
 
 Each results file records:
 
@@ -239,8 +255,8 @@ Each results file records:
 - the versions of the software used;
 - the label set's version and a fingerprint of its files;
 - the store and the version read;
-- each AlphaEarth file read, with its ETag (the fingerprint the storage service gives each file) and which copy it came
-  from, since neither copy keeps past versions.
+- each AlphaEarth and OlmoEarth file read, with its ETag (the fingerprint the storage service
+  gives each file), since neither source keeps past versions.
 
 Old store versions can be deleted during routine maintenance. This proposal commits us to give
 each version that gets scored a permanent name (for example `benchmark-v1.1-2026-12`) and never to
@@ -261,7 +277,7 @@ differ from Clay's, for four reasons:
 - Clay tested on at most 50 labels per class (500 for the number-valued tasks), a small share of
   the published test sets; we use the published test sets, less the labels either model cannot
   read.
-- Clay kept only the labels every model in its comparison could read; we compare two models.
+- Clay kept only the labels every model in its comparison could read; we compare three models.
 - Clay's records disagree on which year it read for each label
   ([Appendix](#appendix-where-clays-tessera-figures-came-from)); we read the middle of each label's
   date range.
@@ -291,6 +307,10 @@ worldwide store is complete.
 evaluate AlphaEarth, and the data AlphaEarth was trained on is not published, so it may include
 these places. A TESSERA score below AlphaEarth's on these labels is not a like-for-like verdict.
 
+**OlmoEarth's team has also used these labels.** The first OlmoEarth paper reports results on 8 of
+these tasks. Whether its team chose among its candidate models using them is not known; if it did,
+OlmoEarth's scores carry the same caveat as v2's below.
+
 **This benchmark cannot fairly judge v2 on its own.** Clay's results file records that the team
 behind TESSERA v2 chose among its candidate models using these labels. Whether v1.1 was chosen the
 same way is not known. A v2 score is still worth publishing, since others will compare against it,
@@ -318,13 +338,14 @@ but it needs beside it a benchmark that was never used to choose v2.
 | risk | what we do about it |
 |---|---|
 | Our coverage differs from the estimate | Reading every label counts it exactly, per task and year. |
-| Labels with no embedding are the hard ones, which flatters the score | Every score states how many labels were left out; the two models are compared only on labels both read. |
+| Labels with no embedding are the hard ones, which flatters the score | Every score states how many labels were left out; the models are compared only on labels all three read. |
 | Some labels were read from pixels filled by the October 2026 updates, or without radar | Each reading keeps its pixel's view counts, so those labels can be scored apart. |
 | The benchmark favours AlphaEarth | Every published comparison says so. |
 | The benchmark is used to judge v2 alone | A v2 score is published only beside a benchmark never used to choose v2 (open question 2). |
-| Reads from Source Cooperative fail | Every failed read is retried, and readings are saved as they come in; Google's Cloud Storage copy is the backup. |
+| Reads from Source Cooperative fail | Every failed read is retried, and readings are saved as they come in. |
 | AlphaEarth's files are read upside down or wrongly decoded | A few dozen readings are checked for position against the files' low-resolution versions and against coastlines. |
-| AlphaEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading table keeps the values read. |
+| OlmoEarth's licence restrictions are lost when its table is shared | The table is published with Ai2's credit, a link to the licence and its two restrictions. |
+| AlphaEarth's or OlmoEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading tables keep the values read. |
 | A maintainer names the wrong version, or writes to the store while labels are being read | Naming is a separate step after reading finishes, done by a maintainer, and only adds a name. |
 | The scored store version is deleted in maintenance | It carries a permanent name, and named versions are never deleted. |
 | Kept versions hold data that later updates replace, so storage grows | About 365 GB for an update the size of Kenya's; reviewed if a much larger update follows. |
@@ -374,12 +395,26 @@ the registry's `update_name` column ([`docs/global-store.md`](../../docs/global-
   files that describe how to turn them the right way up).
 - Stored values are whole numbers from −127 to 127, decoded as the sign of the value times
   (value ÷ 127.5)². A stored −128 means no embedding.
-- Google's copy is in `gs://alphaearth_foundations/satellite_embedding/v1/annual/`
+- Google also publishes the same files in `gs://alphaearth_foundations/satellite_embedding/v1/annual/`
   (`https://storage.googleapis.com/alphaearth_foundations/satellite_embedding/v1/annual/` over
   plain HTTPS), with a file list in `manifest.txt` and an index of what each file covers in
   `aef_index.csv` (also `.parquet` and `.gpkg`). Its file names match the Source Cooperative copy's.
 - The Source Cooperative files are in `s3://us-west-2.opendata.source.coop/tge-labs/aef/`, readable
   without an account. Record each file's ETag.
+
+**Reading OlmoEarth's store.**
+
+- It is a Zarr v3 store at `s3://olmoearth/olmoearth-v1-3-embeddings/embeddings.zarr`, read
+  through Source Cooperative's endpoint `https://data.source.coop` without an account (the README
+  reads it with `obstore` and `zarr`). Groups are `utm01`–`utm60`, each holding one `embeddings`
+  array of shape (year, 128, y, x), int8, with years 2017–2025 in the `time` array.
+- Every group, southern ones included, uses the northern UTM projection (`EPSG:326NN`), so southern
+  points have negative northings. The pixel comes from the group's `proj:code` and
+  `spatial:transform` attributes.
+- Values decode as for AlphaEarth: the sign of the value times (value ÷ 127.5)², with −128 meaning
+  no embedding.
+- With zarr 3.3 or later, set `array.sharding_coalesce_max_gap_bytes` to 0 so small reads do not
+  fetch the gaps between them.
 
 **Scoring.** Clay's building blocks are
 [`evalkit.py`](https://github.com/Clay-foundation/clay-v1.5-paper/blob/4afabc749d94d91ac7f42efede5939e2c303c7b3/experiments/suite/common/evalkit.py);
@@ -397,8 +432,9 @@ be fetched is a stored chunk of 256 × 256 pixels
 about 5%. Labels in the same chunk share a fetch, so the whole read is at most about 6 TB. The store
 is in AWS us-west-2. Reading 6 TB in a few hours needs many reads at once and about 5 gigabits a
 second of network. One AlphaEarth pixel fetches perhaps 30–60 MB (one compressed square from each
-of 64 layers); labels within about 10 km of each other share the fetches. Both buckets are in us-west-2, so there
-is no transfer charge and the cost is mostly machine time.
+of 64 layers); labels within about 10 km of each other share the fetches. OlmoEarth's chunks are 256 × 256 pixels of 64 numbers,
+so one pixel's 128 numbers fetch about 8 MB, and its whole read is about the size of ours. All three
+sources are in us-west-2, so there is no transfer charge and the cost is mostly machine time.
 
 ## Appendix: where Clay's TESSERA figures came from
 
@@ -438,6 +474,10 @@ From Table 2 of the Clay v1.5 paper and its caption:
   the bucket's region was checked on 2026-12-07. Google's copy:
   [`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme),
   read without an account on 2026-12-07.
+- OlmoEarth's yearly embeddings:
+  [`source.coop/olmoearth/olmoearth-v1-3-embeddings`](https://source.coop/olmoearth/olmoearth-v1-3-embeddings),
+  its README and `LICENSE.txt` (the OlmoEarth Artifact License), read on 2026-12-07; the
+  [OlmoEarth v1.3 paper](https://allenai.org/papers/olmoearth-v1-3).
 - TorchGeo's TESSERA dataset:
   [`torchgeo/datasets/tessera.py`](https://github.com/microsoft/torchgeo/blob/v0.9.0/torchgeo/datasets/tessera.py)
   at version 0.9.0.
