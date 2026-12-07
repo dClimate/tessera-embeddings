@@ -57,8 +57,9 @@ our store a published number was read from.
    the store. AlphaEarth's files keep no past versions, so both reading tables are published,
    named by store version; the scores can then be repeated from them even if AlphaEarth's files
    change.
-4. **Each score also given without the labels read from less certain pixels**: those filled under
-   the looser October rule, and those with no radar views.
+4. **Each score also given without the labels read from less certain pixels**: those filled by
+   the October 2026 updates, which accepted pixels with a single clear view (see step 1), and those
+   with no radar views.
 
 ## What this does not do
 
@@ -96,7 +97,7 @@ this fixed split is what makes scores from different groups comparable.
 | US tree genera | tree type, United States | 11,700 | 33,682 | 2017–2023 |
 | **all 15** | | **50,970** | **622,585** | |
 
-The label years are those the reading uses (see step 1). The two change tasks need an embedding
+The years listed are the ones read for each label (see step 1). The two change tasks need an embedding
 for the year before and the year after, so the whole set needs 676,866 readings.
 
 ## How it works
@@ -124,12 +125,12 @@ alike.
 anonymously with the Icechunk library, read the pixels with xarray (a widely used Python library
 for gridded data), and multiply the stored numbers by their stored scale. The one difference from
 the docs is that the store is opened at a named version rather than the latest. No special library
-and no private code. This also tests the reading path every user takes. The recipe fits the v1.1
+and no private code. This also tests the code every user runs. The recipe fits the v1.1
 layout; v2 stores are laid out as 60 whole strips, so their reading code will differ slightly.
 
 **How much of the benchmark our store covers.** Our store holds every year and group the labels
-need, checked on 2026-12-04 against the store's records. The reader checks this again at the
-scored version, from each group's list of completed years, so a year that was never filled is
+need, checked on 2026-12-04 against the list of completed years each group keeps. The reading code
+checks this again at the store version being scored, from each group's list of completed years, so a year that was never filled is
 reported as a gap in the store, not as labels without embeddings. Within filled years, some pixels
 still lack an embedding. The first v1.1 release embedded a pixel only if the year had at least 15
 clear views of it from Sentinel-2, the European optical satellites, so cloudy places have gaps, and
@@ -145,20 +146,20 @@ processed Sentinel-2 archive our pipeline reads begins partway through it. A rou
 | Canada crops, 2017 | 73% |
 
 Clay's notes from an earlier run report fewer gaps, 1–6% of labels, most likely because that run
-filled a missing year from the nearest year that had one. The reading itself replaces these estimates with exact counts. The
-gaps fall on cloudy places and thin years, which are also hard to label, so every score says how
+filled a missing year from the nearest year that had one. Reading every label replaces these estimates with exact counts. The
+gaps fall on cloudy places and years with few satellite views, which are also hard to label, so every score says how
 many labels were left out.
 
 **Not every pixel had radar.** About a quarter of land has no views from Sentinel-1, the European
 radar satellites, in 2022–2024 ([`docs/global-store.md`](../../docs/global-store.md)); those pixels
-were embedded from optical views alone. The table keeps each pixel's radar view counts, so those
+were embedded from optical views alone. The table of readings (see "What is kept" below) keeps each pixel's radar view counts, so those
 labels can be scored apart.
 
 **One place follows a looser rule.** In October 2026 three updates embedded any pixel with at
 least one clear view. Two of them, which refilled gaps in Latin America and added small islands,
 cover only 2024–2025, after the label years. The third, on 23 October, refilled the 679 processing shards
 touching Kenya for 2020, which falls within the label years. The store records each update against
-the groups and years it changed, and the table keeps each pixel's number of views, so labels read
+the groups and years it changed, and the table of readings keeps each pixel's number of views, so labels read
 from those pixels can be picked out.
 
 **What is kept.** One table, one row per reading: the embedding, whether one exists, and how many
@@ -190,7 +191,7 @@ low-resolution version of the same
 spot, and a few points on coastlines are read to confirm land and water fall on the right side.
 Our store's readings get the same check.
 
-The files need care in reading: they are stored upside down and their values are coded. The
+The files need care in reading: they are stored upside down, and their values are stored as whole numbers that must be converted back. The
 appendix gives the details.
 
 ### 3. Score both
@@ -198,13 +199,13 @@ appendix gives the details.
 The scoring is a short script of our own. It uses Clay's published building blocks (one 88-line
 file, Apache-2.0, copied unchanged at a fixed version of Clay's repository) and follows the
 choices made in Clay's main scoring script. That script cannot be run as it is, because it reads
-Clay's own unpublished cached embeddings. For each task and model the scoring:
+Clay's own unpublished cached embeddings. For each task and model the script:
 
 - **uses the same labels for both models**: both train on the training labels both can read,
-  with the same random picks, and are tested on the test labels both can read;
+  with the same randomly chosen training labels, and are tested on the test labels both can read;
 - **trains a simple classifier** on the embeddings: logistic regression (a standard method for
   sorting into classes) for classes, ridge regression (a standard method for predicting a number,
-  which picks its own strength from the training labels) for numbers, after rescaling each of the embedding's numbers to average 0 and spread 1;
+  which tunes itself on the training labels) for numbers, after rescaling each of the embedding's numbers to average 0 and spread 1;
 - **trains at two sizes**: 10 training labels per class, and the largest size Clay allows for that
   task, a cap per class (for example 75 for Canada crops, coarse) high enough to take the whole
   training set for most tasks. For the two number-valued tasks, "per class" means per range of values, as
@@ -234,18 +235,18 @@ Each results file records:
 
 - the version of our code, with fingerprints of our scoring script and of the copied Clay file;
 - the scoring choices: the training sizes, the random seeds, the number of re-picks of test labels
-  and the size of the squares they are drawn in, and the classifier settings;
+  and the size of the squares they are drawn in, and the settings of each classifier (see the appendix);
 - the versions of the software used;
 - the label set's version and a fingerprint of its files;
 - the store and the version read;
-- each AlphaEarth file read, with the storage service's fingerprint of it and which copy it came
+- each AlphaEarth file read, with its ETag (the fingerprint the storage service gives each file) and which copy it came
   from, since neither copy keeps past versions.
 
 Old store versions can be deleted during routine maintenance. This proposal commits us to give
 each version that gets scored a permanent name (for example `benchmark-v1.1-2026-12`) and never to
 delete a named version. The store as it stood before the Kenya update has been kept the same way so
 far (`update-infill-kenya-2020-base`), though that tag is not yet protected. If nothing has changed since the last update, the new name points
-at the same version as that update's closing tag. A kept version holds the data later updates
+at the same store version the last update ended on. A kept version holds the data later updates
 replace: about 365 GB for an update the size of Kenya's. These names are listed as permanent in
 [`docs/updates.md`](../../docs/updates.md), the steps maintainers follow. This matters because the v1.1 store has already changed since its
 first release, with the three October updates. Naming a version needs write access to the store,
@@ -264,7 +265,7 @@ differ from Clay's, for four reasons:
 - Clay's records disagree on which year it read for each label
   ([Appendix](#appendix-where-clays-tessera-figures-came-from)); we read the middle of each label's
   date range.
-- Clay's Table 2 read AlphaEarth at 320 m; its results notes also compare averages over 1.28 km.
+- Clay's Table 2 read AlphaEarth at 320 m; its results file (`RESULTS.md`) also compares averages over 1.28 km.
   Clay read AlphaEarth's 10 m pixels only for part of the labels (8,868 readings, complete on 4
   tasks and only at 10 labels per class), because its reads failed. We read 10 m pixels
   throughout.
@@ -290,7 +291,7 @@ worldwide store is complete.
 evaluate AlphaEarth, and the data AlphaEarth was trained on is not published, so it may include
 these places. A TESSERA score below AlphaEarth's on these labels is not a like-for-like verdict.
 
-**This benchmark cannot fairly judge v2 on its own.** Clay's results notes record that the team
+**This benchmark cannot fairly judge v2 on its own.** Clay's results file records that the team
 behind TESSERA v2 chose among its candidate models using these labels. Whether v1.1 was chosen the
 same way is not known. A v2 score is still worth publishing, since others will compare against it,
 but it needs beside it a benchmark that was never used to choose v2.
@@ -316,21 +317,21 @@ but it needs beside it a benchmark that was never used to choose v2.
 
 | risk | what we do about it |
 |---|---|
-| Our coverage differs from the estimate | The reading counts it exactly, per task and year. |
+| Our coverage differs from the estimate | Reading every label counts it exactly, per task and year. |
 | Labels with no embedding are the hard ones, which flatters the score | Every score states how many labels were left out; the two models are compared only on labels both read. |
-| Some labels were read from pixels filled under the looser October rule, or without radar | Each reading keeps its pixel's view counts, so those labels can be scored apart. |
-| The benchmark favours AlphaEarth | Said beside every published comparison. |
+| Some labels were read from pixels filled by the October 2026 updates, or without radar | Each reading keeps its pixel's view counts, so those labels can be scored apart. |
+| The benchmark favours AlphaEarth | Every published comparison says so. |
 | The benchmark is used to judge v2 alone | A v2 score is published only beside a benchmark never used to choose v2 (open question 2). |
-| Reads from Source Cooperative fail | Every read is retried, and the read is saved as it goes; Google's Cloud Storage copy is the backup. |
+| Reads from Source Cooperative fail | Every failed read is retried, and readings are saved as they come in; Google's Cloud Storage copy is the backup. |
 | AlphaEarth's files are read upside down or wrongly decoded | A few dozen readings are checked for position against the files' low-resolution versions and against coastlines. |
 | AlphaEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading table keeps the values read. |
-| A maintainer names the wrong version, or writes to the store during the read | Naming is a separate step after the read, done by a maintainer, and only adds a name. |
+| A maintainer names the wrong version, or writes to the store while labels are being read | Naming is a separate step after reading finishes, done by a maintainer, and only adds a name. |
 | The scored store version is deleted in maintenance | It carries a permanent name, and named versions are never deleted. |
 | Kept versions hold data that later updates replace, so storage grows | About 365 GB for an update the size of Kenya's; reviewed if a much larger update follows. |
 | Clay's repository moves or changes | We keep our own copy of the scoring building blocks, with their version and fingerprint. |
 | The label files change, or rows are numbered differently | The label set's version and file fingerprint are recorded, and the location fingerprints confirm every match. |
-| A long read stops part-way | The read is saved chunk by chunk, so a rerun continues where it stopped. |
-| Labels that may not be used commercially are redistributed | The table holds no labels or locations. |
+| Reading stops part-way | Readings are saved chunk by chunk, so a rerun continues where it stopped. |
+| Labels that may not be used commercially are redistributed | The reading tables hold no labels or locations. |
 | A TESSERA score compares badly | Scores are published whatever they show, with the method and coverage beside them. |
 
 ## Open questions for the reviewer
@@ -361,7 +362,7 @@ but it needs beside it a benchmark that was never used to choose v2.
 | `s2_obs_count`, `s1_asc_obs_count`, `s1_desc_obs_count` | the year's Sentinel-2 views, and Sentinel-1 views from ascending and descending passes |
 | 128 numbers (64 for AlphaEarth) | the embedding, empty where there is none |
 
-**Reading our store.** Check each group's `years_complete` at the scored version before reading a
+**Reading our store.** Check each group's `years_complete` at the store version being scored before reading a
 year. The Kenya update is recorded in the store itself: the groups' `updates[year]` attributes and
 the registry's `update_name` column ([`docs/global-store.md`](../../docs/global-store.md)).
 
@@ -415,7 +416,7 @@ From Table 2 of the Clay v1.5 paper and its caption:
   Table 2 reports only OpenET, so the 0.41 for TESSERA on LUCAS land cover most likely comes from
   the OlmoEarth paper; this has not been checked against that paper.
 - Clay's records disagree on how each label's year was set. Its published list gives every label
-  the middle of its date range; its results notes say the published scores instead used the years
+  the middle of its date range; its results file says the published scores instead used the years
   Clay had downloaded for each location, which left 34,413 of 68,730 labels without a year.
 - On OpenET, Clay's readings of the yearly v1.1 store give a negative R². The TESSERA v2 paper
   reports 0.51 for its v2 model with a yearly window and 0.69 with a monthly window, scored
@@ -441,6 +442,6 @@ From Table 2 of the Clay v1.5 paper and its caption:
   [`torchgeo/datasets/tessera.py`](https://github.com/microsoft/torchgeo/blob/v0.9.0/torchgeo/datasets/tessera.py)
   at version 0.9.0.
 - Label and processing-shard counts: computed on 2026-12-04 from the label files; to be replaced by the
-  reading's own counts. Coverage: estimated the same day from the store's records.
+  counts from reading every label. Coverage: estimated the same day from the store's records.
 - The October 2026 updates: [`context_docs/campaign/latin-america-update.md`](../campaign/latin-america-update.md)
   for Latin America; the Kenya update is recorded in the store itself (see the first appendix).
