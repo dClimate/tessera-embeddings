@@ -310,3 +310,12 @@ def test_the_seed_records_the_land_mask_it_is_given(monkeypatch, land_mask):
     monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask: recorded.append(mask))
     mod.seed_global_store.fn(paths=_PATHS, model_version="v2-large", land_mask=land_mask)
     assert recorded == ([{"registry": land_mask, "sha256": "ab" * 32, "cells": 2}] if land_mask else [])
+
+
+def test_a_store_holding_data_is_not_given_a_mask_after_the_fact(monkeypatch):
+    """A filled store that names no mask cannot know which one its cells came from."""
+    _seeded(monkeypatch, {"geoemb:model": "tessera-v1.1"}, cells_landed=4, seeded_zones=120)
+    monkeypatch.setattr(mod, "check_root_identity", lambda *a, **k: None)
+    monkeypatch.setattr(mod, "read_registry", lambda uri: (["grid_0.05_0.05.tiff"], "ab" * 32))
+    with pytest.raises(ValueError, match="records no land mask"):
+        mod.seed_global_store.fn(paths=_PATHS, model_version="v1.1", land_mask="s3://bucket/registry.txt")

@@ -26,6 +26,7 @@ from tessera_embeddings.config.store_layout import layout_for
 from tessera_embeddings.ingest.land_mask import read_registry
 from tessera_embeddings.storage.campaign import campaign_status
 from tessera_embeddings.storage.global_store import (
+    LAND_MASK_ATTR,
     _check_layout_matches,
     check_root_identity,
     create_global_repo,
@@ -240,6 +241,11 @@ def seed_global_store(
                 optical_min_obs if optical_min_obs is not None else "no rule",
             )
         if mask:
+            if cells_landed and LAND_MASK_ATTR not in root_attrs:
+                raise ValueError(
+                    f"Store {store_path} holds {cells_landed} landed cell(s) and records no land mask; "
+                    "refusing to name one after the fact"
+                )
             record_land_mask(repo, mask)
         log.info("All %d zone groups already seeded in %s", len(all_zones), store_path)
         return {"store_path": store_path, "seeded_now": 0, "already_seeded": len(seeded), "total": len(all_zones)}
