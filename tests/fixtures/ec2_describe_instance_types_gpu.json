@@ -810,6 +810,39 @@
   }
  },
  {
+  "GpuInfo": {
+   "Gpus": [
+    {
+     "Count": 1,
+     "GpuPartitionSize": 1.0,
+     "LogicalGpuCount": 1,
+     "Manufacturer": "NVIDIA",
+     "MemoryInfo": {
+      "SizeInMiB": 98304
+     },
+     "Name": "RTX PRO Server 6000",
+     "Workloads": [
+      "ml-ai",
+      "graphics"
+     ]
+    }
+   ],
+   "TotalGpuMemoryInMiB": 98304
+  },
+  "InstanceType": "g7e.2xlarge",
+  "MemoryInfo": {
+   "SizeInMiB": 65536
+  },
+  "NetworkInfo": {
+   "NetworkPerformance": "50 Gigabit"
+  },
+  "VCpuInfo": {
+   "DefaultCores": 4,
+   "DefaultThreadsPerCore": 2,
+   "DefaultVCpus": 8
+  }
+ },
+ {
   "InstanceType": "m5.2xlarge",
   "MemoryInfo": {
    "SizeInMiB": 32768

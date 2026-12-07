@@ -150,6 +150,29 @@ available_node_types:
     # autodetection silently, so `test_declared_resources_match_the_ec2_catalogue` checks
     # every block against a captured `DescribeInstanceTypes` response.
 
+    # NVIDIA RTX PRO 6000 Blackwell, 96 GB, 8 vCPU / 64 GiB. About twice an L40S's v2 work
+    # (1.96x) at 1.81x the price, so slightly cheaper per unit of work, and its throughput per
+    # vCPU sits just under the L40S's, so the L40S stays the production rung. Needs PyTorch
+    # 2.14+ (sm_120 kernels): v2's image has it, v1.1's 2.5.1 image does not, and
+    # `run-global-campaign` refuses this rung for a v1.1 store. Scarce in us-west-2.
+    # Measured: `context_docs/inference/v2-on-blackwell.md` §2 and §6.
+    gpu-workers-ondemand-rtx6000-2xl:
+        node_config:
+            InstanceType: g7e.2xlarge
+            # INJECT: ImageId, KeyName, SecurityGroupIds, IamInstanceProfile,
+            # SubnetIds, TagSpecifications (same set as head)
+            BlockDeviceMappings:
+                - DeviceName: /dev/sda1
+                  Ebs:
+                      VolumeSize: 80
+                      VolumeType: gp3
+        resources:
+            CPU: 8
+            GPU: 1
+            tessera_rung:g7e.2xlarge: 1
+        min_workers: 0
+        max_workers: 0
+
     # NVIDIA A10G, 22,888 MiB. Ampere (SM 8.6) against the L40S's Ada (8.9); x86_64 and
     # the same CUDA regime, so the L40S AMI boots unchanged and bf16 autocast is native.
     # THE capacity fallback: 0.46 of an L40S, the best of the alternatives measured.

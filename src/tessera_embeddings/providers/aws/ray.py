@@ -171,7 +171,7 @@ domain rather than returning quietly.
 #: The safe size costs quota: G-and-VT is counted in vCPU and these are 8 per GPU against
 #: `g6e.xlarge`'s 4, so 10,000 vCPU buys 2,500 L40S or 1,250 A10G. Card evidence:
 #: context_docs/inference/inference-on-gpus.md.
-GPU_FALLBACK_INSTANCE_TYPES: frozenset[str] = frozenset({"g5.2xlarge", "g6.2xlarge"})
+GPU_FALLBACK_INSTANCE_TYPES: frozenset[str] = frozenset({"g7e.2xlarge", "g5.2xlarge", "g6.2xlarge"})
 
 
 _RAY_START = "ray start"
