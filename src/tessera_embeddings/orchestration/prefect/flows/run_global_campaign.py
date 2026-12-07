@@ -551,6 +551,15 @@ def _resolve_env_image_uri(code_bucket: str | None, code_suffix: str, region: st
     return resolve_env_image_uri(code_bucket, code_suffix, region or "us-west-2")
 
 
+def _refuse_blackwell_for_v1_1(model_version: str, fallback_types: list[str] | None) -> None:
+    """v1.1's workers run PyTorch 2.5.1 (ADR 025), which has no kernels for the g7e's Blackwell card."""
+    if model_version == "v1.1" and "g7e.2xlarge" in (fallback_types or ()):
+        raise ValueError(
+            "g7e.2xlarge cannot run v1.1: its Blackwell card needs PyTorch 2.14+, and v1.1's "
+            "workers run 2.5.1, whose first matmul on it fails with no kernel image."
+        )
+
+
 def _resolve_ami_id(ami_ssm_name: str, region: str | None) -> str:
     """Lazy-import wrapper over the AWS provider's AMI-ID resolver (see
     :func:`tessera_embeddings.providers.aws.ray.resolve_ami_id`). Region ``None`` →
@@ -1034,6 +1043,7 @@ async def run_global_campaign(
     model_version = store_model_version(store_path, get_credentials=store_credentials, region=s3_region)
     ami_ssm_name = ami_ssm_name_for_model(ami_ssm_name, ami_ssm_name_by_model, model_version)
     log.info("Campaign model: %s, from %s's geoemb:model", model_version, store_path)
+    _refuse_blackwell_for_v1_1(model_version, gpu_fallback_instance_types)
     status = campaign_status(repo, years=campaign_years)
     existing_tags = set(repo.list_tags())
 

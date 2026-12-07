@@ -214,17 +214,23 @@ credit, not a sustained floor — for the S3-heavy load phase. ~$1.86/hr on-dema
 at us-west-2; spot varies (~$0.5–0.9/hr).
 
 Scaling is horizontal: one GPU, one `InferenceActor`. The 4 vCPUs make host-side
-data loading the tight resource per worker, and the template ships two
-**capacity-fallback** rungs, both at `max_workers: 0`:
+data loading the tight resource per worker, and the template ships three
+**capacity-fallback** rungs, all at `max_workers: 0`:
 
-| rung | card | vCPU/GPU | host GiB |
-|---|---|---:|---:|
-| `g5.2xlarge` | A10G | 8 | 32 |
-| `g6.2xlarge` | L4 | 8 | 32 |
+| rung | card | vCPU/GPU | host GiB | v2 work vs an L40S | cost per unit of work vs an L40S |
+|---|---|---:|---:|---:|---:|
+| `g7e.2xlarge` | RTX PRO 6000 | 8 | 64 | 1.96× | 0.92 |
+| `g5.2xlarge` | A10G | 8 | 32 | 0.46× | 1.30–1.55 |
+| `g6.2xlarge` | L4 | 8 | 32 | 0.32× | 1.53–1.79 |
 
-Neither card is as fast as the L40S, and the A10G is the faster of the two. All three were
-measured on the same work in the same minute; the ratios, the cost per unit of work, and the
-DCGM counters behind them are in [`context_docs/inference/inference-on-gpus.md`](../../context_docs/inference/inference-on-gpus.md#4-which-gpu-and-whether-a-different-one-is-worth-its-availability) §4.
+The RTX PRO 6000 is the best of them, and the only card cheaper per unit of work than the
+L40S, but it is the hardest to get: on the day it was measured, us-west-2 refused it in every
+zone. Its work per vCPU of quota sits just under the L40S's, so the L40S stays first. It is a
+Blackwell card and needs PyTorch 2.14 or later, which v2's worker image has and v1.1's does
+not, so `run-global-campaign` refuses it for a v1.1 store. Its outputs differ from an L40S's
+by no more than the A10G's do (ADR 030). Measurements: the A10G and L4 in
+[`context_docs/inference/inference-on-gpus.md`](../../context_docs/inference/inference-on-gpus.md#4-which-gpu-and-whether-a-different-one-is-worth-its-availability) §4,
+the RTX PRO 6000 in [`context_docs/inference/v2-on-blackwell.md`](../../context_docs/inference/v2-on-blackwell.md) §2 and §6.
 
 **Opening one is a campaign parameter, not a release.** Pass
 `gpu_fallback_instance_types=["g5.2xlarge"]` to `run-global-campaign`. That does two things per fill,

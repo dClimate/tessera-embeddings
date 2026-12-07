@@ -960,7 +960,7 @@ class TestRayNodeTypePreference:
             if "GPU" in declared:
                 assert declared["GPU"] == entry["GpuInfo"]["Gpus"][0]["Count"], name
             checked += 1
-        assert checked == 5, "every node type in the template must declare resources"
+        assert checked == 6, "every node type in the template must declare resources"
 
     @pytest.mark.parametrize(
         ("family", "expected"),
@@ -968,6 +968,7 @@ class TestRayNodeTypePreference:
             ("g6e.", {"g6e.xlarge"}),
             ("g6.", {"g6.2xlarge"}),
             ("g5.", {"g5.2xlarge"}),
+            ("g7e.", {"g7e.2xlarge"}),
         ],
     )
     def test_each_family_offers_exactly_its_shipped_rungs_and_only_g6e_xlarge_is_reachable(

@@ -83,6 +83,7 @@ class GpuRung:
 
 GPU_RUNGS: tuple[GpuRung, ...] = (
     GpuRung("g6e.xlarge", "L40S", 4, 1, 1.00),
+    GpuRung("g7e.2xlarge", "RTX PRO 6000", 8, 1, 1.96),
     GpuRung("g5.2xlarge", "A10G", 8, 1, 0.46),
     GpuRung("g6.2xlarge", "L4", 8, 1, 0.32),
 )
@@ -92,7 +93,8 @@ The order is a computation, not a preference: the quota is counted in vCPU and t
 are not equally priced in it, so filling the best ratio first is the fractional-knapsack
 greedy. Sizes are restricted on host RAM — the vCPU-matched ``xlarge`` of each family
 carries 16 GiB against a measured ~17.7 GB per actor. Adding a card is a row here plus a
-rung in the template. Throughput measured; see ``context_docs/inference/inference-on-gpus.md`` §4.
+rung in the template. Throughput measured; see ``context_docs/inference/inference-on-gpus.md`` §4
+and, for the RTX PRO 6000, ``context_docs/inference/v2-on-blackwell.md`` §2.
 """
 
 RUNGS_BY_INSTANCE_TYPE: dict[str, GpuRung] = {r.instance_type: r for r in GPU_RUNGS}

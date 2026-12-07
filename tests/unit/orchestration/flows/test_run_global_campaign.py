@@ -367,6 +367,22 @@ def test_the_campaign_forwards_the_stores_models_image(wired, monkeypatch, model
     assert params["ami_ssm_name_by_model"] == by_model, "the fill needs the map to resolve its own image"
 
 
+@pytest.mark.parametrize("model", ["v1.1", "v2-large"])
+def test_the_blackwell_fallback_is_refused_for_v1_1_alone(wired, monkeypatch, model):
+    """v1.1's 2.5.1 image has no Blackwell kernels, so a g7e would fail every actor it hosts."""
+    monkeypatch.setattr(mod, "store_model_version", lambda *a, **k: model)
+    run = lambda: asyncio.run(  # noqa: E731
+        mod.run_global_campaign.fn(paths=_PATHS, **_AMI, gpu_fallback_instance_types=["g7e.2xlarge"])
+    )
+    if model == "v1.1":
+        with pytest.raises(ValueError, match="its Blackwell card"):
+            run()
+        assert wired.get("limits", []) == [], "refused before any shared gate is written"
+    else:
+        run()
+        assert any("fill-zones-sequential" in d for d, _ in wired["arun"])
+
+
 def _chained_staging_identity(wired, **kwargs) -> str:
     """The staging identity the campaign hands its chained fill."""
     wired["arun"].clear()
