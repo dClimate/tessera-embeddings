@@ -299,3 +299,14 @@ def test_a_fully_seeded_store_still_validates_the_requested_identity(monkeypatch
     with pytest.raises(ValueError, match="write-once"):
         mod.seed_global_store.fn(paths=_PATHS, optical_min_obs=30)
     assert seen["optical_min_obs"] == 30, "the REQUESTED rule must reach the check, not the store's"
+
+
+@pytest.mark.parametrize("land_mask", [None, "s3://bucket/v2/registry.txt"])
+def test_the_seed_records_the_land_mask_it_is_given(monkeypatch, land_mask):
+    """The registry is read for its checksum and recorded on the root; no address, no record."""
+    _capture_seed(monkeypatch)
+    monkeypatch.setattr(mod, "read_registry", lambda uri: (["grid_0.05_0.05.tiff", "grid_0.15_0.05.tiff"], "ab" * 32))
+    recorded: list = []
+    monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask: recorded.append(mask))
+    mod.seed_global_store.fn(paths=_PATHS, model_version="v2-large", land_mask=land_mask)
+    assert recorded == ([{"registry": land_mask, "sha256": "ab" * 32, "cells": 2}] if land_mask else [])
