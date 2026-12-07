@@ -196,9 +196,11 @@ the same files, to confirm the two agree. That cannot catch a mistake in our rea
 would misread both copies alike, so a few dozen readings are also checked for position: each 10 m
 reading is compared with the file's own low-resolution version of the same spot, and a few points on
 coastlines are read to confirm land and water fall on the right side. Our store's readings get the
-same position check. Google's copy is also the backup if Source Cooperative
-fails, but reading all of it from outside Google's cloud pays internet transfer charges, roughly
-$3,600 for 30 TB, so a full read from it is a separate decision.
+same position check. Google's copy
+([`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme))
+is also the backup if Source Cooperative fails. It is readable without an account, and Google's
+documentation says Google, not the reader, pays for downloads from it, so a full read from it would
+also cost only machine time, though over a slower path from outside Google's cloud.
 
 The files need care in reading: they are stored upside down and their values are coded. The
 appendix gives the details.
@@ -330,7 +332,7 @@ but it needs beside it a benchmark that was never used to choose v2.
 | The benchmark favours AlphaEarth | Said beside every published comparison. |
 | The benchmark is used to judge v2 alone | A v2 score is published only beside a benchmark never used to choose v2 (open question 2). |
 | The AlphaEarth read costs more than expected | A priced sample comes first, and the cost is watched as the full read runs. |
-| Reads from Source Cooperative fail in bursts | Every read is retried, and the read is saved as it goes; Google's Cloud Storage copy is the backup, at a transfer cost. |
+| Reads from Source Cooperative fail in bursts | Every read is retried, and the read is saved as it goes; Google's Cloud Storage copy is the backup. |
 | AlphaEarth's files are read upside down or wrongly decoded | A few dozen readings are checked for position against the files' low-resolution versions and against coastlines. |
 | The two AlphaEarth copies differ | A few dozen labels are checked against Google's copy. |
 | AlphaEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading table keeps the values read. |
@@ -383,6 +385,10 @@ the registry's `update_name` column ([`docs/global-store.md`](../../docs/global-
   files that describe how to turn them the right way up).
 - Stored values are whole numbers from −127 to 127, decoded as the sign of the value times
   (value ÷ 127.5)². A stored −128 means no embedding.
+- Google's copy is in `gs://alphaearth_foundations/satellite_embedding/v1/annual/`
+  (`https://storage.googleapis.com/alphaearth_foundations/satellite_embedding/v1/annual/` over
+  plain HTTPS), with a file list in `manifest.txt` and an index of what each file covers in
+  `aef_index.csv` (also `.parquet` and `.gpkg`). Its file names match the Source Cooperative copy's.
 - The Source Cooperative files are in `s3://us-west-2.opendata.source.coop/tge-labs/aef/`, readable
   without an account. Record each file's ETag.
 
@@ -439,7 +445,9 @@ From Table 2 of the Clay v1.5 paper and its caption:
 - The AlphaEarth evaluation labels, [Zenodo record 16585402](https://zenodo.org/records/16585402),
   version 1.0.0, including each task's README (licences: `us_trees/README.md`).
 - AlphaEarth's yearly embeddings: [`source.coop/tge-labs/aef`](https://source.coop/tge-labs/aef);
-  the bucket's region was checked on 2026-12-07.
+  the bucket's region was checked on 2026-12-07. Google's copy:
+  [`gs://alphaearth_foundations/satellite_embedding/v1/annual/`](https://developers.google.com/earth-engine/guides/aef_on_gcs_readme),
+  read without an account on 2026-12-07.
 - TorchGeo's TESSERA dataset:
   [`torchgeo/datasets/tessera.py`](https://github.com/microsoft/torchgeo/blob/v0.9.0/torchgeo/datasets/tessera.py)
   at version 0.9.0.
