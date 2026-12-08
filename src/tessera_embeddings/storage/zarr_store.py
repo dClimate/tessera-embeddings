@@ -1403,11 +1403,13 @@ def batched_region_writes(
     logger.debug("Committed '%s' in %.1fs", message, time.monotonic() - commit_started)
 
 
-#: Fan-in of the tree reduction that merges window changesets back into the session. Shared by
-#: both write paths so they reduce identically — the overlapped path merges every window's
-#: changesets in one reduction, the sequential path one window's at a time, and a difference
-#: here would show up as a behaviour difference between them.
-_MERGE_SPLIT_EVERY = 8
+#: Fan-in of the tree reduction that merges window changesets back into the session, per axis of
+#: a ``(time, northing, easting)`` stored array: 16 by 16 write tasks' changesets per merge. Every
+#: write task writes one store chunk no other task writes (windows are chunk-aligned and disjoint,
+#: dates have distinct time indices), so the changesets merged together never share a chunk and
+#: the fan-in sets only how many merge tasks there are, not what the merge holds. The sequential
+#: fallback keeps icechunk's integer form, 8, since ``to_icechunk`` takes no per-axis fan-in.
+_MERGE_SPLIT_EVERY = {0: 1, 1: 16, 2: 16}
 
 
 def _window_slice(day_ds: xr.Dataset, window: "tuple[int, int, int, int]", drop: "list[str]") -> xr.Dataset:
@@ -1812,7 +1814,7 @@ def write_days_windows(
                     # threshold: peak spill 3.19 GiB across ~30% of scheduler samples, against
                     # zero with it on. Spill scales badly here, so the ~4% is not worth it.
                     align_chunks=True,
-                    split_every=_MERGE_SPLIT_EVERY,
+                    split_every=8,
                 )
                 # Each window is a blocking compute, so these lines ARE the write pipeline's
                 # decomposition: their sum against the date's write phase says whether
