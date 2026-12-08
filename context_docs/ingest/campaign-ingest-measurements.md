@@ -1012,7 +1012,7 @@ compare the valid-pixel count per date exactly, then the accepted-date sets. Any
 catalogue bbox that under-describes its imagery.
 
 **Identity.** `ingest/s2_roi.py` is in the ingest closure, so the ingest code identity moves, from
-`ingcode-e037a71e99b8206b` (after §16) to `ingcode-140ed8a36bb66898`; inference's does not. A
+`ingcode-969f38fff5a5503f` (main after §16) to `ingcode-5e57561976e3dbac`; inference's does not. A
 zone-year in flight resumes only with `allow_ingest_code_mismatch=true`.
 
 ## 4. What did not work, and why
