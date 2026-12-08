@@ -396,6 +396,26 @@ def test_per_date_narrowing_is_priced_like_the_run(run_ingest, monkeypatch, over
     assert seen == {"run": expected, "date": expected}
 
 
+@pytest.mark.parametrize("batch_dates", [1, 2], ids=["per-date", "batched"])
+@pytest.mark.parametrize("rows", [[(0, 3), (3, 6), (6, SIZE)], []], ids=["three-windows", "empty-footprint"])
+def test_the_gate_counts_over_the_dates_own_windows(run_ingest, monkeypatch, batch_dates, rows):
+    """The gate's numerator runs over exactly the windows the date writes, an empty list included.
+
+    Every window must reach it, or the count falls short. An empty footprint must reach it AS an
+    empty list: it counts zero, so the date is recorded as a coverage skip, where ``None`` would
+    fall back to the full window set and the date's all-valid SCL would pass the gate.
+    """
+    narrowed = [SimpleNamespace(y0=y0, y1=y1, x0=0, x1=SIZE) for y0, y1 in rows]
+    monkeypatch.setattr(s2_roi, "windows_for_date", lambda *_a, **_k: narrowed)
+    gated, real = [], s2_roi._coverage_from_scl
+    monkeypatch.setattr(s2_roi, "_coverage_from_scl", lambda *a, **k: gated.append(k["windows"]) or real(*a, **k))
+    reasons: list[str | None] = []
+    monkeypatch.setattr(s2_roi.SkippedDays, "record", lambda _self, _day, _items, reason: reasons.append(reason))
+    run = run_ingest({"2024-01-01": True}, pipeline_dates=False, batch_dates=batch_dates)
+    assert gated == [[(w.y0, w.y1, w.x0, w.x1) for w in narrowed]]
+    assert (run.written, reasons) == ((["2024-01-01"], []) if rows else ([], ["coverage"]))
+
+
 def test_the_assessed_window_lands_on_the_reflectance_repo(run_ingest, monkeypatch):
     """It must be written to the repo the coverage gate opens, not the parent directory.
 

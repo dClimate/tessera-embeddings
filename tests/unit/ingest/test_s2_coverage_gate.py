@@ -18,10 +18,19 @@ from types import SimpleNamespace
 
 import dask.array as da
 import numpy as np
+import pytest
 import xarray as xr
+from affine import Affine
+from odc.geo.geobox import GeoBox
+from odc.geo.geom import box
 
 from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
-from tessera_embeddings.ingest.live_windows import live_windows_for_mask, merge_bands, row_band_windows
+from tessera_embeddings.ingest.live_windows import (
+    live_windows_for_mask,
+    merge_bands,
+    row_band_windows,
+    windows_for_date,
+)
 from tessera_embeddings.ingest.s2_roi import _coverage_from_scl, _sum_over_windows
 
 CHUNK = 4
@@ -213,3 +222,114 @@ def test_windows_from_the_store_match_the_in_memory_derivation(mask_store):
     from_store = [(w.y0, w.y1, w.x0, w.x1) for w in live_windows_for_mask(path, chunk_px=CHUNK)]
     assert from_store == _windows_for(mask)
     assert _sum(mask, from_store) == int(mask.sum())
+
+
+# --- the numerator over ONE date's footprint windows -------------------------------------
+#
+# The ingest gates each date over its footprint windows (``windows_for_date``), not the run's
+# full set. The count is unchanged only if no valid pixel lies outside the footprint, which holds
+# when the footprint is conservative. These tests derive both window sets with the real geometry
+# and compare the gate's count and verdict, at a threshold set exactly on the true percentage so
+# a one-pixel difference flips the verdict.
+
+#: 40 x 40 px of 1 km in UTM 35N: a 10 x 10 grid of 4 km cells, small enough to reason about.
+GEOBOX = GeoBox((10 * CHUNK, 10 * CHUNK), Affine(1000.0, 0.0, 500_000.0, 0.0, -1000.0, 6_000_000.0), "EPSG:32635")
+
+
+class _RecordingClient:
+    """Computes locally, as ``_SyncClient`` does, and keeps the valid-pixel count it returned."""
+
+    def __init__(self) -> None:
+        self.counts: list[int] = []
+
+    def compute(self, collection):
+        def result():
+            self.counts.append(int(collection.compute()))
+            return self.counts[-1]
+
+        return SimpleNamespace(result=result)
+
+
+def _gate(scl: np.ndarray, roi: np.ndarray, windows, threshold: float) -> tuple[int, bool]:
+    client = _RecordingClient()
+    passes, _ = _coverage_from_scl(_scl(scl), _mask(roi), int(roi.sum()), threshold, client, windows=windows)
+    return (client.counts[0] if client.counts else 0), passes
+
+
+def _bbox(y0: int, y1: int, x0: int, x1: int) -> tuple[float, float, float, float]:
+    """The lon/lat bbox a STAC item would publish for imagery over this pixel rectangle."""
+    left, top = GEOBOX.transform * (x0, y0)
+    right, bottom = GEOBOX.transform * (x1, y1)
+    out = box(left, bottom, right, top, GEOBOX.crs).to_crs("EPSG:4326", resolution=10.0).boundingbox
+    return (out.left, out.bottom, out.right, out.top)
+
+
+def _imaged(rects) -> np.ndarray:
+    """SCL for one date: valid on each imaged rectangle's EDGE pixels, nodata (0) elsewhere.
+
+    Edges only, so the count rests entirely on the pixels a too-tight footprint would lose first.
+    """
+    scl = np.zeros((10 * CHUNK, 10 * CHUNK), dtype="uint8")
+    for y0, y1, x0, x1 in (r for r in rects if r[1] > 0):
+        scl[y0:y1, x0:x1] = VALID_CLASS
+        scl[y0 + 1 : y1 - 1, x0 + 1 : x1 - 1] = INVALID_CLASS
+    return scl
+
+
+def _windows(roi: np.ndarray, rects) -> tuple[list, list]:
+    """``(full, narrowed)``: the run's windows for ``roi`` and one date's, as the ingest derives them."""
+    h, w = roi.shape
+    live = roi.reshape(h // CHUNK, CHUNK, w // CHUNK, CHUNK).any(axis=(1, 3))
+    run = merge_bands(
+        row_band_windows(live, height=h, width=w, chunk_px=CHUNK), chunk_px=CHUNK, window_cost_in_chunks=1
+    )
+    narrowed = windows_for_date(run, [_bbox(*r) for r in rects], GEOBOX, chunk_px=CHUNK, window_cost_in_chunks=1)
+    as_tuples = lambda ws: [(x.y0, x.y1, x.x0, x.x1) for x in ws]  # noqa: E731
+    return as_tuples(run), as_tuples(narrowed)
+
+
+#: Land in three separate blocks, so the run has several windows and a date can miss some.
+_ROI = np.zeros((10 * CHUNK, 10 * CHUNK), dtype=bool)
+_ROI[0:12, 0:40] = True
+_ROI[20:24, 4:16] = True
+_ROI[32:40, 8:36] = True
+
+
+@pytest.mark.parametrize(
+    "rects",
+    [
+        # Two granules, each touching land with its edge pixels, cell-unaligned on purpose.
+        pytest.param([(1, 11, 21, 39), (30, 40, 9, 15)], id="multi-granule-edges"),
+        # One granule whose edge rows sit on the first and last pixel of a land block.
+        pytest.param([(20, 24, 4, 16)], id="edge-on-land-boundary"),
+        # Imagery entirely off the grid (300 km north): the footprint is EMPTY, the count zero.
+        pytest.param([(-400, -300, 0, 10)], id="empty-footprint"),
+    ],
+)
+def test_footprint_windows_give_the_full_count_and_verdict(rects):
+    full, narrowed = _windows(_ROI, rects)
+    assert narrowed != full, "the case must actually narrow, or it compares a set with itself"
+    assert bool(narrowed) == any(r[1] > 0 for r in rects), "off-grid imagery must narrow to nothing"
+    scl = _imaged(rects)
+    true_count = int((np.isin(scl, sorted(S2_SCL_INVALID_CLASSES), invert=True) & _ROI).sum())
+    # The threshold-exact case (§3.4): AT the true percentage both pass, one step above both fail.
+    exact = 100.0 * true_count / int(_ROI.sum())
+    for threshold, expected in ((exact, True), (np.nextafter(exact, 101.0), False)):
+        assert _gate(scl, _ROI, full, threshold) == (true_count, expected)
+        assert _gate(scl, _ROI, narrowed, threshold) == (true_count, expected)
+
+
+def test_valid_pixels_outside_the_footprint_are_not_counted():
+    """What the conservative footprint protects against: an item whose published bbox is smaller
+    than the imagery it delivers. The narrowed count then falls short of the full one, and a date
+    can be rejected that the full window set would accept. The write keeps only the narrowed
+    windows either way, so the narrowed count is the one that matches what is stored.
+    """
+    imaged = [(1, 11, 21, 39), (32, 40, 9, 36)]
+    full, narrowed = _windows(_ROI, imaged[:1])  # the catalogue declares only the first
+    scl = _imaged(imaged)
+    full_count, full_passes = _gate(scl, _ROI, full, 0.0)
+    narrowed_count, _ = _gate(scl, _ROI, narrowed, 0.0)
+    assert narrowed_count < full_count
+    exact = 100.0 * full_count / int(_ROI.sum())
+    assert _gate(scl, _ROI, full, exact)[1] and not _gate(scl, _ROI, narrowed, exact)[1]
