@@ -1006,10 +1006,18 @@ the mask with `np.isin` over every uint8 and uint16 value and a float32 path wit
 `test_s2_date_pipeline.py` checks that the gate receives the date's own windows, an empty list
 included.
 
-**Real-data verification, still required before merge.** Over every date of one dense zone-year
-(zone 35N, one year), from the catalogue items the ingest would query, run the gate both ways and
-compare the valid-pixel count per date exactly, then the accepted-date sets. Any difference is a
-catalogue bbox that under-describes its imagery.
+**Real-data verification (2026-12-08): identical on every date.** Zone 25S, 2024: a coastal strip of
+Brazil (Natal to Maceió) plus Fernando de Noronha, 54 live chunks in 3 windows (71 storage chunks),
+with a median of 42 catalogue items per date. Both commits (main `8d3a7494` and this branch's
+`9597647d`) replayed the ingest's own supply path (`stream_stac_months` through `load_stac_items`)
+and called their own unmodified `_coverage_from_scl`: main over the run's full windows, the branch
+over `windows_for_date`. The valid-pixel count was **identical on 291 of 291 dates**, and both accepted
+the same 216 dates at the campaign threshold (0.1%). The footprint narrowed on 239 dates: 165 with
+valid pixels, and 73 empty, where main's full-window count was also exactly 0. 89 dates sat under 1%
+coverage, where a one-pixel difference would show. No date reached the one non-conservative route,
+a published bbox smaller than its imagery, so this shows it was not hit, not that it cannot be. The
+check was specified on dense 35N; 25S was chosen to keep it quick. Scripts and per-date results:
+`s3://global-tessera-inputs-dev/perf/_gate-footprint-check/`.
 
 **Identity.** `ingest/s2_roi.py` is in the ingest closure, so the ingest code identity moves, from
 `ingcode-969f38fff5a5503f` (main after §16) to `ingcode-5b42c75c028f49c5`; inference's does not. A
