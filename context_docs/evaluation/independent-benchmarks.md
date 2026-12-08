@@ -132,8 +132,8 @@ layout; v2 stores are laid out as 60 whole strips, so their reading code will di
 
 **How much of the benchmark our store covers.** Our store holds every year and group the labels
 need, checked on 2026-12-04 against the list of completed years each group keeps. The reading code
-checks this again at the store version being scored, from each group's list of completed years, so a year that was never filled is
-reported as a gap in the store, not as labels without embeddings. Within filled years, some pixels
+checks this again at the store version being scored, from each group's list of completed years, and stops if any is missing, so a year that was
+never filled cannot be mistaken for labels without embeddings. Within filled years, some pixels
 still lack an embedding. The first v1.1 release embedded a pixel only if the year had at least 15
 clear views of it from Sentinel-2, the European optical satellites, so cloudy places have gaps, and
 so does 2017: only one of the two Sentinel-2 satellites was imaging for part of that year, and the
@@ -241,7 +241,8 @@ Clay's own unpublished cached embeddings. For each task and model the script:
 
 **Comparing the models.** Because all three use the same labels, none is scored on easier ground
 than another. Each model's share of the published
-test set that it can read is reported beside its score, so gaps are not hidden. The
+test set that it can read is reported beside its score, with the number of labels the score
+actually uses, so gaps are not hidden. The
 difference between TESSERA's score and each other model's gets its own range, made, as Clay's
 script does, by using the same re-picked squares of labels for every model.
 
@@ -255,12 +256,13 @@ Each results file records:
 - the versions of the software used;
 - the label set's version and a fingerprint of its files;
 - the store and the version read;
+- a fingerprint (SHA-256) of each of the three reading tables the scores were computed from;
 - each AlphaEarth and OlmoEarth file read, with its ETag (the fingerprint the storage service
   gives each file), since neither source keeps past versions.
 
 Old store versions can be deleted during routine maintenance. This proposal commits us to give
-each version that gets scored a permanent name (for example `benchmark-v1.1-2026-12`) and never to
-delete a named version. The store as it stood before the Kenya update has been kept the same way so
+each version that gets scored a permanent name (for example `benchmark-v1.1-2026-12`) before reading starts, so every read
+opens the same version, and never to delete a named version. The store as it stood before the Kenya update has been kept the same way so
 far (`update-infill-kenya-2020-base`), though that tag is not yet protected. If nothing has changed since the last update, the new name points
 at the same store version the last update ended on. A kept version holds the data later updates
 replace: about 365 GB for an update the size of Kenya's. These names are listed as permanent in
@@ -346,7 +348,7 @@ but it needs beside it a benchmark that was never used to choose v2.
 | AlphaEarth's files are read upside down or wrongly decoded | A few dozen readings are checked for position against the files' low-resolution versions and against coastlines. |
 | OlmoEarth's licence restrictions are lost when its table is shared | The table is published with Ai2's credit, a link to the licence and its two restrictions. |
 | AlphaEarth's or OlmoEarth's files change or disappear | Each file read is recorded with its fingerprint, so a change shows, and the published reading tables keep the values read. |
-| A maintainer names the wrong version, or writes to the store while labels are being read | Naming is a separate step after reading finishes, done by a maintainer, and only adds a name. |
+| The store changes while labels are being read | The version is named before reading starts, and every read opens that name, so later writes are not read. |
 | The scored store version is deleted in maintenance | It carries a permanent name, and named versions are never deleted. |
 | Kept versions hold data that later updates replace, so storage grows | About 365 GB for an update the size of Kenya's; reviewed if a much larger update follows. |
 | Clay's repository moves or changes | We keep our own copy of the scoring building blocks, with their version and fingerprint. |
