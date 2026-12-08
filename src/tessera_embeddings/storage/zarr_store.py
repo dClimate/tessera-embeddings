@@ -34,7 +34,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import dask
+import dask.array as da
 import fsspec
 import fsspec.utils
 import icechunk
@@ -42,6 +42,12 @@ import numpy as np
 import xarray as xr
 import zarr
 import zarr.errors
+
+# Private dask API, checked on the locked dask; after an upgrade, re-run the overlapped write parity test.
+from dask._task_spec import cull
+from dask.base import collections_to_expr
+from dask.core import flatten
+from icechunk.distributed import extract_session, merge_sessions
 from icechunk.xarray import to_icechunk
 from tenacity import (
     RetryCallState,
@@ -1399,11 +1405,13 @@ def batched_region_writes(
     logger.debug("Committed '%s' in %.1fs", message, time.monotonic() - commit_started)
 
 
-#: Fan-in of the tree reduction that merges window changesets back into the session. Shared by
-#: both write paths so they reduce identically — the overlapped path merges every window's
-#: changesets in one reduction, the sequential path one window's at a time, and a difference
-#: here would show up as a behaviour difference between them.
-_MERGE_SPLIT_EVERY = 8
+#: Fan-in of the tree reduction that merges window changesets back into the session, per axis of
+#: a ``(time, northing, easting)`` stored array: 16 by 16 write tasks' changesets per merge. Every
+#: write task writes one store chunk no other task writes (windows are chunk-aligned and disjoint,
+#: dates have distinct time indices), so the changesets merged together never share a chunk and
+#: the fan-in sets only how many merge tasks there are, not what the merge holds. The sequential
+#: fallback keeps icechunk's integer form, 8, since ``to_icechunk`` takes no per-axis fan-in.
+_MERGE_SPLIT_EVERY = {0: 16, 1: 16, 2: 16}  # not 1 on any axis: dask then drops all but one block's merge
 
 
 def _window_slice(day_ds: xr.Dataset, window: "tuple[int, int, int, int]", drop: "list[str]") -> xr.Dataset:
@@ -1420,6 +1428,49 @@ def _window_region(window: "tuple[int, int, int, int]", time_index: int) -> dict
         "northing": slice(y0, y1),
         "easting": slice(x0, x1),
     }
+
+
+def _merge_changesets(stored: list) -> "icechunk.session.ForkSession":
+    """Run the overlapped write's single compute and merge its changesets into one fork session.
+
+    The stored arrays are fused first because the distributed client submits a graph without
+    dask's blockwise fusion: a block two writes share, such as the source index's cast, would
+    otherwise reach the scheduler as a task of its own. This is ``dask.optimize(*stored)`` with
+    the merged graph built once rather than once per array, each array then keeping only the part
+    it depends on, so the keys, dependencies and task tokens are the same graph's.
+    """
+    graph = collections_to_expr(stored).__dask_graph__()
+    fused = []
+    for array in stored:
+        rebuild, args = array.__dask_postpersist__()
+        fused.append(rebuild(cull(graph, list(flatten(array.__dask_keys__()))), *args))
+    # icechunk's session_merge_reduction, rebuilt from the module-level functions below: its own
+    # reduction functions are closures that every task would carry by value.
+    merged = [
+        da.reduction(
+            array,
+            name="ice-changeset",
+            chunk=_extract_session,
+            aggregate=_merge_sessions,
+            split_every=_MERGE_SPLIT_EVERY,
+            concatenate=False,
+            keepdims=False,
+            dtype=object,
+            meta=np.array([object()], dtype=object),
+        )
+        for array in fused
+    ]
+    return merge_sessions(*da.compute(*merged))
+
+
+def _extract_session(zarray: zarr.Array, *, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
+    """The merge reduction's chunk step: one write task's fork session."""
+    return np.array([object()], dtype=object) if computing_meta else extract_session(zarray)
+
+
+def _merge_sessions(*sessions: Any, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
+    """The merge reduction's aggregate step: several fork sessions merged into one."""
+    return np.array([object()], dtype=object) if computing_meta else merge_sessions(*sessions)
 
 
 def _write_windows_overlapped(
@@ -1452,7 +1503,6 @@ def _write_windows_overlapped(
     failure.
     """
     try:
-        from icechunk.dask import session_merge_reduction
         from icechunk.xarray import _XarrayDatasetWriter
     except ImportError as exc:
         logger.warning("Overlapped window write unavailable (%s); writing sequentially", exc)
@@ -1499,11 +1549,8 @@ def _write_windows_overlapped(
 
     if stored:
         # The single compute: every window's loads, masks and chunk writes in one graph,
-        # reduced to one mergeable changeset. Fused here first, because the distributed client
-        # submits a graph without dask's blockwise fusion: a block two writes share, such as the
-        # source index's cast, then reaches the scheduler as a task of its own (measured on a
-        # recorded radar week: 7% fewer tasks; a plain mosaic's graph is unchanged).
-        session.merge(session_merge_reduction(list(dask.optimize(*stored)), split_every=_MERGE_SPLIT_EVERY))
+        # reduced to one mergeable changeset.
+        session.merge(_merge_changesets(stored))
     # DEBUG, not INFO: the chattiest line this path produces, once per write, and Prefect
     # ships task logs to the orchestrator API from whichever Dask worker ran the task, so it
     # scales with total worker count. The timing is already in the caller's per-batch line.
@@ -1769,7 +1816,7 @@ def write_days_windows(
                     # threshold: peak spill 3.19 GiB across ~30% of scheduler samples, against
                     # zero with it on. Spill scales badly here, so the ~4% is not worth it.
                     align_chunks=True,
-                    split_every=_MERGE_SPLIT_EVERY,
+                    split_every=8,
                 )
                 # Each window is a blocking compute, so these lines ARE the write pipeline's
                 # decomposition: their sum against the date's write phase says whether
