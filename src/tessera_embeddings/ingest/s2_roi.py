@@ -961,10 +961,10 @@ def ingest_s2_roi_reflectance(
             # figure inflated by contention.
             max(prepare_s - stall_s, 0.0),
             stall_s,
-            # Appended LAST so parsers of the fields before it are unaffected: the batch's size in
-            # what the budget measures.
+            # The batch's size in what the budget measures.
             _covered_chunks(w for p in batch for w in p.windows),
-            # Wall clock since the previous commit, so successive lines add up to the leg's time.
+            # Wall clock since the previous commit of either kind (the first batch's includes setup).
+            # Appended LAST so parsers of the fields before it are unaffected.
             total_s,
         )
 
