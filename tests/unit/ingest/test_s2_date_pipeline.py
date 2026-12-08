@@ -515,9 +515,17 @@ def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypat
     monkeypatch.setattr(s2_roi, "windows_for_date", lambda *_a, **_k: [one_chunk] * next(per_date))
     dates = {f"2024-01-{d:02d}": True for d in range(1, len(chunks) + 1)}
     log = logging.getLogger("s2-batch-budget-test")
+    started = time.monotonic()
     with caplog.at_level(logging.INFO, logger=log.name):
-        run = run_ingest(dates, pipeline_dates=True, batch_dates=None, batch_chunk_budget=budget, log=log)
+        run = run_ingest(dates, pipeline_dates=True, batch_dates=None, batch_chunk_budget=budget, log=log, write_s=0.1)
+    elapsed = time.monotonic() - started
     assert [int(n) for n in re.findall(r"Batch timings .* n=(\d+):", caplog.text)] == sizes
+    # `total` is wall clock between commits: each covers its own write, and together they fit the run.
+    timings = [
+        tuple(map(float, t)) for t in re.findall(r"Batch timings .* write=([\d.]+)s .* total=([\d.]+)s", caplog.text)
+    ]
+    assert all(total >= write >= 0.1 for write, total in timings)
+    assert max(run.write_ended.values()) - started - 0.2 <= sum(t for _, t in timings) <= elapsed + 0.2
     assert run.written == [d for d, c in zip(dates, chunks, strict=True) if c]  # a windowless date writes nothing
 
 

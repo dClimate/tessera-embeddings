@@ -238,7 +238,7 @@ Empirical, and deliberately conservative; no theory sets it. Batching saves each
 overhead (graph submission, drain and commit) and cannot make the write itself faster, so it pays
 for sparse writes and loses where one date's write already fills the fleet. Twelve a worker sits at
 or below the smallest per-worker batch size measured to gain. Tune it from production
-``Batch timings`` lines, which end with ``chunks=N``. Evidence:
+``Batch timings`` lines, which carry ``chunks=N``. Evidence:
 ``context_docs/ingest/campaign-ingest-measurements.md`` §3.16 and §3.21.
 """
 
@@ -600,6 +600,8 @@ def ingest_s2_roi_reflectance(
     total_filtered = 0
     total_refused = 0
     total_seen = 0
+    # When the last commit landed: a batch's `total` is the wall clock from it to the batch's own.
+    last_commit_at = time.monotonic()
     #: Tile-dates whose every copy failed to read. Their pixels are absent from the mosaic,
     #: so this is the ONLY record of where the loss is; it is re-stated at the end of the run.
     unreadable_tile_dates: list[dict[str, str]] = []
@@ -863,7 +865,9 @@ def ingest_s2_roi_reflectance(
         # the coverage-gate compute and the write (windows + commit). Stable format: CloudWatch
         # queries and the pipeline analysis key off it. `total` is build+gate+write, the date's
         # SERIAL-EQUIVALENT cost, so it stays comparable across modes however much was hidden.
-        write_s = time.monotonic() - write_started
+        nonlocal last_commit_at
+        last_commit_at = time.monotonic()
+        write_s = last_commit_at - write_started
         prepare_s = prepared.build_s + prepared.gate_s
         log.info(
             "Stage timings roi=%s date=%s: build=%.1fs gate=%.1fs write=%.1fs total=%.1fs windows=%d mode=%s",
@@ -934,11 +938,13 @@ def ingest_s2_roi_reflectance(
         # The batch's write is ONE compute, so a per-date write time does not exist as a
         # measurement: this line is the batched counterpart of `Stage timings` and analysis
         # divides by n. build/gate are sums of the real per-date values.
-        write_s = time.monotonic() - write_started
+        nonlocal last_commit_at
+        committed_at = time.monotonic()
+        write_s, total_s, last_commit_at = committed_at - write_started, committed_at - last_commit_at, committed_at
         prepare_s = sum(p.build_s + p.gate_s for p in batch)
         log.info(
             "Batch timings roi=%s dates=%s..%s n=%d: build=%.1fs gate=%.1fs write=%.1fs windows=%d "
-            "prepare=%.1fs hidden=%.1fs stall=%.1fs chunks=%d",
+            "prepare=%.1fs hidden=%.1fs stall=%.1fs chunks=%d total=%.1fs",
             roi_label,
             batch[0].date,
             batch[-1].date,
@@ -958,6 +964,8 @@ def ingest_s2_roi_reflectance(
             # Appended LAST so parsers of the fields before it are unaffected: the batch's size in
             # what the budget measures.
             _covered_chunks(w for p in batch for w in p.windows),
+            # Wall clock since the previous commit, so successive lines add up to the leg's time.
+            total_s,
         )
 
     def _drive(items: list) -> None:

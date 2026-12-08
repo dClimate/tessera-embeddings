@@ -564,8 +564,9 @@ shards can cover a large area while each date touches a few of them, and an upda
 dense. Passing an integer `batch_dates` changes the cap, which is what one arm of an A/B needs.
 
 **The budget is empirical and deliberately conservative.** No theory sets it: twelve chunks a
-worker sits at or below the smallest per-worker batch measured to gain. It is to be tuned from production runs: each `Batch timings` line ends with
-`chunks=N`, the batch's size in what the budget measures. The count depends on the window merge
+worker sits at or below the smallest per-worker batch measured to gain. It is to be tuned from production runs: each `Batch timings` line carries
+`chunks=N`, the batch's size in what the budget measures, and `total=`, the wall clock from the
+previous commit to its own. The count depends on the window merge
 (`live_windows.WINDOW_COST_IN_CHUNKS*`), since a coarser merge covers more chunks a date, so retune
 the budget when that rate changes. Evidence and the tuning plan:
 `context_docs/ingest/campaign-ingest-measurements.md` §3.21.
