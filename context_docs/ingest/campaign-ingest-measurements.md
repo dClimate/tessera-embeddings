@@ -946,11 +946,12 @@ wrote one, and their tails after the last batch were 178 to 239 s. Round 3 wrote
 tails were 67 to 69 s. Production never sets `perf_report_uri`. Leave it off in any cost
 comparison, or give both arms one.
 
-### 3.23 The coverage gate counts over each date's footprint, and the validity mask fuses (December 2026) — real-data verification PENDING
+### 3.23 The coverage gate counts over each date's footprint, and the validity mask fuses (December 2026)
 
 Two graph reductions in the S2 coverage gate (`_coverage_from_scl` and its caller in
 `ingest/s2_roi.py`). They are kept apart from the scheduler-payload changes of §16 because these two
-**could change which dates are accepted**, and so must pass a real-data check before merge.
+**could change which dates are accepted**, so they had to pass a real-data check before merge; they
+did, identical on every date (below).
 
 **A. The gate counts over the date's footprint windows.** The gate's numerator, the count of valid
 pixels on ROI land, used to reduce over the run's whole live window set: about 2,400 chunks on a
