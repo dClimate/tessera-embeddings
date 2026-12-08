@@ -215,7 +215,15 @@ def _coverage_from_scl(
         return (False, None)
 
     invalid_classes = np.array(sorted(S2_SCL_INVALID_CLASSES), dtype=scl_2d.dtype)
-    any_valid = ~scl_2d.isin(invalid_classes)
+    # Element-wise, not `DataArray.isin`: dask builds that as a reduction over a shared constant
+    # array, which blocks fusion, so this way the gate and the mask fuse to one task per chunk.
+    any_valid = xr.apply_ufunc(
+        np.isin,
+        scl_2d,
+        kwargs={"test_elements": invalid_classes, "invert": True},
+        dask="parallelized",
+        output_dtypes=[bool],
+    )
 
     if windows is not None:
         masked = any_valid & roi_mask

@@ -333,3 +333,32 @@ def test_valid_pixels_outside_the_footprint_are_not_counted():
     assert narrowed_count < full_count
     exact = 100.0 * full_count / int(_ROI.sum())
     assert _gate(scl, _ROI, full, exact)[1] and not _gate(scl, _ROI, narrowed, exact)[1]
+
+
+# --- the validity mask: element-wise, and equal to ``np.isin`` on every value ------------------
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param(np.arange(256, dtype="uint8"), id="every-uint8"),  # nodata (0) included
+        pytest.param(np.arange(65_536, dtype="uint16"), id="every-uint16"),
+        # odc's dtype when an asset's metadata names none; NaN is its fill, and is not a class.
+        pytest.param(np.r_[np.arange(256), np.nan, np.inf, -1.0, 0.5].astype("float32"), id="float32-nan"),
+    ],
+)
+def test_validity_mask_equals_np_isin_on_every_value(values):
+    """Every SCL value, across several chunks: same mask, same dtype, same gate count."""
+    side = int(np.ceil(np.sqrt(values.size) / CHUNK)) * CHUNK
+    grid = np.full(side * side, sorted(S2_SCL_INVALID_CLASSES)[0], dtype=values.dtype)
+    grid[: values.size] = values
+    grid = grid.reshape(side, side)
+    scl = xr.DataArray(da.from_array(grid, chunks=(CHUNK, CHUNK)), dims=("northing", "easting"))
+    roi = np.ones((side, side), dtype=bool)
+    expected = ~np.isin(grid, sorted(S2_SCL_INVALID_CLASSES))
+    client = _RecordingClient()
+    _, any_valid = _coverage_from_scl(scl, _mask(roi), roi.size, 0.0, client, windows=[(0, side, 0, side)])
+    got = any_valid.compute().values
+    assert got.dtype == expected.dtype == np.bool_
+    np.testing.assert_array_equal(got, expected)
+    assert client.counts == [int(expected.sum())]
