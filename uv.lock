@@ -4634,7 +4634,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'aws'" },
     { name = "botocore", marker = "extra == 'aws'" },
     { name = "cloudpickle" },
-    { name = "dask" },
+    { name = "dask", specifier = ">=2026.3.0" },
     { name = "dask-cloudprovider", extras = ["aws"], marker = "extra == 'aws'" },
     { name = "distributed" },
     { name = "fsspec" },
