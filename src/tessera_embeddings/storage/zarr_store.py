@@ -34,7 +34,6 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import dask
 import fsspec
 import fsspec.utils
 import icechunk
@@ -42,6 +41,10 @@ import numpy as np
 import xarray as xr
 import zarr
 import zarr.errors
+from dask._task_spec import cull
+from dask.base import collections_to_expr
+from dask.core import flatten
+from icechunk.dask import session_merge_reduction
 from icechunk.xarray import to_icechunk
 from tenacity import (
     RetryCallState,
@@ -1422,6 +1425,23 @@ def _window_region(window: "tuple[int, int, int, int]", time_index: int) -> dict
     }
 
 
+def _merge_changesets(stored: list) -> "icechunk.session.ForkSession":
+    """Run the overlapped write's single compute and merge its changesets into one fork session.
+
+    The stored arrays are fused first because the distributed client submits a graph without
+    dask's blockwise fusion: a block two writes share, such as the source index's cast, would
+    otherwise reach the scheduler as a task of its own. This is ``dask.optimize(*stored)`` with
+    the merged graph built once rather than once per array, each array then keeping only the part
+    it depends on, so the keys, dependencies and task tokens are the same graph's.
+    """
+    graph = collections_to_expr(stored).__dask_graph__()
+    fused = []
+    for array in stored:
+        rebuild, args = array.__dask_postpersist__()
+        fused.append(rebuild(cull(graph, list(flatten(array.__dask_keys__()))), *args))
+    return session_merge_reduction(fused, split_every=_MERGE_SPLIT_EVERY)
+
+
 def _write_windows_overlapped(
     session: "icechunk.Session",
     writes: "list[tuple[xr.Dataset, list[tuple[int, int, int, int]], int, list[str]]]",
@@ -1452,7 +1472,6 @@ def _write_windows_overlapped(
     failure.
     """
     try:
-        from icechunk.dask import session_merge_reduction
         from icechunk.xarray import _XarrayDatasetWriter
     except ImportError as exc:
         logger.warning("Overlapped window write unavailable (%s); writing sequentially", exc)
@@ -1499,11 +1518,8 @@ def _write_windows_overlapped(
 
     if stored:
         # The single compute: every window's loads, masks and chunk writes in one graph,
-        # reduced to one mergeable changeset. Fused here first, because the distributed client
-        # submits a graph without dask's blockwise fusion: a block two writes share, such as the
-        # source index's cast, then reaches the scheduler as a task of its own (measured on a
-        # recorded radar week: 7% fewer tasks; a plain mosaic's graph is unchanged).
-        session.merge(session_merge_reduction(list(dask.optimize(*stored)), split_every=_MERGE_SPLIT_EVERY))
+        # reduced to one mergeable changeset.
+        session.merge(_merge_changesets(stored))
     # DEBUG, not INFO: the chattiest line this path produces, once per write, and Prefect
     # ships task logs to the orchestrator API from whichever Dask worker ran the task, so it
     # scales with total worker count. The timing is already in the caller's per-batch line.
