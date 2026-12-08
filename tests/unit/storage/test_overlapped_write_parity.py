@@ -1,10 +1,11 @@
 """The overlapped window write leaves exactly the bytes the code it replaced did.
 
 The reference arm rebuilds that code in the test: ``dask.optimize`` over the stored arrays, then
-icechunk's own merge reduction at fan-in 8, fed by a ROI-mask reader whose block function is a
-local closure. Both arms write the same multi-window, multi-date input, masked by a ROI mask, with
-and without the provenance record, and must leave the same chunk keys, chunk bytes, decoded
-values and attributes (the two write timestamps aside).
+icechunk's own merge reduction at fan-in 8, with the ROI mask read straight from zarr rather than
+through ``read_roi_mask``, so a defect in its block reader shows. Both arms write the same
+multi-window, multi-date input, masked by a ROI mask, with and without the provenance record, and
+must leave the same chunk keys, chunk bytes, decoded values and attributes (the two write
+timestamps aside).
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ import pytest
 import xarray as xr
 import zarr
 from affine import Affine
-from dask.array.core import normalize_chunks
 from icechunk.dask import session_merge_reduction
 from odc.geo.geobox import GeoBox
 from zarr.core.buffer import default_buffer_prototype
@@ -46,20 +46,9 @@ class _Roi:
     width = SIZE
 
 
-def _closure_mask(roi_path: str, chunks: dict[str, int]) -> da.Array:
-    """The ROI-mask reader as it was: its block function a closure, so pickled by value."""
-
-    def _read_block(block_info: dict) -> np.ndarray:
-        (y0, y1), (x0, x1) = block_info[None]["array-location"]
-        return np.asarray(zarr.open_array(roi_path, mode="r")[y0:y1, x0:x1])
-
-    z = zarr.open_array(roi_path, mode="r")
-    return da.map_blocks(
-        _read_block,
-        dtype=z.dtype,
-        chunks=normalize_chunks((chunks["northing"], chunks["easting"]), shape=z.shape, dtype=z.dtype),
-        meta=np.empty((0, 0), dtype=z.dtype),
-    )
+def _reference_mask(roi_path: str, chunks: dict[str, int]) -> da.Array:
+    """The ROI mask read independently of ``read_roi_mask``, so a defect in its block reader shows."""
+    return da.from_zarr(roi_path, chunks=(chunks["northing"], chunks["easting"]))
 
 
 def _write(store: str, roi_path: str, provenance: bool, read_mask) -> None:
@@ -130,7 +119,7 @@ def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, mo
             "_merge_changesets",
             lambda stored: merges.append("old") or session_merge_reduction(list(dask.optimize(*stored)), split_every=8),
         )
-        _write(old, roi_path, provenance, _closure_mask)
+        _write(old, roi_path, provenance, _reference_mask)
     assert merges == ["new", "old"]
 
     (new_raw, new_root), (old_raw, old_root) = _contents(new), _contents(old)
