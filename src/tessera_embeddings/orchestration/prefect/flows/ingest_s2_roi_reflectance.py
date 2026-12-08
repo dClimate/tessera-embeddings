@@ -104,6 +104,7 @@ def ingest_s2_roi_reflectance(
     allow_ingest_code_mismatch: bool = False,
     provenance: bool = False,
     s3_region: str | None = None,
+    pipeline_dates: bool | None = None,
 ) -> dict[str, Any]:
     """Ingest S2 L2A reflectance for an ROI using Dask workers.
 
@@ -113,7 +114,7 @@ def ingest_s2_roi_reflectance(
 
     Each date's preparation (load graph, coverage gate, footprint narrowing, masking) runs on a
     background thread while the previous date is written, so it costs wall clock only where the
-    write cannot cover it. Automatic, with no setting: every fleet up to
+    write cannot cover it. Automatic unless ``pipeline_dates`` pins it: every fleet up to
     ``MAX_PIPELINE_DATES_WORKERS`` pipelines, and a wider one prepares dates one at a time.
     Identical stores either way.
 
@@ -165,6 +166,8 @@ def ingest_s2_roi_reflectance(
             layer's default (us-west-2); set it when the input bucket lives elsewhere, or
             the mosaic writes sign against the wrong region and fail after the preflight
             checks have already passed.
+        pipeline_dates: Pin date pipelining on or off for one arm of a comparison. ``None``
+            (the default) decides it from the fleet's width, as above.
 
     Returns:
         ``IngestResult`` serialised as a dict (see
@@ -174,7 +177,8 @@ def ingest_s2_roi_reflectance(
     log = get_run_logger()
     log.info("Starting ingest_s2_roi_reflectance for %s", roi_zarr_path)
 
-    pipeline_dates = _pipelines_dates(use_local=use_local, max_workers=max_workers, log=log)
+    if pipeline_dates is None:
+        pipeline_dates = _pipelines_dates(use_local=use_local, max_workers=max_workers, log=log)
     # From the fleet's planned width, since a Fargate fleet may still be starting when the ingest
     # counts its workers. A local cluster is up already, so the ingest counts it itself (None).
     batch_chunk_budget = None if use_local else BATCH_CHUNKS_PER_WORKER * max_workers

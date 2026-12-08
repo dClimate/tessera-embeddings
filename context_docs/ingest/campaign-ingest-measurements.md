@@ -780,7 +780,8 @@ while each date touched only a handful of windows and paid the 10 s write overhe
 smaller zone-years, which did batch, paid about 5 s of write overhead a date on fleets of 10 to 53
 workers.
 
-**Decision 1: pipelining is automatic.** The S2 flow takes no `pipeline_dates` parameter. It
+**Decision 1: pipelining is automatic.** The S2 flow decides `pipeline_dates` itself (a later
+`pipeline_dates` flow parameter pins it for one arm of a comparison only). It
 pipelines on every Fargate fleet up to `MAX_PIPELINE_DATES_WORKERS` (140 workers) and on every
 local cluster. The paired tests recorded in the yield-embeddings test plan (F-22 to F-25) and its
 fleet scaling report (§8, correction of 2026-07-26) support it:
