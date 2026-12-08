@@ -34,6 +34,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import dask.array as da
 import fsspec
 import fsspec.utils
 import icechunk
@@ -44,7 +45,7 @@ import zarr.errors
 from dask._task_spec import cull
 from dask.base import collections_to_expr
 from dask.core import flatten
-from icechunk.dask import session_merge_reduction
+from icechunk.distributed import extract_session, merge_sessions
 from icechunk.xarray import to_icechunk
 from tenacity import (
     RetryCallState,
@@ -1439,7 +1440,33 @@ def _merge_changesets(stored: list) -> "icechunk.session.ForkSession":
     for array in stored:
         rebuild, args = array.__dask_postpersist__()
         fused.append(rebuild(cull(graph, list(flatten(array.__dask_keys__()))), *args))
-    return session_merge_reduction(fused, split_every=_MERGE_SPLIT_EVERY)
+    # icechunk's session_merge_reduction, rebuilt from the module-level functions below: its own
+    # reduction functions are closures that every task would carry by value.
+    merged = [
+        da.reduction(
+            array,
+            name="ice-changeset",
+            chunk=_extract_session,
+            aggregate=_merge_sessions,
+            split_every=_MERGE_SPLIT_EVERY,
+            concatenate=False,
+            keepdims=False,
+            dtype=object,
+            meta=np.array([object()], dtype=object),
+        )
+        for array in fused
+    ]
+    return merge_sessions(*da.compute(*merged))
+
+
+def _extract_session(zarray: zarr.Array, *, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
+    """The merge reduction's chunk step: one write task's fork session."""
+    return np.array([object()], dtype=object) if computing_meta else extract_session(zarray)
+
+
+def _merge_sessions(*sessions: Any, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
+    """The merge reduction's aggregate step: several fork sessions merged into one."""
+    return np.array([object()], dtype=object) if computing_meta else merge_sessions(*sessions)
 
 
 def _write_windows_overlapped(

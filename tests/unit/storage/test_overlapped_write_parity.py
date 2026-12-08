@@ -115,12 +115,19 @@ def roi_path(tmp_path) -> str:
 @pytest.mark.parametrize("provenance", [False, True], ids=["plain", "provenance"])
 def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, monkeypatch, roi_path, provenance):
     new, old = str(tmp_path / "new.zarr"), str(tmp_path / "old.zarr")
-    _write(new, roi_path, provenance, read_roi_mask)
+    merges: list[str] = []  # each arm must take the overlapped path, not its sequential fallback
+    current = zs._merge_changesets
+    with monkeypatch.context() as m:
+        m.setattr(zs, "_merge_changesets", lambda stored: merges.append("new") or current(stored))
+        _write(new, roi_path, provenance, read_roi_mask)
     with monkeypatch.context() as m:
         m.setattr(
-            zs, "_merge_changesets", lambda stored: session_merge_reduction(list(dask.optimize(*stored)), split_every=8)
+            zs,
+            "_merge_changesets",
+            lambda stored: merges.append("old") or session_merge_reduction(list(dask.optimize(*stored)), split_every=8),
         )
         _write(old, roi_path, provenance, _closure_mask)
+    assert merges == ["new", "old"]
 
     (new_raw, new_root), (old_raw, old_root) = _contents(new), _contents(old)
     assert sorted(new_raw) == sorted(old_raw)
@@ -130,7 +137,7 @@ def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, mo
     assert (open_store(new)["band"].values != 0).sum() > 0, "the windows wrote nothing; the comparison is vacuous"
 
 
-@pytest.mark.parametrize("fn", [roi._read_roi_mask_block])
+@pytest.mark.parametrize("fn", [roi._read_roi_mask_block, zs._extract_session, zs._merge_sessions])
 def test_task_functions_pickle_by_reference(fn):
     """Pickled by value, a function's code rides in every task the scheduler dispatches."""
     assert pickle.loads(cloudpickle.dumps(fn)) is fn
