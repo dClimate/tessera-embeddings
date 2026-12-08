@@ -117,6 +117,10 @@ def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, mo
     new, old = str(tmp_path / "new.zarr"), str(tmp_path / "old.zarr")
     merges: list[str] = []  # each arm must take the overlapped path, not its sequential fallback
     current = zs._merge_changesets
+    # Worker processes, as on the fleet: under threads every write task shares one fork session,
+    # so a changeset the merge dropped would still be in it.
+    monkeypatch.setitem(dask.config.config, "scheduler", "processes")
+    monkeypatch.setitem(dask.config.config, "num_workers", 2)
     with monkeypatch.context() as m:
         m.setattr(zs, "_merge_changesets", lambda stored: merges.append("new") or current(stored))
         _write(new, roi_path, provenance, read_roi_mask)
