@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pickle
 
+import cloudpickle
 import dask
 import dask.array as da
 import numpy as np
@@ -26,6 +28,7 @@ from zarr.core.buffer import default_buffer_prototype
 
 import tessera_embeddings.storage.zarr_store as zs
 from tessera_embeddings.config.ingest import PROVENANCE_VERSION, SOURCE_INDEX_VAR
+from tessera_embeddings.ingest import roi
 from tessera_embeddings.ingest.roi import read_roi_mask
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import open_repo, open_store, write_days_windows
@@ -125,3 +128,9 @@ def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, mo
     assert new_root == old_root
     xr.testing.assert_identical(open_store(new).drop_attrs(), open_store(old).drop_attrs())
     assert (open_store(new)["band"].values != 0).sum() > 0, "the windows wrote nothing; the comparison is vacuous"
+
+
+@pytest.mark.parametrize("fn", [roi._read_roi_mask_block])
+def test_task_functions_pickle_by_reference(fn):
+    """Pickled by value, a function's code rides in every task the scheduler dispatches."""
+    assert pickle.loads(cloudpickle.dumps(fn)) is fn

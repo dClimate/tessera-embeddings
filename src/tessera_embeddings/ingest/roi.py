@@ -17,6 +17,7 @@ index on S3 as a shortcut for tile-aligned ROIs.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 from dataclasses import dataclass
@@ -119,6 +120,18 @@ def read_roi_metadata(roi_path: str, *, storage_options: StorageOptions = None) 
     )
 
 
+def _open_roi_mask(roi_path: str, storage_options: StorageOptions) -> zarr.Array:
+    return cast(
+        "zarr.Array", zarr.open_array(roi_path, mode="r", storage_options=resolve_storage_options(storage_options))
+    )
+
+
+def _read_roi_mask_block(roi_path: str, storage_options: StorageOptions, block_info: dict) -> np.ndarray:
+    """One block of :func:`read_roi_mask`, read from a store opened for this block alone."""
+    (y0, y1), (x0, x1) = block_info[None]["array-location"]
+    return np.asarray(_open_roi_mask(roi_path, storage_options)[y0:y1, x0:x1])
+
+
 def read_roi_mask(
     roi_path: str,
     chunks: dict[str, int],
@@ -138,21 +151,13 @@ def read_roi_mask(
     Returns:
         Chunked dask boolean array aligned to the target grid (True = inside ROI).
     """
-
-    def _open() -> zarr.Array:
-        opts = resolve_storage_options(storage_options)
-        return cast("zarr.Array", zarr.open_array(roi_path, mode="r", storage_options=opts))
-
-    def _read_block(block_info: dict) -> np.ndarray:
-        (y0, y1), (x0, x1) = block_info[None]["array-location"]
-        return np.asarray(_open()[y0:y1, x0:x1])
-
     # Each block opens the store itself, so the provider resolves when the read HAPPENS.
     # Handing a store to ``da.from_zarr`` bakes ONE resolution into the graph, and the
     # write that computes it can outlive that credential.
-    z = _open()
+    z = _open_roi_mask(roi_path, storage_options)
     return da.map_blocks(
-        _read_block,
+        # A module-level function, so every task pickles it by reference, not by value.
+        functools.partial(_read_roi_mask_block, roi_path, storage_options),
         dtype=z.dtype,
         chunks=normalize_chunks((chunks["northing"], chunks["easting"]), shape=z.shape, dtype=z.dtype),
         meta=np.empty((0, 0), dtype=z.dtype),
