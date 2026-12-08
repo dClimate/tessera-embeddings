@@ -1,8 +1,9 @@
 """The S2 flow pipelines dates on its own, up to ``MAX_PIPELINE_DATES_WORKERS``.
 
-Unless a comparison pins it, the flow decides pipelining itself: it overlaps each date's preparation with the previous date's write
-on every fleet up to the bound, and above it prepares dates one at a time, saying so once. Widths
-derive from the constant so a re-calibrated bound cannot leave a test asserting a stale one.
+Unless a comparison pins it, the flow decides pipelining itself: it overlaps each date's
+preparation with the previous date's write on every fleet up to the bound, and above it prepares
+dates one at a time, saying so once. Widths derive from the constant so a re-calibrated bound
+cannot leave a test asserting a stale one.
 """
 
 from __future__ import annotations
