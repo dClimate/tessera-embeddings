@@ -3026,10 +3026,11 @@ In `storage/zarr_store.py` and `ingest/roi.py`, all packaging, none of it changi
 2. The ROI-mask block reader is a module-level function bound with `functools.partial`.
 3. The merge reduction is icechunk's, rebuilt from module-level `_extract_session` and
    `_merge_sessions`: the same `da.reduction` call and the same `merge_sessions`.
-4. The overlapped write merges 16 by 16 changesets per merge task (`{0: 1, 1: 16, 2: 16}`), where the
-   integer 8 gave dask's cube-root default of 2 per axis. Every write task writes a chunk no other
-   task writes, so the fan-in changes how many merge tasks there are, not what they merge. The
-   sequential fallback keeps 8, since `to_icechunk` takes only an integer.
+4. The overlapped write merges 16 by 16 changesets per merge task (`{0: 16, 1: 16, 2: 16}`; each
+   stored array holds one date, so the time axis has a single block), where the integer 8 gave
+   dask's cube-root default of 2 per axis. Every write task writes a chunk no other task writes, so
+   the fan-in changes how many merge tasks there are, not what they merge. The sequential fallback
+   keeps 8, since `to_icechunk` takes only an integer.
 
 Sentinel-1 shares the write function and the mask reader, so it inherits all four. Its fused graph
 is unchanged by construction: on a synthetic radar-shaped graph (two bands and a source index whose

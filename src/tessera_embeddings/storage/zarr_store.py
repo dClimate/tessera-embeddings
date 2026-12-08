@@ -42,6 +42,8 @@ import numpy as np
 import xarray as xr
 import zarr
 import zarr.errors
+
+# Private dask API, checked on the locked dask; after an upgrade, re-run the overlapped write parity test.
 from dask._task_spec import cull
 from dask.base import collections_to_expr
 from dask.core import flatten
@@ -1409,7 +1411,7 @@ def batched_region_writes(
 #: dates have distinct time indices), so the changesets merged together never share a chunk and
 #: the fan-in sets only how many merge tasks there are, not what the merge holds. The sequential
 #: fallback keeps icechunk's integer form, 8, since ``to_icechunk`` takes no per-axis fan-in.
-_MERGE_SPLIT_EVERY = {0: 1, 1: 16, 2: 16}
+_MERGE_SPLIT_EVERY = {0: 16, 1: 16, 2: 16}  # not 1 on any axis: dask then drops all but one block's merge
 
 
 def _window_slice(day_ds: xr.Dataset, window: "tuple[int, int, int, int]", drop: "list[str]") -> xr.Dataset:
