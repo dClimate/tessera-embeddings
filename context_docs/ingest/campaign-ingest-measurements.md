@@ -8,7 +8,8 @@ Four measurement campaigns are folded together here. The July 2026 optimization 
 (§1–§10); the fleet-scale throughput investigation that corrected its duration basis is §11; the
 graph and catalogue budgets that limit it now are §12; the live-tile cropping derivation that §3.1
 and §3.2 summarise is §13; and the region-write primitive the whole windowed design rests on is §14.
-§15 measures Dask workers on Graviton (ARM64) against x86, the result that moves them to ARM.
+§15 measures Dask workers on Graviton (ARM64) against x86, the result that moves them to ARM. §16
+finds most of the scheduler's CPU going to re-pickling each task's code, and records the fix.
 
 > **The duration basis was re-measured, and the correction matters more than it looks.** A 2026-08
 > reading found every zone running 1.8–2.1× slower than the figures here. **That claim is
@@ -2962,3 +2963,88 @@ Deploying the consumer stack is what moves an account's workers and runners to A
 - **The other ingestion-image families** (runner, coarsen, Fargate `merge_kind`) become a
   one-property change each. `merge_kind_ec2` would need a Graviton instance type instead.
 - **GPU inference** stays on x86 CUDA instances.
+
+## 16. The scheduler re-pickles each task's code — measured on a laptop (2026-12-08)
+
+**About 60% of the scheduler's CPU in an optical date's write went to pickling the same two
+functions again for every task it dispatched.** Packaging changes that compute the same bytes cut
+the write's scheduler CPU from 18.0 s to 8.1 s on a laptop replay of one dense date (§16.2). A dev
+fleet comparison, with the mosaics compared byte for byte, follows before the change is trusted at
+fleet scale. These are laptop figures, not fleet figures: read them as ratios.
+
+### 16.1 The finding
+
+The scheduler is the single-threaded limit of a dense date (§12.2), and the fleet idles between
+dates while it dispatches. Wall-clock timers wrapped around the scheduler's own functions found
+`pickle.dumps` taking 63% of its CPU. Two functions in every task cannot be pickled by reference,
+so cloudpickle serialises their code into each task, at every dispatch:
+
+- **icechunk's merge reduction**, whose chunk and aggregate functions are `computing_meta(...)`
+  wrappers built inside `icechunk.dask.session_merge_reduction`: closures, so pickled by value.
+- **The ROI-mask reader**, whose block function was a closure inside `read_roi_mask`.
+
+A third cost was on the ingest worker: `dask.optimize(*stored)`, which fuses the write graph before
+the distributed compute (`8ba5ecec`, for the provenance record's shared index cast, 7% fewer tasks on
+a radar week), builds and optimises the whole merged graph once per stored array, 180 times per
+optical date. It also hands each array its own copy of that graph, so the graph sent to the
+scheduler measured 89 MB.
+
+**Dask's own profiler pointed the wrong way.** Its sampling thread records a stack only when it gets
+the GIL, so calls that release it are over-represented: the profile put 82% of samples in TCP writes,
+where the timers measured 1.2% of CPU, and pickling, which holds the GIL, barely appeared. Use timers
+on the scheduler's functions, not `client.profile(scheduler=True)`, to apportion its CPU.
+
+### 16.2 The ladder
+
+One dense date's real write graph (47,416 tasks), replayed on a local cluster whose tasks carry the
+real payload but do no work, so the scheduler's cost is isolated. Scheduler CPU, mean of two runs:
+
+| Variant | Write | Gate |
+|---|---|---|
+| Production graph | 18.0 s | 2.8 s |
+| Pre-optimise deleted | 14.1 s | — |
+| ... and the ROI-mask reader at module level | 15.1 s | 0.9 s (gate over the date footprint) |
+| ... and the merge reduction from module-level functions | 9.1 s | — |
+| ... and a merge fan-in of 16 by 16 | 8.1 s | — |
+
+**What shipped keeps the pre-optimise and removes its repetition.** Deleting it would bring back the
+unfused tasks it removed (51,616 tasks against 47,416 on this graph), and with the code pickled by
+reference the fused graph was the faster one: 6.3 s against 8.0 s in an otherwise identical pair
+that also resolved aliases, a change not shipped. So `_merge_changesets` builds the merged graph once
+and gives each array the part it depends on. On this graph its fused store graph is the same 42,016
+tasks as `dask.optimize`'s, with identical keys, dependencies and task tokens; the ingest worker's pre-optimise fell from 7.4 s to
+2.5 s, the graph sent fell from 89 MB to 14 MB, and the scheduler's deserialise, materialise and
+order fell from 6.2 s to 3.0 s (one run each). The ladder's other rows were measured on the deleted
+variant; the shipped combination has not been laptop-timed as a whole, and the dev fleet comparison
+is its measurement.
+
+### 16.3 The change, and how it is proven
+
+In `storage/zarr_store.py` and `ingest/roi.py`, all packaging, none of it changing what is computed:
+
+1. The pre-optimise builds the merged graph once (above).
+2. The ROI-mask block reader is a module-level function bound with `functools.partial`.
+3. The merge reduction is icechunk's, rebuilt from module-level `_extract_session` and
+   `_merge_sessions`: the same `da.reduction` call and the same `merge_sessions`.
+4. The overlapped write merges 16 by 16 changesets per merge task (`{0: 1, 1: 16, 2: 16}`), where the
+   integer 8 gave dask's cube-root default of 2 per axis. Every write task writes a chunk no other
+   task writes, so the fan-in changes how many merge tasks there are, not what they merge. The
+   sequential fallback keeps 8, since `to_icechunk` takes only an integer.
+
+Sentinel-1 shares the write function and the mask reader, so it inherits all four. Its fused graph
+is unchanged by construction: on a synthetic radar-shaped graph (two bands and a source index whose
+cast two writes share, 45 stored arrays), the single build gives the same 6,632 tasks as
+`dask.optimize` against 9,768 without it.
+
+`tests/unit/storage/test_overlapped_write_parity.py` writes three dates of three windows through a ROI
+mask, with and without the provenance record, once through the new code and once through a rebuild
+of the old (`dask.optimize`, icechunk's reduction at fan-in 8, a closure mask reader), and requires
+the same chunk keys, raw chunk bytes, decoded values and root attributes. It writes on worker
+processes: under dask's threaded scheduler every write task shares one fork session, so a merge that
+dropped a changeset still passed. Each of these source mutations turned it red: dropping one
+changeset from every merge, dropping one stored array before the reduction, flipping one mask value,
+and shifting the mask block read one row. A second test requires the three task functions to
+round-trip through cloudpickle as the same object, which a closure does not.
+
+Every step changes the ingest code identity, so a zone-year in flight resumes only with
+`allow_ingest_code_mismatch=true`.
