@@ -412,9 +412,10 @@ measured, worth 7–20% of per-date wall clock.
 **A date whose imagery reaches NO live window is skipped entirely**, on both paths and
 unconditionally. Writing it builds a full graph to store nothing. On S1 this is not a rare case:
 one zone skipped 13 of 58 dates, and some zones have an orbit that reaches land on *no* date of
-the year. On S2 such a date counts zero valid pixels at the gate, so it is recorded as a coverage
-skip. Skipping those creates no store, letting `resolve_s1_orbit` downgrade to single-orbit
-rather than publishing a store of fill that inference would read as real signal.
+the year. Skipping those creates no store, letting `resolve_s1_orbit` downgrade to single-orbit
+rather than publishing a store of fill that inference would read as real signal. On S2 such a date
+counts zero valid pixels at the coverage gate, so it is recorded as a `coverage` skip, or as
+`no-live-window` under a zero threshold.
 
 **The safety rule is to widen, never narrow.** A footprint that is too LARGE only costs
 computed area that would have been discarded; one that is too SMALL drops imagery and nothing
