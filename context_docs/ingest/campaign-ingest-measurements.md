@@ -949,7 +949,7 @@ comparison, or give both arms one.
 ### 3.23 The coverage gate counts over each date's footprint, and the validity mask fuses (December 2026) — real-data verification PENDING
 
 Two graph reductions in the S2 coverage gate (`_coverage_from_scl` and its caller in
-`ingest/s2_roi.py`). They are kept apart from the scheduler-payload changes because these two
+`ingest/s2_roi.py`). They are kept apart from the scheduler-payload changes of §16 because these two
 **could change which dates are accepted**, and so must pass a real-data check before merge.
 
 **A. The gate counts over the date's footprint windows.** The gate's numerator, the count of valid
@@ -970,7 +970,7 @@ element-wise, so the gate and the mask fuse to one task per chunk.
 |---|---|---|
 | before | 10,655 | 2.8 s |
 | A | 4,835 | 1.4 s |
-| A with the module-level mask reader of the companion change | 4,835 | 0.8–0.95 s |
+| A with the module-level ROI-mask reader (§16) | 4,835 | 0.8–0.95 s |
 
 B removed about 1,050 tasks from the gate and 1,050 from the write: 1,680 gate and 15,945 write
 tasks against 2,734 and 16,996, measured on top of other graph experiments rather than alone. No
@@ -1011,8 +1011,9 @@ included.
 compare the valid-pixel count per date exactly, then the accepted-date sets. Any difference is a
 catalogue bbox that under-describes its imagery.
 
-**Identity.** `ingest/s2_roi.py` is in the ingest closure, so the ingest code identity moves;
-inference's does not.
+**Identity.** `ingest/s2_roi.py` is in the ingest closure, so the ingest code identity moves, from
+`ingcode-e037a71e99b8206b` (after §16) to `ingcode-140ed8a36bb66898`; inference's does not. A
+zone-year in flight resumes only with `allow_ingest_code_mismatch=true`.
 
 ## 4. What did not work, and why
 
@@ -3074,7 +3075,7 @@ real payload but do no work, so the scheduler's cost is isolated. Scheduler CPU,
 |---|---|---|
 | Production graph | 18.0 s | 2.8 s |
 | Pre-optimise deleted | 14.1 s | — |
-| ... and the ROI-mask reader at module level | 15.1 s | 0.9 s (gate over the date footprint) |
+| ... and the ROI-mask reader at module level | 15.1 s | 0.9 s (gate over the date footprint, §3.23) |
 | ... and the merge reduction from module-level functions | 9.1 s | — |
 | ... and a merge fan-in of 16 by 16 | 8.1 s | — |
 
