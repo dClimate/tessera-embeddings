@@ -797,24 +797,23 @@ def ingest_s2_roi_reflectance(
         # it describes, unique per slice and monotonic across them.
         day_ds["time"] = [np.datetime64(date, "ns")]
 
-        if narrowed is not None:
-            if not narrowed:
-                # No live cell is reachable today. Reached only under a zero threshold, since an
-                # empty footprint counts zero above; writing no windows would commit an empty date.
-                # DEBUG: per skipped date; counted in the coverage-filter summary.
-                log.debug("Skipping date: its imagery reaches no live window")
-                return _PreparedDate(date, None, [], build_s, gate_s, "no-live-window")
-            if len(narrowed) != len(run_windows):
-                # DEBUG, not INFO: this fires once per date, and Prefect ships every task log
-                # line to the orchestrator API from whichever DASK WORKER ran the task
-                # (logging.to_api is on by default), so a per-date INFO line scales with total
-                # worker count rather than cell count. The per-date TIMING line stays at INFO as
-                # the progress signal; this one is detail, and its numbers appear there too.
-                log.debug(
-                    "Date footprint: writing %d of %d live window(s)",
-                    len(narrowed),
-                    len(run_windows),
-                )
+        if narrowed is not None and not narrowed:
+            # No live cell is reachable today. Reached only under a zero threshold, since an
+            # empty footprint counts zero above; writing no windows would commit an empty date.
+            # DEBUG: per skipped date; counted in the coverage-filter summary.
+            log.debug("Skipping date: its imagery reaches no live window")
+            return _PreparedDate(date, None, [], build_s, gate_s, "no-live-window")
+        if narrowed and len(narrowed) != len(run_windows):
+            # DEBUG, not INFO: this fires once per date, and Prefect ships every task log
+            # line to the orchestrator API from whichever DASK WORKER ran the task
+            # (logging.to_api is on by default), so a per-date INFO line scales with total
+            # worker count rather than cell count. The per-date TIMING line stays at INFO as
+            # the progress signal; this one is detail, and its numbers appear there too.
+            log.debug(
+                "Date footprint: writing %d of %d live window(s)",
+                len(narrowed),
+                len(run_windows),
+            )
 
         # ONE masking pass, not two. Zeroing invalid pixels and zeroing outside the
         # ROI both fill with 0, so `x.where(A, 0).where(B, 0)` is `x.where(A & B, 0)`
