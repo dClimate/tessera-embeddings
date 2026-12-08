@@ -403,14 +403,17 @@ intersects the run's windows with that date's own STAC footprints — reprojecte
 grid and padded one cell, so a curved reprojection cannot under-cover — then re-bands and
 re-groups. Tasks over the removed windows would run, find nothing and write nothing, so this
 cannot change what a mosaic contains. When a footprint cannot be determined the full window list
-is returned unchanged, so the conservative path is the fallback. Both sensors do it
+is returned unchanged, so the conservative path is the fallback. On S2 the coverage gate counts
+valid pixels over the same narrowed windows, so it counts exactly what the write keeps; its
+denominator stays the ROI's whole live-pixel total. Both sensors narrow
 (`narrow_windows_per_date` on S1, always on S2): six times fewer windows per date on the S1 zones
 measured, worth 7–20% of per-date wall clock.
 
 **A date whose imagery reaches NO live window is skipped entirely**, on both paths and
 unconditionally. Writing it builds a full graph to store nothing. On S1 this is not a rare case:
 one zone skipped 13 of 58 dates, and some zones have an orbit that reaches land on *no* date of
-the year. Skipping those creates no store, letting `resolve_s1_orbit` downgrade to single-orbit
+the year. On S2 such a date counts zero valid pixels at the gate, so it is recorded as a coverage
+skip. Skipping those creates no store, letting `resolve_s1_orbit` downgrade to single-orbit
 rather than publishing a store of fill that inference would read as real signal.
 
 **The safety rule is to widen, never narrow.** A footprint that is too LARGE only costs
