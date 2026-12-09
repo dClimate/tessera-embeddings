@@ -140,11 +140,17 @@ sweeps the mosaics of cells already complete at start (`sweep_orphan_mosaics`). 
 show no campaign mosaic deleted as of 2026-12-09, so no cell has been lost.
 
 Every cell inferred before #294 is deployed needs the capture. Cells inferred after it do not.
-On 2026-12-09, 30 cells had mosaics. The 14 whose ingest had completed were captured that day; 9
-of them already had staged tiles. The other 16 were still ingesting. A capture of a mosaic that
-is still being written would be incomplete and would compete with its writer, so `capture.py`
-refuses a mosaic without `ingest_completed_at`. Those 16 are captured by `poll_deferred.py` once
-their ingest completes. The manifest shows each cell's state.
+The manifest is the record of which cells are captured. On 2026-12-09, 30 cells had mosaics.
+The 14 whose ingest had completed were captured that day; 9 of them already had staged tiles. The
+other 16 were still ingesting, and more cells appear as the campaign ingests them.
+
+`capture.py` refuses a mosaic without `ingest_completed_at`. A capture of a mosaic that is still
+being written would be incomplete, and it would compete with the mosaic's writer.
+`poll_deferred.py`, below, captures each later cell once its ingest completes. 33N-2019 and 33N-2020 were
+started early by mistake and stopped part-way. Their shard files describe a mid-ingest snapshot
+and must not be used. The manifest marks them `pending: ingesting` while ingest runs and `stale`
+once their snapshot is no longer the mosaic's tip. The poller deletes them before it recaptures. `capture.py`
+also refuses to add to an output that holds a different snapshot's capture.
 
 If a cell's mosaics had already gone, the STAC catalogue could not rebuild its record. Granule
 footprints say where a granule had data, but whether a strip dropped depends on whether its VV
@@ -157,9 +163,21 @@ the radar for that cell.
 definition, with the fill runners' subnet and security group and `startedBy=radar-capture`. The
 command fetches the script from `_radar-dropped-capture/_code/` and runs it, so no Prefect worker
 starts. `capture.py <zone> <year> <orbit> <part> <nparts>` captures the shards whose row index is
-`part` mod `nparts`; the campaign used 8 parts per orbit (32 for 48N-2020), each about two
-minutes. A part retries a shard after an S3 `SlowDown`, with backoff, before it fails. A failed
-part is simply relaunched, because the shards already written are skipped.
-`poll_deferred.py <cells.txt>` waits for each listed cell's ingest to complete and then launches
-its 16 parts. It runs on a workstation under the operator's AWS session, so it stops when that
-session expires. `manifest.py <out.csv> [zone/year ...]` rebuilds the manifest from S3.
+`part` mod `nparts`. The campaign used 8 parts per orbit (32 for 48N-2020), with 4 read threads
+per task: 16 threads drew S3 `SlowDown` on the mosaic prefixes. A part retries a shard after an
+error, with backoff, before it fails. A failed part is simply relaunched, because the shards
+already written are skipped.
+
+`poll_deferred.py` runs as one long-lived Fargate task (1 vCPU, 4 GB, `startedBy=radar-capture-poller`)
+on the same task definition. Every ten minutes it lists the cells under `mosaics/`, and launches the
+16 parts of each new cell once its ingest completes, one launch every 15 s. Its state is in
+`_radar-dropped-capture/_poller/`, so a restarted poller resumes. It should be stopped once every
+cell inferred before #294's deployment is captured.
+
+It cannot pause itself on S3 `SlowDown`, because the runner role cannot read logs. The operator's
+health check enforces that, by stopping the poller task.
+
+Before the campaign stops, `manifest.py --gate` lists every zone-year with staged tiles and exits 1,
+naming each cell-orbit, unless all of them are `done`. `manifest.py <out.csv> [zone/year ...]`
+rebuilds the manifest from S3. Its count columns are summed from the part files, so they
+undercount where a part was stopped and rerun; the shard files themselves are complete.

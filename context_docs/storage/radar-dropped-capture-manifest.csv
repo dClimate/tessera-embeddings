@@ -1,28 +1,28 @@
 zone,year,orbit,status,snapshot,shards,shard_files,tile_slots_checked,records,index_bytes,path
 utm33n,2019,ascending,pending: ingesting,DHGGFD9GXBMH260JNSP0,2229,103,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm33n/2019/ascending
 utm33n,2019,descending,pending: ingesting,03K6WH8ZEYGTYK8KR3CG,2166,126,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm33n/2019/descending
-utm33n,2020,ascending,pending: ingesting,NR71F38XCD0D2TR44QKG,2229,206,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm33n/2020/ascending
+utm33n,2020,ascending,pending: ingesting,NR71F38XCD0D2TR44QKG,2229,353,95696,611,2159992,s3://global-tessera-embeddings/_radar-dropped-capture/utm33n/2020/ascending
 utm33n,2020,descending,pending: ingesting,XTBVE9KHK8Y6DK0MXQ4G,2151,41,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm33n/2020/descending
-utm34n,2019,ascending,partial,W8F3HCHV1JW2NYE6G1GG,1657,1469,492524,2212,7024062,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2019/ascending
-utm34n,2019,descending,partial,TV6VPG90BPZB4T7C1QH0,2247,1969,88610,309,1007390,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2019/descending
-utm34n,2020,ascending,pending,JXZS1VV3TBTW9684NQ5G,1657,911,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/ascending
-utm34n,2020,descending,pending,EHZJZY3R3RHB44MBNV9G,2257,813,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/descending
+utm34n,2019,ascending,done,W8F3HCHV1JW2NYE6G1GG,1657,1657,513196,2406,7446602,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2019/ascending
+utm34n,2019,descending,done,TV6VPG90BPZB4T7C1QH0,2247,2247,581528,2391,8499015,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2019/descending
+utm34n,2020,ascending,done,JXZS1VV3TBTW9684NQ5G,1657,1657,526384,2388,7283459,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/ascending
+utm34n,2020,descending,done,EHZJZY3R3RHB44MBNV9G,2257,2257,123850,135,273657,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/descending
 utm34n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/ascending
 utm34n,2021,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/descending
 utm34n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2022/ascending
 utm34n,2022,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2022/descending
-utm35n,2019,ascending,pending,V2WFA80NS10H5FKGASW0,1729,713,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/ascending
-utm35n,2019,descending,pending,4BT7RTW9J3K0Q5V4FHM0,2279,668,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/descending
-utm35n,2020,ascending,partial,KP58KTYADX127DVN4Y40,1729,1712,594136,2680,8866760,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/ascending
-utm35n,2020,descending,pending,H00JM96Z50VY7F82A4Y0,2293,2077,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/descending
+utm35n,2019,ascending,done,V2WFA80NS10H5FKGASW0,1729,1729,213192,1368,4044189,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/ascending
+utm35n,2019,descending,partial,4BT7RTW9J3K0Q5V4FHM0,2279,2217,148566,267,611089,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/descending
+utm35n,2020,ascending,done,KP58KTYADX127DVN4Y40,1729,1729,597068,2680,8866760,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/ascending
+utm35n,2020,descending,done,H00JM96Z50VY7F82A4Y0,2293,2293,770360,2835,9387974,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/descending
 utm35n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2021/ascending
 utm35n,2021,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2021/descending
 utm35n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2022/ascending
 utm35n,2022,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2022/descending
-utm36n,2019,ascending,partial,ENED2MHWYTGKEGQDG910,1836,1742,553794,3045,10626280,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2019/ascending
-utm36n,2019,descending,partial,J9KM4YRPH29CA961Y9M0,2401,2299,503256,2579,9367578,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2019/descending
-utm36n,2020,ascending,pending,SCSM6N9BXFGADME1ZPTG,1928,713,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2020/ascending
-utm36n,2020,descending,pending,G0J32S10H7KZ4D925E9G,2397,969,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2020/descending
+utm36n,2019,ascending,done,ENED2MHWYTGKEGQDG910,1836,1836,556442,3045,10626280,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2019/ascending
+utm36n,2019,descending,done,J9KM4YRPH29CA961Y9M0,2401,2401,522838,2581,9376881,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2019/descending
+utm36n,2020,ascending,done,SCSM6N9BXFGADME1ZPTG,1928,1928,172956,504,1579286,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2020/ascending
+utm36n,2020,descending,done,G0J32S10H7KZ4D925E9G,2397,2397,142142,65,148374,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2020/descending
 utm36n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2021/ascending
 utm36n,2021,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2021/descending
 utm36n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm36n/2022/ascending
@@ -31,8 +31,8 @@ utm37n,2019,ascending,done,SZJWSD59P6YJWBZ7TBVG,1872,1872,479878,2541,9235712,s3
 utm37n,2019,descending,done,CBAS8GBGK359WMNHBZ3G,2215,2215,488228,2250,8501880,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2019/descending
 utm37n,2020,ascending,done,BEB97MR2HDKPT4YMB5XG,1843,1843,501996,2336,8604046,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2020/ascending
 utm37n,2020,descending,done,D3DWCRMKJF9P5JE1EHWG,2204,2204,537152,2348,8932410,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2020/descending
-utm37n,2021,ascending,pending,X9MGG3PZKXSK8GBZ7M5G,1742,1676,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2021/ascending
-utm37n,2021,descending,pending,13GNQRDAMQQFX5500WD0,2196,1760,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2021/descending
+utm37n,2021,ascending,done,X9MGG3PZKXSK8GBZ7M5G,1742,1742,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2021/ascending
+utm37n,2021,descending,done,13GNQRDAMQQFX5500WD0,2196,2196,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2021/descending
 utm37n,2022,ascending,done,Z3AYXWZH9R3RTTD5H66G,1479,1479,248368,1005,3482418,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2022/ascending
 utm37n,2022,descending,done,RTRD8EDQQP77FTWB6FK0,1782,1782,304904,1068,3777515,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2022/descending
 utm37n,2023,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm37n/2023/ascending
@@ -53,9 +53,9 @@ utm47n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embedding
 utm47n,2022,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm47n/2022/descending
 utm48n,2019,ascending,done,QH1J6DTHJG28FN47CPWG,1573,1573,320376,293,656129,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2019/ascending
 utm48n,2019,descending,done,Q1YG8H1VRKFWZMPS24H0,2214,2214,395450,500,1348230,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2019/descending
-utm48n,2020,ascending,done,CQ0ZG2TC54Z196EVXMGG,1573,1573,316394,293,695037,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2020/ascending
+utm48n,2020,ascending,done,CQ0ZG2TC54Z196EVXMGG,1573,1573,304870,246,592262,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2020/ascending
 utm48n,2020,descending,done,PRKZWCJ1208D9B9CR6M0,2225,2225,407834,578,1514303,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2020/descending
-utm48n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2021/ascending
-utm48n,2021,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2021/descending
+utm48n,2021,ascending,done,112D05F2GKZE1A7P2XQ0,1714,1714,305606,316,792262,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2021/ascending
+utm48n,2021,descending,done,EW4D14CME4CFTEFQ3HWG,2212,2212,422438,721,2172009,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2021/descending
 utm48n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2022/ascending
 utm48n,2022,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm48n/2022/descending
