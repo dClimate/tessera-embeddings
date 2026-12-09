@@ -69,7 +69,7 @@ def campaign_slowdowns(logs: "boto3.client", mine: set[str]) -> int:
             count += sum(e["logStreamName"].rsplit("/", 1)[-1] not in mine for e in page["events"])
     except logs.exceptions.ClientError as e:
         # The runner role cannot read logs: the operator's health check enforces the pause instead.
-        log(f"SlowDown check unavailable ({e.response['Error']['Code']}); launching")
+        log(f"slow-down check unavailable ({e.response['Error']['Code']}); launching")
     return count
 
 
@@ -118,7 +118,7 @@ def poll_round(fs: fsspec.AbstractFileSystem, ecs: "boto3.client", logs: "boto3.
         if snaps is None:
             continue
         if n := campaign_slowdowns(logs, mine):
-            log(f"campaign streams logged {n} SlowDown in 15 min: launching nothing this round")
+            log(f"campaign streams logged {n} S3 slow-downs in 15 min: launching nothing this round")
             return
         for orbit, snap in snaps.items():
             meta = f"{CAPTURE}/{zone}/{year}/{orbit}/meta.json"
