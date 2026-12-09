@@ -1216,6 +1216,23 @@ class _BesideTheWrite:
         return run_fill(self.tmp_path, self.store, run_id="r1", **self.fill)
 
 
+def test_beside_the_write_the_shards_commit_only_after_the_copy_returns(tmp_path, monkeypatch, caplog):
+    """The copy returns only once the write is waiting at the gate, so an ungated write commits first."""
+    monkeypatch.setattr(zone_fill, "_COPY_GATE_POLL_S", 0.01)
+
+    def copy(_fill, _kwargs):
+        for _ in range(1000):
+            if "waiting for its provenance copy" in caplog.text:
+                return
+            threading.Event().wait(0.01)
+        raise AssertionError("the write never waited for the copy")
+
+    fill = _BesideTheWrite(tmp_path, monkeypatch, copy)
+    with caplog.at_level(logging.INFO):
+        assert fill.run()["tag"]
+    assert [copied for message, copied in fill.commits if message.startswith("Run r1")] == [True]
+
+
 def test_beside_the_write_a_failed_write_stops_the_copy_and_commits_nothing(tmp_path, monkeypatch, caplog):
     seen: list[bool] = []
 
