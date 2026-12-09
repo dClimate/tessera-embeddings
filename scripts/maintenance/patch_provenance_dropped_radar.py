@@ -4,14 +4,16 @@ Before #294, when every VV pixel of an inference strip was 0 on a date, the load
 and staged nothing for it, so the published ``pixel_sources`` planes hold 0 ("no granule") where a
 granule covered the pixel. #294 records minus the granule's index there instead. This script brings
 the earlier record into line from a capture of the mosaics' source index taken before they were
-deleted (``context_docs/storage/provenance-dropped-radar-patch.md`` is the plan).
+deleted (``context_docs/storage/radar-dropped-dates-capture.md``; the plan is
+``context_docs/storage/provenance-dropped-radar-patch.md``).
 
 **What it changes.** In each run group of a zone-year, for each captured tile, orbit and slot: the
 pixels whose plane value is 0 and whose captured index is above 0 become minus that index. Nothing
 else. A strip the loader kept already holds a non-zero value wherever the index is above 0, so the
 rule rewrites exactly the dropped strips, whatever rows the capture spans. It skips a tile and
 sensor the run staged no record for, a holes run's pixels outside its ``update_pixels``, and a run
-that read another mosaic snapshot than the capture's. It refuses the zone-year outright when the
+that read another mosaic snapshot than the capture's, orbit by orbit. It refuses an orbit whose
+capture is incomplete, and the zone-year outright when the
 capture and a non-zero plane value name different granules. The run's ``shard_dates`` rows for the
 captured slots are then re-derived from the planes, as publication derives them.
 
@@ -28,16 +30,20 @@ root, in us-west-2::
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, cast
 
 import icechunk
+import numcodecs
 import numpy as np
 import pyarrow.parquet as pq
 import zarr
 
+from tessera_embeddings.config.store_layout import SHARD_PX
 from tessera_embeddings.inference.assembly import _fs_for
 from tessera_embeddings.inference.chunk_spec import parse_chunk_label
 from tessera_embeddings.providers.aws.credentials import icechunk_credentials_for
@@ -55,6 +61,12 @@ from tessera_embeddings.storage.zarr_store import open_repo, plain_zarr_storage_
 TAG = "pre-radar-drop-patch-{zone}-{year}"
 MESSAGE = "provenance patch #292: dropped radar dates {zone}/{year}"
 RADAR = ("s1_asc", "s1_desc")
+#: The capture's codec for each record's index (``scripts/radar_dropped_capture/capture.py``).
+_CODEC = numcodecs.Blosc(cname="zstd", clevel=3, shuffle=numcodecs.Blosc.BITSHUFFLE)
+
+
+class CaptureIncompleteError(RuntimeError):
+    """An orbit's capture is missing parts or shard files, so it may not name every dropped strip."""
 
 
 class CaptureMismatchError(RuntimeError):
@@ -83,12 +95,46 @@ class _Run:
 
 
 def read_capture(capture_root: str, zone: str, year: int) -> Capture:
-    """The capture of ``zone``/``year`` under ``capture_root``, in the layout its spec defines.
+    """The capture of ``zone``/``year`` under ``capture_root``, laid out as ``radar-dropped-dates-capture.md`` says.
 
-    Not written yet: it waits on the capture's spec, ``context_docs/storage/radar-dropped-dates-capture.md``
-    on the branch ``chore/radar-dropped-capture``, so the command line cannot run until that lands.
+    Holds each record's index compressed and decodes it when the patch reaches its tile. Keeps only
+    slots in ``year``, the window a fill reads. Refuses an orbit whose capture is incomplete, and a
+    zone-year with no capture at all.
     """
-    raise NotImplementedError("waits on the capture spec, context_docs/storage/radar-dropped-dates-capture.md")
+    capture = Capture({})
+    for orbit, sensor in (("ascending", "s1_asc"), ("descending", "s1_desc")):
+        base = f"{capture_root.rstrip('/')}/{zone}/{year}/{orbit}"
+        fs = _fs_for(base, _options(base, None))
+        if not fs.exists(f"{base}/meta.json"):
+            continue
+        meta = json.loads(fs.cat(f"{base}/meta.json"))
+        names = [p.rsplit("/", 1)[-1] for p in fs.ls(base, detail=False)]
+        parts = [n for n in names if n.startswith("part_")]
+        shards = [n for n in names if n.startswith("shard_")]
+        nparts = {int(n.split("of")[1].removesuffix(".json")) for n in parts}
+        if meta["tile_px"] != SHARD_PX or len(nparts) != 1 or len(parts) != nparts.pop():
+            raise CaptureIncompleteError(f"{base}: tile_px {meta['tile_px']}, parts {sorted(parts)}")
+        if len(shards) != meta["shards_with_index"]:
+            raise CaptureIncompleteError(f"{base}: {len(shards)} shard files of {meta['shards_with_index']}")
+        capture.snapshots[sensor] = meta["snapshot"]
+        in_year = {i for i, day in enumerate(meta["slot_day"]) if day.startswith(f"{year}-")}
+        for name in shards:
+            with fs.open(f"{base}/{name}", "rb") as f:
+                npz = dict(np.load(f))
+            off, blob = npz["si_off"], npz["si_blob"]
+            for i, ((r, c), slot, shape) in enumerate(zip(npz["tile"], npz["slot"], npz["shape"], strict=True)):
+                if int(slot) in in_year:
+                    data, hw = blob[off[i] : off[i + 1]].tobytes(), (int(shape[0]), int(shape[1]))
+                    capture.indices.setdefault((f"chunk_{r}_{c}", sensor), {})[int(slot)] = partial(_decode, data, hw)
+    if not capture.snapshots:
+        raise FileNotFoundError(f"no capture of {zone}/{year} under {capture_root}")
+    return capture
+
+
+def _decode(data: bytes, shape: tuple[int, int]) -> np.ndarray:
+    index = np.frombuffer(_CODEC.decode(data), np.uint16).reshape(shape)
+    assert shape[0] <= SHARD_PX and shape[1] <= SHARD_PX, f"a captured tile of {shape} exceeds {SHARD_PX} px"
+    return index
 
 
 def _options(uri: str, region: str | None) -> dict | None:
@@ -168,16 +214,15 @@ def patch_cell(
     for run in _runs(session, registry, zone, year, region):
         px = int(cast(int, run.group.attrs["shard_px"]))
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
-        if any(run.group.attrs.get(f"snapshot_{s}") not in (None, capture.snapshots.get(s)) for s in RADAR):
-            print(f"  {run.run_id}: skipped, read another mosaic snapshot than the capture's")
-            continue
+        if other := [s for s in RADAR if run.group.attrs.get(f"snapshot_{s}") not in (None, capture.snapshots.get(s))]:
+            print(f"  {run.run_id}: {other} skipped, read another mosaic snapshot than the capture's")
         try:
             old_group = None if before is None else zarr.open_group(before.store, path=run.group.path, mode="r")
         except FileNotFoundError:
             continue  # a run published after the tag: the patch never touched it
         rows_moved = False
         for (tile, sensor), loaders in sorted(capture.indices.items()):
-            if (tile, sensor) not in staged:
+            if (tile, sensor) not in staged or sensor in other:
                 continue
             slots = {slot: load() for slot, load in loaders.items()}
             arr = cast(zarr.Array, run.group[sensor])

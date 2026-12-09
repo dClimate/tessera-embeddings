@@ -3,13 +3,10 @@
 A one-off correction to the `pixel_sources` planes that runs staged before
 [#294](https://github.com/dClimate/tessera-embeddings/pull/294) published. The tool is
 `scripts/maintenance/patch_provenance_dropped_radar.py`. Its input is a capture of the mosaics'
-radar source index, saved before the campaign deletes the mosaics. The capture's spec,
-`context_docs/storage/radar-dropped-dates-capture.md`, is being written on the branch
-`chore/radar-dropped-capture` and has not landed yet.
-
-**Not yet runnable.** The function that reads the capture, `read_capture`, waits on that spec, so
-the command line fails on every cell until it lands. Everything else (the rewrite rule, the commit,
-rollback, the `shard_dates` rows) is written and tested against a local store.
+radar source index, saved before the campaign deletes the mosaics, as
+[radar-dropped-dates-capture.md](radar-dropped-dates-capture.md) describes (on the branch
+`chore/radar-dropped-capture` until it merges). `read_capture` reads that layout under
+`--capture`, normally `s3://global-tessera-embeddings/_radar-dropped-capture`.
 
 ## What is wrong
 
@@ -59,8 +56,16 @@ rows in kept strips, and the rule leaves those alone.
 - If a non-zero plane value disagrees with the captured index, the capture describes another
   mosaic than the one the run read. The whole zone-year is refused (`CaptureMismatchError`) before
   anything is committed.
-- A run whose `snapshot_s1_asc` or `snapshot_s1_desc` attribute differs from the snapshot the
-  capture read is skipped, and the skip is printed.
+- An orbit whose capture is incomplete (a missing `part_*.json`, or fewer shard files than
+  `meta.json`'s `shards_with_index`) is refused (`CaptureIncompleteError`), because it may not
+  name every dropped strip. Re-run the capture's missing parts first.
+- For a run whose `snapshot_s1_asc` or `snapshot_s1_desc` attribute differs from the snapshot the
+  capture read, that orbit is skipped, and the skip is printed.
+- Only slots whose solar day falls in the cell's year are used, the window a fill reads.
+- A tile and orbit with no `shard_dates` row at all is left alone. That would mean every strip
+  dropped every date of the year; the capture's own description would patch it from a zero plane,
+  but a tile that staged nothing for a sensor cannot be told apart from one whose actor never read
+  it.
 
 **The `shard_dates` table follows the planes.** Each row lists the granules (`sources`) and the
 model-valid pixel count (`valid_px`) of one tile, sensor and date, derived from the plane. After
@@ -135,8 +140,8 @@ For each captured tile and orbit, the script reads that run's plane shard once a
 A radar plane shard holds every slot of the year for one 2048 × 2048 tile: 0.07–4.6 MB compressed
 for each orbit ([provenance-dev-verification.md](provenance-dev-verification.md)). Decompressed,
 it is about 8 MiB per slot, so 0.5–1 GiB for a year of 60–120 slots. One tile is in memory at a
-time: the script loads each tile's captured index arrays only when it reaches that tile, so a host
-with 8 GiB is enough.
+time: the capture is held compressed and each tile's index arrays are decoded only when the
+script reaches that tile, so a host with 8 GiB is enough.
 
 Time scales with the number of captured tile-orbits, which only the capture's manifest will show.
 It is not yet measured. A tile-orbit costs one object read, decoding, re-encoding and one write,

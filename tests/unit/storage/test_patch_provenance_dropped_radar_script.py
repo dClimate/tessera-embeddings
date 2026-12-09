@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -181,3 +182,37 @@ def test_rollback_leaves_a_run_published_after_the_tag(script: Any, cell: tuple[
     _patch(script, cell, apply=True, rollback=True)
     np.testing.assert_array_equal(_plane(cell[0]), _before())
     np.testing.assert_array_equal(_plane(cell[0], "fill-2"), _before())
+
+
+def _write_capture(root: Path, script: Any, parts: int = 1) -> np.ndarray:
+    """One ascending orbit captured as ``capture.py`` writes it: a 2020 and a 2021 slot of ``chunk_0_0``."""
+    base = root / ZONE / str(YEAR) / "ascending"
+    base.mkdir(parents=True)
+    days = ["2020-01-01", "2021-01-01"]
+    meta = {"snapshot": SNAP, "tile_px": 2048, "shards_with_index": 1, "slot_day": days}
+    (base / "meta.json").write_text(json.dumps(meta))
+    (base / "part_0of2.json").write_text("{}")
+    if parts == 2:
+        (base / "part_1of2.json").write_text("{}")
+    index = np.arange(PX * PX, dtype=np.uint16).reshape(PX, PX)
+    blob = np.frombuffer(script._CODEC.encode(index), np.uint8)
+    np.savez(
+        base / "shard_0_0.npz",
+        tile=np.array([[0, 0], [0, 0]], np.int32),
+        slot=np.array([0, 1], np.int32),
+        shape=np.array([[PX, PX], [PX, PX]], np.int32),
+        si_off=np.array([0, len(blob), 2 * len(blob)], np.int64),
+        si_blob=np.concatenate([blob, blob]),
+    )
+    return index
+
+
+def test_read_capture_keeps_the_years_slots_and_refuses_an_incomplete_orbit(script: Any, tmp_path: Path) -> None:
+    index = _write_capture(tmp_path / "complete", script, parts=2)
+    capture = script.read_capture(str(tmp_path / "complete"), ZONE, YEAR)
+    assert capture.snapshots == {"s1_asc": SNAP}
+    assert list(capture.indices[("chunk_0_0", "s1_asc")]) == [0]
+    np.testing.assert_array_equal(capture.indices[("chunk_0_0", "s1_asc")][0](), index)
+    _write_capture(tmp_path / "partial", script, parts=1)
+    with pytest.raises(script.CaptureIncompleteError):
+        script.read_capture(str(tmp_path / "partial"), ZONE, YEAR)
