@@ -242,6 +242,28 @@ def test_the_sweep_leaves_a_zone_year_a_live_fill_lists_or_the_store_does_not_re
     assert list(cell.sweep(lambda *_cell: None).values()) == ["settled"] and cell.kept() == (False, False, False)
 
 
+@pytest.mark.parametrize(
+    ("mode", "outcome", "kept"),
+    [("fill", "superseded: no record owed", False), ("shards", "left alone: the store does not record", True)],
+)
+def test_a_fill_run_another_run_superseded_is_cleaned_up_with_no_record_and_an_updates_is_left(
+    cell, mode, outcome, kept
+):
+    """Another run completed the zone-year, so nothing reads the fill's run or will resume it."""
+    cell.fail_in_its_fill()
+    session = global_store.open_global_repo(cell.store).writable_session("main")
+    node = zarr.open_group(session.store, mode="a")[ZONE]
+    node.attrs["runs"] = {"2025": {**node.attrs["runs"]["2025"], "run_id": "another"}}
+    session.commit("test: another run completed the zone-year")
+    cell.marker.write_text(json.dumps(json.loads(cell.marker.read_text()) | {"mode": mode}))
+
+    assert list(cell.sweep(lambda *_cell: "a fill lists it").values()) == ["left alone: a fill lists it"]
+    assert cell.kept() == (True, True, True)
+    [swept] = cell.sweep().values()
+    assert swept.startswith(outcome) and cell.kept() == (kept, kept, kept)
+    assert cell.copies == [] and not cell.record.exists()
+
+
 def test_a_staging_prefix_that_cannot_be_listed_is_reported_not_passed_over(cell, monkeypatch):
     def unlistable(_base):
         raise PermissionError("AccessDenied")
@@ -323,14 +345,14 @@ def test_a_fill_told_to_keep_its_staging_still_clears_its_marker(cell):
 
 def test_an_update_run_counts_as_committed_once_its_record_is_in_the_store(cell):
     provenance_cell = zone_fill._ProvenanceCell(cell.store, None, None, ZONE, 2025, "u-run", None, None, "shards")
-    assert not zone_fill._run_recorded(provenance_cell)
+    assert zone_fill._run_recorded(provenance_cell) == ""
     session = global_store.open_global_repo(cell.store).writable_session("main")
     zarr.open_group(session.store, mode="a")[ZONE].attrs["years_complete"] = [2025]
     session.commit("filled")
     target = UpdateTarget("u", "shards", "keep", "global", None, "h")
     record = update_record(target, run_id="u-run", written=["chunk_0_0"], kept=[], optical_min_obs=None)
     commit_update_record(global_store.open_global_repo(cell.store), ZONE, 2025, record=record)
-    assert zone_fill._run_recorded(provenance_cell)
+    assert zone_fill._run_recorded(provenance_cell) == "recorded"
 
 
 def test_mosaics_are_not_deleted_while_a_run_of_the_zone_year_is_marked(cell):

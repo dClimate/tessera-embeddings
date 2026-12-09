@@ -11,13 +11,15 @@ to every staged zone-year in scope.
 
 **It can run while a campaign does.** It acts on a marker only when both hold:
 
-1. The store records the marker's zone-year complete, with the marker's run in it. A complete
-   zone-year is never filled again, so nothing will resume from that run's staging.
+1. The store records the marker's zone-year complete. A complete zone-year is never filled again,
+   so nothing will resume from that run's staging. With the marker's run in it, the run's record
+   is published; a fill's run that another run superseded owes none and is only cleaned up.
 2. No fill flow run that has not ended lists the zone-year in its parameters. Such a fill may still
    be running the run's provenance, which must never run twice at once.
 
-Every other marker is left alone and logged with the reason, and the flow run then ends FAILED,
-naming them, so what was left is followed up. It refuses to start while another sweep has not ended.
+Every other marker is left alone and logged with the reason; the campaign health check keeps
+alerting on one that grows old. The flow run ends FAILED only when settling a marker failed, naming
+each. It refuses to start while another sweep has not ended.
 
 No cluster: provenance runs on this flow's own runner, on ``copy_workers`` processes. It writes the
 provenance store beside the registry and deletes staging and mosaics, so it needs the role a
@@ -51,7 +53,7 @@ FILL_FLOWS = ("fill-zones-sequential", "fill-zone-year")
 
 
 class ProvenanceSweepIncompleteError(RuntimeError):
-    """The sweep left markers unswept; the message names each and why."""
+    """Settling some markers failed; the message names each and why."""
 
 
 def _live_runs(*flow_names: str) -> list[Any]:
@@ -122,7 +124,7 @@ def sweep_pending_provenance(
     cleanup_mosaics: bool = True,
     s3_region: str | None = None,
 ) -> dict[str, Any]:
-    """Settle every pending provenance marker in scope that is safe to settle; fail if any was left.
+    """Settle every pending provenance marker in scope that is safe to settle; fail if settling one failed.
 
     Args:
         paths: Deployment storage contract. Markers are looked for under ``{outputs}/staging``.
@@ -137,12 +139,13 @@ def sweep_pending_provenance(
         s3_region: Region of the stores, when it is not Icechunk's default.
 
     Returns:
-        ``{"zone_years": n, "markers": {marker path: "settled"}}``.
+        ``{"zone_years": n, "markers": {marker path: outcome}}``, each outcome ``"settled"``,
+        ``"superseded: no record owed"`` or ``"left alone: <why>"``.
 
     Raises:
         RuntimeError: Another sweep has not ended; nothing was touched.
-        ProvenanceSweepIncompleteError: After settling every marker it could, if any was left alone
-            or failed; the message names each with its reason.
+        ProvenanceSweepIncompleteError: After settling every marker it could, if any ended some
+            other way; the message names each with its outcome. A marker left alone does not raise.
     """
     log = get_run_logger()
     if others := [_named(r) for r in _live_runs(SWEEP_FLOW) if str(r.id) != str(flow_run_ctx.id)]:
@@ -171,8 +174,9 @@ def sweep_pending_provenance(
     )
     for path, outcome in markers.items():
         log.info("Pending provenance %s: %s", path, outcome)
-    if left := [f"{path}: {outcome}" for path, outcome in markers.items() if outcome != "settled"]:
+    fine = ("settled", "superseded:", "left alone:")
+    if failed := [f"{path}: {outcome}" for path, outcome in markers.items() if not outcome.startswith(fine)]:
         raise ProvenanceSweepIncompleteError(
-            f"{SWEEP_FLOW} left {len(left)} of {len(markers)} pending marker(s) unswept: {'; '.join(left)}"
+            f"{SWEEP_FLOW} failed on {len(failed)} of {len(markers)} pending marker(s): {'; '.join(failed)}"
         )
     return {"zone_years": len(bases), "markers": markers}

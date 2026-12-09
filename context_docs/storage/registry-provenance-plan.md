@@ -270,7 +270,10 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    staging and mosaics that were kept, and the campaign's health check alerts on a marker older
    than 12 hours. The sweep acts only on a zone-year the store records complete, which is never
    filled again, and which no fill still running lists, so it never deletes staging a re-run
-   could need and a run's provenance never runs twice at once. Until the record lands, a reader who follows `source_runs` to the run finds no
+   could need and a run's provenance never runs twice at once. A fill's run the store does not
+   record in such a zone-year was superseded by the run that completed it, which wrote every live
+   tile: it owes no record, and the sweep deletes its marker, staging and mosaics without
+   publishing one. Until the record lands, a reader who follows `source_runs` to the run finds no
    record for it. A record whose run never commits is never read: a reader reaches a run only
    through `source_runs`, which the store's own commits derive.
 

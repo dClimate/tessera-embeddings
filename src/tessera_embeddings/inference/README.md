@@ -966,16 +966,18 @@ alerts; nothing schedules it. It applies `settle_provenance` to every staged zon
 (`zones`, `years`, or an `update`'s own staging). It can run while a campaign does, because it
 acts on a marker only when both of these hold:
 
-1. The store records the marker's zone-year complete, with the marker's run in it. A complete
-   zone-year is never filled again, so nothing will resume from that run's staging. A run that
-   committed its shards but died before the zone-year was marked complete is left alone.
+1. The store records the marker's zone-year complete. A complete zone-year is never filled again,
+   so nothing will resume from that run's staging. A run that committed its shards but died before
+   the zone-year was marked complete is left alone. A fill's run that is not in the complete
+   zone-year's record was superseded by the run that completed it: it owes no record, so its
+   marker, staging and mosaics are deleted without publishing one.
 2. No fill flow run that has not ended lists the zone-year in its parameters, which it asks Prefect.
    Such a fill may still be running that run's provenance, and a run's provenance must never run
    twice at once.
 
-Every other marker is left alone and logged with its reason, and the flow run then ends FAILED with
-`ProvenanceSweepIncompleteError` naming each one, so that what was left is followed up; a sweep
-that settled everything ends COMPLETED. It refuses to start while another sweep has not ended. It
+Every other marker is left alone and logged with its reason, and stays under the health check's
+alert. The flow run ends FAILED, with `ProvenanceSweepIncompleteError` naming each marker, only
+when settling one failed. It refuses to start while another sweep has not ended. It
 deletes a zone-year's mosaics only where the marker says its fill was allowed to. Running it again
 does nothing more.
 Timings and the sizing are in

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -83,16 +84,26 @@ def test_an_updates_staging_is_swept_under_its_own_root(swept):
     assert _cells(swept, swept["update_root"]) == {"utm48n/2020"}
 
 
-def test_a_sweep_that_leaves_a_marker_ends_failed_naming_each_and_why(swept):
-    """After settling what it could: the failed flow run is the alert that something needs following up."""
+@pytest.mark.parametrize(
+    ("outcome", "fails"),
+    [
+        ("left alone: busy", False),
+        ("superseded: no record owed", False),
+        ("failed (see the log), and kept as it was", True),
+        ("an outcome nobody anticipated", True),
+    ],
+)
+def test_a_sweep_ends_failed_only_when_settling_a_marker_failed_naming_each_and_how(swept, outcome, fails):
+    """A marker left alone is waiting, and the health check's age alert is what keeps it visible."""
     swept["outcomes"] = {
         "s3://o/staging/utm48n/2020/r1/m.json": "settled",
-        "s3://o/staging/01N/2020/r2/m.json": "left alone: busy",
+        "s3://o/staging/01N/2020/r2/m.json": outcome,
     }
-    with pytest.raises(
-        mod.ProvenanceSweepIncompleteError,
-        match=r"left 1 of 2 pending marker\(s\) unswept: s3://o/staging/01N/2020/r2/m.json: left alone: busy$",
-    ):
+    if not fails:
+        assert mod.sweep_pending_provenance.fn(paths=swept["paths"])["markers"] == swept["outcomes"]
+        return
+    failure = rf"failed on 1 of 2 pending marker\(s\): s3://o/staging/01N/2020/r2/m.json: {re.escape(outcome)}$"
+    with pytest.raises(mod.ProvenanceSweepIncompleteError, match=failure):
         mod.sweep_pending_provenance.fn(paths=swept["paths"])
     assert "bases" in swept, "it failed before sweeping anything"
 

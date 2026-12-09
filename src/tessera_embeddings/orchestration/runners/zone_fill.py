@@ -654,21 +654,30 @@ def _published(
     return True
 
 
-def _run_recorded(cell: _ProvenanceCell) -> bool:
-    """Whether the store records ``cell``'s zone-year complete, with its run in it.
+def _run_recorded(cell: _ProvenanceCell) -> str:
+    """How the store records ``cell``'s run: ``"recorded"``, ``"superseded"``, or ``""`` for neither.
 
-    As the year's run, one a refill replaced, or an update. A complete zone-year is never filled
-    again (:func:`plan_zone_inference` returns before any inference), so a run recorded in one will
-    never be resumed from its staging. The run record lands in the commit after the shards', so a
-    run that died between the two is not recorded, and its retry still needs its staging.
+    Recorded is the zone-year complete with the run in it: as the year's run, one a refill replaced,
+    or an update. A complete zone-year is never filled again (:func:`plan_zone_inference` returns
+    before any inference), so a run recorded in one will never be resumed from its staging. The run
+    record lands in the commit after the shards', so a run that died between the two is not
+    recorded, and its retry still needs its staging.
+
+    Superseded is a fill's run whose zone-year is complete without it: another run finished the
+    zone-year, writing every live tile, so nothing reads this run's data or will resume it, and it
+    owes no provenance record. The completeness mark and the run record land in one commit, so a
+    run that completed the zone-year itself is never seen this way. An update's run is never
+    superseded: an update lands on a zone-year that is already complete.
     """
     node = _open_zone(cell.store_path, cell.zone, get_credentials=cell.get_credentials, s3_region=cell.s3_region)[2]
     if node is None or not cell_complete(node, cell.year, group_and_half(cell.zone)[1]):
-        return False
+        return ""
     heads = year_runs(node.attrs.get("runs"), cell.year)
     updates = cast(dict, node.attrs.get(UPDATES_ATTR) or {}).get(str(cell.year), [])
     replaced = [entry for head in heads for entry in head.get("previous", [])]
-    return any(entry.get("run_id") == cell.run_id for entry in (*heads, *replaced, *updates))
+    if any(entry.get("run_id") == cell.run_id for entry in (*heads, *replaced, *updates)):
+        return "recorded"
+    return "superseded" if cell.mode == "fill" else ""
 
 
 def settle_provenance(
@@ -691,9 +700,11 @@ def settle_provenance(
       say a fill still running may be running this zone-year's provenance, which must never run
       twice at once. Asked before the store is read, so a fill that completes the zone-year later
       was already seen.
-    - **The store does not record the zone-year complete with this run in it**
-      (:func:`_run_recorded`): left alone. A re-run would resume from its staging, whether or not
-      its record is already published.
+    - **The store does not record the zone-year complete** (:func:`_run_recorded`), or the run is
+      an update's and is not in it: left alone. A re-run would resume from its staging, whether or
+      not its record is already published.
+    - **Superseded, a fill's run whose zone-year another run completed:** it owes no record, so
+      none is published, and its marker, staging and mosaics go as a recorded run's do.
     - **Recorded, no record yet:** the record is published first (:func:`_publish_provenance`).
     - **Recorded, with its record:** the marker goes, then the run's staging (``cleanup_staging``),
       then the zone-year's mosaics once no run of it is marked, when ``cleanup_mosaics`` is set
@@ -703,7 +714,8 @@ def settle_provenance(
     and running it again after it succeeded does nothing. ``run_id`` narrows it to that run's
     marker, which is how a fill settles its own run as it lands
     (:func:`_provenance_beside_the_write`). Returns what happened to each marker, by its path
-    (a staging prefix that could not be listed, by its own): ``"settled"``, or why it was not.
+    (a staging prefix that could not be listed, by its own): ``"settled"``, ``"superseded: no
+    record owed"``, ``"left alone: <why>"``, or ``"failed …"``.
     """
     outcomes: dict[str, str] = {}
     for staging_base in staging_bases:
@@ -728,14 +740,18 @@ def settle_provenance(
                 if busy is not None and (reason := busy(cell.zone, cell.year)):
                     outcomes[path] = f"left alone: {reason}"
                     continue
-                if not _run_recorded(cell):
+                if not (recorded := _run_recorded(cell)):
                     outcomes[path] = "left alone: the store does not record its zone-year complete with this run in it"
                     continue
-                if not _published(cell, marker, log, copy_workers=copy_workers):
+                if recorded == "superseded":
+                    outcome = "superseded: no record owed"
+                elif _published(cell, marker, log, copy_workers=copy_workers):
+                    outcome = "settled"
+                else:
                     continue
                 fs.rm(path)
-                outcomes[path] = "settled"
-                log.info("Provenance settled for zone=%s year=%d run_id=%s", cell.zone, cell.year, cell.run_id)
+                outcomes[path] = outcome
+                log.info("Provenance %s for zone=%s year=%d run_id=%s", outcome, cell.zone, cell.year, cell.run_id)
                 if cleanup_staging:
                     ZarrWriter(marker["staging_base"]).cleanup_staging(cell.run_id, log)
                 if cleanup_mosaics and marker.get("cleanup_mosaics"):
