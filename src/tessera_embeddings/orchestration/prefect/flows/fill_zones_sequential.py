@@ -672,6 +672,21 @@ def _ingest_child_tag(flow_run_id: object) -> str | None:
     return child_run_tag(_INGEST_TAG_PREFIX, flow_run_id)
 
 
+def _ingest_width(
+    limit_name: str | None,
+    share_of: int | None,
+    share_slot: int | None,
+    look_ahead: int,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+) -> Callable[[], int]:
+    """The ingest pool's width: this fill's share of the live gate, or ``1 + look_ahead`` without one."""
+    if share_of is not None and not (share_slot is not None and 0 <= share_slot < share_of):
+        raise ValueError(f"ingest_share_slot must be in [0, {share_of}), got {share_slot}")
+    if limit_name and share_of is not None and share_slot is not None:
+        return fair_share_width(limit_name, (share_slot, share_of), initial=1 + look_ahead, log=log)
+    return lambda: 1 + look_ahead
+
+
 #: The in-process ``inputs.shutdown()`` covers normal failure paths; a cancelled or crashed
 #: flow is killed before its ``finally`` runs, and its child ingests keep writing the mosaic prefix
 #: a retry will race: their subflow link gets no server-side cancellation when the parent crashed.
@@ -931,8 +946,7 @@ def fill_zones_sequential_flow(
     # ever ingest — and it would only wedge AFTER priming and cluster bringup.
     if look_ahead < 0:
         raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
-    if ingest_share_of is not None and not (ingest_share_slot is not None and 0 <= ingest_share_slot < ingest_share_of):
-        raise ValueError(f"ingest_share_slot must be in [0, {ingest_share_of}), got {ingest_share_slot}")
+    ingest_width = _ingest_width(ingest_limit_name, ingest_share_of, ingest_share_slot, look_ahead, log)
     if inference_start_delay_minutes < 0:
         raise ValueError(f"inference_start_delay_minutes must be >= 0, got {inference_start_delay_minutes}")
     if attempts_per_cell_in_cluster < 1:
@@ -1328,11 +1342,6 @@ def fill_zones_sequential_flow(
         update=update,
     )
 
-    ingest_width = (
-        fair_share_width(ingest_limit_name, ingest_share_of, ingest_share_slot, initial=1 + look_ahead, log=log)
-        if ingest_limit_name and ingest_share_of is not None and ingest_share_slot is not None
-        else lambda: 1 + look_ahead
-    )
     inputs = (
         _DeploymentCellInputs(
             deployment=ingest_deployment,

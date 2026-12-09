@@ -316,32 +316,28 @@ def pause_signal(
 
 def fair_share_width(
     name: str,
-    share_of: int,
-    slot: int,
+    share: tuple[int, int],
     *,
     initial: int,
     log: logging.Logger | logging.LoggerAdapter | None = None,
-    ttl_s: float = PAUSE_TTL_S,
     read_limit: Callable[[str], tuple[int, bool] | None] | None = None,
 ) -> Callable[[], int]:
-    """Fill ``slot`` of ``share_of``'s ingest width: its exact share of gate ``name``'s LIVE limit.
+    """The ingest width of fill ``slot`` of ``share = (slot, fills)``: its share of gate ``name``'s LIVE limit.
 
-    The limit is dealt out like cards — ``limit // share_of`` each, and one more to each of the
-    first ``limit % share_of`` slots — so the shares SUM TO THE LIMIT. That is the fairness:
-    :class:`FleetGate` has none, and any surplus over the limit would contend on it, where a fill
-    releasing a slot re-takes it for its own next cell long before a blocked fill's retry, so a
-    rounded-up share lets whole fills starve.
+    The limit is dealt out like cards — ``limit // fills`` each, and one more to each of the first
+    ``limit % fills`` slots — so the shares SUM TO THE LIMIT. That is the fairness: :class:`FleetGate`
+    has none, and a fill releasing a slot re-takes it for its own next cell long before a blocked
+    fill retries, so any surplus over the limit lets whole fills starve.
 
     The width source for an :class:`~tessera_embeddings.orchestration.runners.ordered_pool.OrderedPool`,
-    so the limit is the one concurrency control and an operator can move it either way mid-campaign.
+    re-read at most every :data:`PAUSE_TTL_S`, so the limit is the one concurrency control.
 
     Floored at 1: at limit 0 one cell still reaches the :class:`FleetGate`, which HOLDS and says so,
-    keeping the pause lever and its log line. The same floor means a limit between 1 and
-    ``share_of - 1`` is oversubscribed — every fill runs one cell and the gate decides the order,
-    without fairness — so keep the limit at or above the fill count except to pause. A failed read
-    or an absent gate keeps the last width (``initial`` before any reading), as
-    :func:`pause_signal` fails open: a read must not stop work.
+    keeping the pause lever. The same floor oversubscribes a limit between 1 and ``fills - 1`` (every
+    fill runs one cell and the gate picks the order), which is warned. A failed read or an absent
+    gate keeps the last width (``initial`` before any reading), as :func:`pause_signal` fails open.
     """
+    slot, fills = share
     reader = read_limit if read_limit is not None else _read_limit_via_prefect
     state: dict[str, Any] = {"width": initial, "checked_at": None, "limit": None}
     lock = threading.Lock()
@@ -349,30 +345,30 @@ def fair_share_width(
     def width() -> int:
         now = time.monotonic()
         with lock:
-            if state["checked_at"] is not None and now - state["checked_at"] < ttl_s:
+            if state["checked_at"] is not None and now - state["checked_at"] < PAUSE_TTL_S:
                 return int(state["width"])
             state["checked_at"] = now  # claimed before reading, so concurrent callers use the cache
         try:
             reading = reader(name)
         except Exception as exc:
+            reading = None
             if log is not None:
                 log.warning("Could not read ingest gate %r (%s) — keeping width %d", name, exc, state["width"])
-            return int(state["width"])
         if reading is None:
             return int(state["width"])
         limit = reading[0]
         with lock:
             old, old_limit = int(state["width"]), state["limit"]
-            new = max(1, limit // share_of + (slot < limit % share_of))
+            new = max(1, limit // fills + (slot < limit % fills))
             state["width"], state["limit"] = new, limit
-        if log is not None and limit != old_limit and 0 < limit < share_of:
+        if log is not None and limit != old_limit and 0 < limit < fills:
             log.warning(
                 "Ingest gate %r at %d is below one cell per fill (%d fills): every fill still runs one "
                 "and the gate shares them without fairness. Set it to 0 to pause, otherwise to at least %d.",
                 name,
                 limit,
-                share_of,
-                share_of,
+                fills,
+                fills,
             )
         if new != old and log is not None:
             log.info(
@@ -381,7 +377,7 @@ def fair_share_width(
                 new,
                 name,
                 limit,
-                share_of,
+                fills,
                 slot,
             )
         return new
