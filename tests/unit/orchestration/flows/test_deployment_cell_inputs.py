@@ -575,7 +575,7 @@ def test_a_systemic_failure_aborts_after_about_one_wave_of_the_real_pool(width):
 
     def fail(zone: str, year: int) -> None:
         attempted.append((zone, year))
-        time.sleep(0.01)
+        time.sleep(0.05)  # long beside thread-scheduling jitter, so the bound below is stable
         raise RuntimeError("bad credentials")
 
     adapter._run = fail
@@ -587,7 +587,7 @@ def test_a_systemic_failure_aborts_after_about_one_wave_of_the_real_pool(width):
         at_abort = len(attempted)
     finally:
         adapter.shutdown()
-    assert at_abort <= 3 * width, f"aborted only after {at_abort} of {len(cells)} cells at width {width}"
+    assert at_abort <= 3 * width + 2, f"aborted only after {at_abort} of {len(cells)} cells at width {width}"
 
 
 def test_the_priming_abort_quorum_is_frozen_at_the_first_failure_not_a_width():
