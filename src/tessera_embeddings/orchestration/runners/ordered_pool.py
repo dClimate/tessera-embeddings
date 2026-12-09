@@ -73,9 +73,14 @@ class OrderedPool:
                     self._running += 1
                     # Not daemon (it would inherit the tick thread's flag): exit must wait for a
                     # running item, or a held concurrency slot is left to expire on its lease.
-                    threading.Thread(
-                        target=self._work, args=(fut, fn, args), name=f"{self._name}-worker", daemon=False
-                    ).start()
+                    try:
+                        threading.Thread(
+                            target=self._work, args=(fut, fn, args), name=f"{self._name}-worker", daemon=False
+                        ).start()
+                    except BaseException as exc:  # e.g. the OS thread limit: fail the item, free its slot
+                        self._running -= 1
+                        fut.set_exception(exc)
+                        break
 
     def _work(self, fut: Future[Any], fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         try:

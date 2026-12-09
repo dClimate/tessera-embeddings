@@ -78,6 +78,26 @@ def test_a_failing_item_frees_its_slot() -> None:
     pool.close()
 
 
+def test_a_thread_that_cannot_start_fails_its_item_and_frees_its_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Otherwise the item stays RUNNING forever and its waiter hangs."""
+    pool = OrderedPool(lambda: 1, poll_s=0.01)
+    start = threading.Thread.start
+    refused = []
+
+    def start_once_refused(self: threading.Thread) -> None:
+        if self.name.endswith("-worker") and not refused:
+            refused.append(self)
+            raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start_once_refused)
+    first = pool.submit(lambda: "lost")
+    after = pool.submit(lambda: "ran")
+    assert isinstance(first.exception(timeout=5.0), RuntimeError)
+    assert after.result(timeout=5.0) == "ran"
+    pool.close()
+
+
 def test_submit_after_close_raises() -> None:
     pool = OrderedPool(lambda: 1)
     pool.close()
