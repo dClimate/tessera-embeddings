@@ -357,14 +357,28 @@ def test_a_shard_that_fails_every_attempt_fails_the_publication_without_retrying
     assert copies.count("chunk_0_0") > 1, "the shard was not retried on its own"
 
 
-def test_the_copy_runs_on_as_many_processes_as_asked(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(("asked", "width"), [(2, 2), (0, 1)], ids=["as-asked", "zero"])
+def test_the_copy_runs_on_as_many_processes_as_asked_within_one_per_shard(tmp_path, monkeypatch, asked, width) -> None:
     pins = _mosaics(tmp_path / "mosaics")
     widths, real = [], provenance_publish.run_forked
     monkeypatch.setattr(
         provenance_publish, "run_forked", lambda s, f, p, **k: widths.append(len(p)) or real(s, f, p, **k)
     )
-    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 2})
-    assert widths == [2]
+    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": asked})
+    assert widths == [width]
+
+
+def test_the_forked_copy_asks_icechunk_to_cache_the_credential(tmp_path, monkeypatch) -> None:
+    """The session is pickled to spawned children, which otherwise call back on every S3 request (icechunk#2077)."""
+    requested, real_open = [], provenance_publish.open_or_create_repo
+    monkeypatch.setattr(
+        provenance_publish,
+        "open_or_create_repo",
+        lambda path, **k: requested.append(k.get("scatter_initial_credentials")) or real_open(path, **k),
+    )
+    pins = _mosaics(tmp_path / "mosaics")
+    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins))
+    assert requested == [True]
 
 
 def test_the_shard_copy_logs_its_start_and_periodic_progress(tmp_path: Path, monkeypatch, caplog) -> None:

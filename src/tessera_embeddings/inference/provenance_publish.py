@@ -203,6 +203,8 @@ def publish_provenance(
         fs.makedirs(uri.rsplit("/", 1)[0], exist_ok=True)
         return fs.open(uri, "wb")
 
+    # Bounded once, for both phases: at least one worker, never more than there are shards.
+    copy_workers = max(1, min(copy_workers, len(run.embedded) + len(run.refused)))
     shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused, copy_workers)
     unrecorded = sorted(label for label, staged in shards.items() if staged is None)
     if missing := sorted(set(unrecorded) & set(run.embedded)):
@@ -238,8 +240,12 @@ def publish_provenance(
         for sensor, root in mosaics.items()
     )
 
+    # Its session is pickled to `run_forked`'s spawned children, so cache the credential in it (icechunk#2077).
     repo, _ = open_or_create_repo(
-        pixel_sources_uri(registry_root), get_credentials=access.registry_credentials, region=access.s3_region
+        pixel_sources_uri(registry_root),
+        get_credentials=access.registry_credentials,
+        region=access.s3_region,
+        scatter_initial_credentials=True,
     )
     _ensure_group(repo, f"{zone}/{year}")
     session = repo.writable_session("main")
@@ -280,7 +286,7 @@ def publish_provenance(
         for label, staged in sorted(shards.items())
         if staged is not None
     ]
-    workers = max(1, min(copy_workers, len(tiles)))
+    workers = min(copy_workers, max(1, len(tiles)))
     log.info(
         "Publishing provenance %s/%d run %s: copying %d shard(s) on %d processes",
         *(zone, year, run_id, len(tiles), workers),
