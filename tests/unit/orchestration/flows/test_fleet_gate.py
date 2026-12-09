@@ -347,6 +347,55 @@ def test_the_pause_is_noticed_within_a_ttl(monkeypatch) -> None:
     assert paused() is True
 
 
+# --- the fair-share width ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [8, 12, 30, 45])
+def test_the_shares_sum_to_the_limit(limit) -> None:
+    """Rounded-up shares oversubscribe, and the surplus contends on the gate, where it starves."""
+    widths = [mod.fair_share_width("g", (slot, 8), initial=1, read_limit=_reading(limit))() for slot in range(8)]
+    assert sum(widths) == limit
+    assert max(widths) - min(widths) <= 1
+
+
+def test_the_width_follows_the_live_limit_up_and_down(monkeypatch, caplog) -> None:
+    state = {"limit": 12}
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    width = mod.fair_share_width(
+        "g", (0, 8), initial=2, log=logging.getLogger("t"), read_limit=lambda n: (state["limit"], True)
+    )
+    seen = []
+    with caplog.at_level(logging.INFO):
+        for limit in (12, 30, 30, 4, 0):  # 0: floored at 1, so one cell reaches the FleetGate and HOLDS
+            state["limit"] = limit
+            clock["t"] += mod.PAUSE_TTL_S + 1
+            seen.append(width())
+        state["limit"] = 30
+        assert width() == 1, "within the TTL the previous reading stands"
+    assert seen == [2, 4, 4, 1, 1]
+    assert "Ingest width 2 -> 4: gate 'g' at 30, shared by 8 fill(s) (this is slot 0)" in caplog.text
+    assert caplog.text.count("Ingest width") == 2, "a change is logged once; an unchanged width is not"
+    # 4 over 8 fills is the oversubscribed band (0 is the pause, and is not): warned once.
+    assert caplog.text.count("below one cell per fill") == 1
+
+
+def _api_down(name: str):
+    raise RuntimeError("api down")
+
+
+@pytest.mark.parametrize("reader", [lambda n: None, _api_down], ids=["absent", "failed"])
+def test_an_unreadable_limit_keeps_the_last_width(monkeypatch, reader) -> None:
+    """A failed or absent read must not stop the campaign or snap the width back to ``initial``."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    readers = iter([lambda n: (24, True), reader])
+    width = mod.fair_share_width("g", (0, 4), initial=2, read_limit=lambda n: next(readers)(n))
+    assert width() == 6
+    clock["t"] += mod.PAUSE_TTL_S + 1
+    assert width() == 6
+
+
 def test_the_gate_is_thread_safe(monkeypatch):
     """One FleetGate is shared across threads, and each exit must pair with the SAME
     thread's entered context — an instance slot let a concurrent enter overwrite the

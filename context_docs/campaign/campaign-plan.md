@@ -105,7 +105,7 @@ exposure.** Size storage on how fast the *deletions* land, not on how many inges
 > storage rationale had lapsed independently: the flow ingests a whole cluster before requesting
 > GPUs, so peak storage is a cluster's mosaics by design (ADR-011).
 >
-> So GPUs now wait for nothing but their own input: ingest runs `1 + look_ahead` per cluster,
+> So GPUs now wait for nothing but their own input: ingest runs each cluster's share of the ingest gate,
 > inference admits without bound and waits on its chosen cell's mosaic, and assembly runs one
 > trailing thread per cluster that may lag arbitrarily far behind. A failed cell keeps its mosaic
 > for staged resume and is counted, and on reaching `max_retained_failures` the feeder logs
@@ -339,7 +339,7 @@ is in this table because it is the most consequential value in it.
 |---|---|---|
 | **published store** | **`s3://tessera-embeddings/v1.1/dclimate.icechunk`** | the AWS Open Data bucket, not ours — it carries the storage cost and serves the dataset publicly. Set as `BucketPaths.global_store_uri` on the PROD account's paths, so it is a property of the account rather than a parameter an operator can get wrong. Every producer and consumer of the store reads it from that one method, and no dev or branch deployment carries it, so nothing but production can reach the public bucket |
 | **`max_parallel_clusters`** | **10** ★ — **also run at 25** | 10 x 250 actors reaches the full 2,500-actor quota, and each cluster opens on one of the 10 densest zones; balance holds to ~16. **There is no single assembly ceiling — see the note above the table. 25 clusters is the other supported shape, chosen so a cluster that finishes early releases quota the survivors climb into; it costs the same to within about 0.2%, the difference being one Ray head node per cluster** |
-| **`max_parallel_ingest`** | **60** ★ | fleet-wide cap on simultaneous zone-ingests. With every year in one batch the ingest knee is gone, so this is set by quota and by what the GPU fleet can absorb (§6). **60 rather than 61, and the reason is division:** each cluster's share is this cap over the cluster count ROUNDED UP, so 61 over 10 aims every cluster at 7 and the fleet at 70 against its own gate of 61 — the gate holds the ceiling, so it oversubscribes rather than breaches, but the clusters queue on it and the log reports a width the fleet never runs at. 60 over 10 is exactly 6. Now the flow DEFAULT, so it needs no passing |
+| **`max_parallel_ingest`** | **60** ★ | fleet-wide cap on simultaneous zone-ingests. With every year in one batch the ingest knee is gone, so this is set by quota and by what the GPU fleet can absorb (§6). Any value divides: each cluster runs its exact share of the live limit (61 over 10 is one cluster at 7 and nine at 6), so the shares sum to the cap; keep it at or above the cluster count. Now the flow DEFAULT, so it needs no passing |
 | `max_dispatch_rounds` | 2 | **The outer recovery.** How many times the campaign re-dispatches whatever is still missing — rounds, not a per-zone budget. It is the only thing that recovers a child run that DIED, since a killed or cancelled run takes its own retry counter with it (§8) |
 | `immediate_refill` | `false` | **Off for the run in flight; turn it on at the next restart.** A dispatch round is a barrier — it collects every cluster's outcome before re-reading the store — so a cluster that dies early makes its whole roster wait for the round's slowest sibling. On, a settled cluster's still-missing cells go straight back out into the slot it vacated, inheriting its ingest share so fleet width and cost do not move. Admitted only when the predecessor's terminal state shows its own writers stopped AND a settling delay has passed, so the asynchronous cancellation of its descendants has had time to take effect; the delay is derived from the confirmation budget the fill's own teardown already spends. A crash or a cancellation waits, because neither carries that proof and re-dispatching them automatically is what §8's write-fencing note is about. It admits, it does not RESERVE: nothing locks a cell, so a writer dispatched from outside the campaign is not excluded — the same residual the round's own re-dispatch has always carried, bounded by mosaic commits refusing a second writer rather than merging. Off is byte-for-byte the old path, which is what makes it safe to merge mid-campaign (§8) |
 | `ingest_settings.max_workers` | 60 | S2 fleet width. Shortens each cell, and so the tail of the cluster holding the densest zone (§6) |
@@ -380,8 +380,10 @@ and no ingest equivalent — is intentional, not an omission.
 
 **Changing a gate while the campaign runs is a different matter, and it is the only way to throttle
 or pause one in flight.** The campaign writes all three gates at start and never again, so a value
-set by hand mid-campaign holds until the next campaign start. Lower `tessera-global-ingests` to slow
-the intake, or set it to **zero to pause ingest**; set `tessera-global-inference` to **zero to pause
+set by hand mid-campaign holds until the next campaign start. Raise `tessera-global-ingests` to
+widen the intake or lower it to slow it (every fill ingests its exact share of the live value; a
+raise lands within about a minute, a lowering as running cells finish), or set it to **zero to pause
+ingest**; set `tessera-global-inference` to **zero to pause
 inference** (§8). Change the parameter as well as the gate if a new width is meant to survive a
 re-dispatch.
 
@@ -409,9 +411,9 @@ cluster, zones run densest to sparsest.
 That ordering does two jobs, and it is **not** a barrier: a cluster requests GPUs
 as soon as *any* mosaic in its opening window lands, not its densest one. Blocking on the
 densest, which is also the slowest to ingest, idles a fleet about six hours per cluster-year with
-finished mosaics already on disk. The ingest adapter's executor is sized to
-`1 + look_ahead`, matching what the flow primes: one thread short and a sibling queues behind the
-head cell, which silently restores the barrier.
+finished mosaics already on disk. The ingest adapter's pool runs the cluster's share of the
+ingest gate, the same width the flow primes at: at one cell wide a sibling queues behind the head
+cell, which silently restores the barrier.
 
 ---
 
