@@ -144,14 +144,13 @@ class _DeploymentCellInputs:
     orphaning children that keep writing after the parent failed (a quick retry would then
     race the orphan on the same mosaic prefix). The flow submits every cell of a cluster at
     once into an :class:`OrderedPool`, which runs ``width()`` of them at a time in submission
-    (densest-first) order, re-reading the width as it goes — on a campaign, this fill's fair share
-    of the LIVE fleet-wide limit (:func:`fair_share_width`) — and the cluster requests GPUs as soon
-    as any one mosaic lands (``wait_first``), or after an optional hold for a backlog
-    (``hold_for_backlog``). The hard ceiling is ``ingest_limit_name``, a
-    Prefect global concurrency limit shared by every cluster; the clusters are separate flow
-    runs, so only a server-side gate can bound them together. Cells queued in the pool hold no
-    thread and make no server call; only admitted cells reach that gate. ``cleanup`` deletes only mosaics
-    THIS adapter produced (a cell never started here is someone else's input).
+    (densest-first) order, re-reading the width as it goes (on a campaign, :func:`fair_share_width`),
+    and the cluster requests GPUs as soon as any one mosaic lands (``wait_first``), or after an
+    optional hold for a backlog (``hold_for_backlog``). The hard ceiling is ``ingest_limit_name``,
+    a Prefect global concurrency limit shared by every cluster; the clusters are separate flow
+    runs, so only a server-side gate can bound them together, and only admitted cells reach it.
+    ``cleanup`` deletes only mosaics THIS adapter produced (a cell never started here is someone
+    else's input).
 
     Each ingest run is created as a subflow of the fill (``_dispatch_and_wait``), so the UI lists
     it under the fill. Cancellation does not rely on that link: a crashed fill gets no
@@ -192,12 +191,12 @@ class _DeploymentCellInputs:
     def _run(self, zone: str, year: int) -> None:
         """Hold a fleet-wide ingest slot for this zone, then dispatch and poll it.
 
-        The slot is the fleet-wide ceiling: every cluster submits all of its zones at once, the
-        adapter's pool admits this fill's share of them, and the gate bounds the fleet as a
-        whole, so an admitted cell may still wait here. Held across the whole ingest (dispatch through terminal
-        state), because that is the window in which the zone owns a Dask cluster. A Prefect
-        GLOBAL limit rather than a local semaphore, because the clusters are separate flow
-        runs on separate machines and nothing in-process can see across them.
+        The slot is the fleet-wide ceiling: the pool admits this fill's share of its zones, and
+        the gate bounds the fleet as a whole, so an admitted cell may still wait here. Held
+        across the whole ingest (dispatch through terminal state), because that is the window
+        in which the zone owns a Dask cluster. A Prefect GLOBAL limit rather than a local
+        semaphore, because the clusters are separate flow runs on separate machines and
+        nothing in-process can see across them.
 
         **This is also the campaign's pause lever.** Lowering the limit to zero makes every
         stream HOLD here — the cell in flight finishes, no new cell is taken up, and nothing
@@ -337,23 +336,17 @@ class _DeploymentCellInputs:
 
         Once every cell of the FIRST WAVE has failed, this RAISES rather than blocking on the
         rest or nominating one of the failures: reporting a failed cell as landed sends the
-        caller straight into ``ray up``, five to ten minutes of billed GPU bringup for a
-        mosaic that does not exist. Nothing is lost —
-        the underlying ingest error is chained as the cause, and the priming this call
-        belongs to runs inside the flow's shutdown guard, so the started children are still
-        cancelled on the way out.
+        caller straight into ``ray up``, billed GPU bringup for a mosaic that does not exist.
+        Nothing is lost: the ingest error is chained as the cause, and the priming this call
+        belongs to runs inside the flow's shutdown guard, so started children are cancelled.
 
-        The first wave is what the pool had ADMITTED when the first failure settled, read
-        from the futures themselves (an admitted cell's future is running or settled; a queued
-        one is pending), then frozen. Not a width reading — the width moves both ways during
-        priming, and either direction moved a width-derived wave the wrong way. Not every
-        admitted cell either: the pool admits a successor as each failure frees its slot, so a
-        systemic failure would consume the whole list before surfacing. And not a running
-        failure count, which aborts while a slow first-wave cell is still about to land. The
-        accepted corner: a limit raised AFTER the first failure does not extend the wave, so if
-        the whole wave then fails the fill aborts while the raise-admitted cell runs. A whole
-        wave failing is the systemic-fault evidence acted on, and a wrong abort costs one fill
-        restart over resumable ingests.
+        The first wave is what the pool had ADMITTED when the first failure settled (an
+        admitted cell's future is running or settled, a queued one pending), then frozen. Not a
+        width reading, which moves both ways during priming; not every admitted cell, since
+        each failure frees a slot for a successor and a systemic failure would walk the whole
+        list; and not a failure count, which aborts while a slow first-wave cell may still land.
+        Accepted: a limit raised after the first failure does not extend the wave, so a wrong
+        abort is possible there, costing one fill restart over resumable ingests.
 
         ``None`` therefore means one thing only: the wait timed out (or no cell of ``cells``
         was ever started).
@@ -379,9 +372,7 @@ class _DeploymentCellInputs:
                 except CancelledError:
                     pass
                 failed.add(fut)
-            # Frozen at the first failure: see the docstring for why this, and neither a width nor
-            # every admitted cell, is the quorum.
-            if wave is None:
+            if wave is None:  # frozen at the first failure (see the docstring)
                 wave = {f for f in futs if f.running() or f.done()}
             if wave <= failed:
                 # EVERY failure, not this iteration's `done`: the loop drains `pending` over
@@ -851,29 +842,23 @@ def fill_zones_sequential_flow(
         ingest_limit_name: Prefect global concurrency limit bounding how many UTM zones ingest
             simultaneously across ALL clusters. Every zone of this cluster is submitted at once
             and each holds one slot for the duration of its ingest, so a cluster starts only as
-            many as fit under the fleet-wide cap and the rest queue. It is also this fill's
-            WIDTH when ``ingest_share_of`` is given: the fill re-reads the limit as it runs and
-            ingests its share of it, so moving the limit mid-campaign widens or narrows every
-            fill. ``None`` disables the gate; the fill then ingests ``1 + look_ahead`` at a
-            time, which suits a direct single-cluster run and not a campaign.
-        ingest_share_of: How many fills share ``ingest_limit_name``, with ``ingest_share_slot``
-            saying which one this is (``0 <= slot < share_of``). The fill ingests
-            ``limit // share_of`` cells at a time, plus one if its slot is below
-            ``limit % share_of``, so the shares sum to the limit exactly and no fill can starve
-            another (:func:`fair_share_width`). The campaign passes its cluster count and each
-            cluster's index. ``None`` (the default, for a hand-run fill or one dispatched by an
-            older driver) keeps the fixed ``1 + look_ahead`` width: a fill not told its share
-            must not take the whole limit.
-        ingest_share_slot: This fill's index among ``ingest_share_of``; required with it.
+            many as fit under the fleet-wide cap and the rest queue. ``None`` disables the gate,
+            which suits a direct single-cluster run and not a campaign.
+        ingest_share_of: How many fills share ``ingest_limit_name``. Given, the fill re-reads
+            the limit as it runs and ingests its exact share of it (:func:`fair_share_width`), so
+            moving the limit mid-campaign moves every fill. ``None`` (a hand-run fill, or one an
+            older driver dispatched) keeps the fixed ``1 + look_ahead``: a fill not told its
+            share must not take the whole limit. The campaign passes its cluster count.
+        ingest_share_slot: This fill's index among ``ingest_share_of`` (``0 <= slot < share_of``);
+            required with it. The campaign passes the cluster's index.
         attempts_per_cell_in_cluster: Attempts per cell within THIS cluster, including the
             first; 2 means one retry on the still-provisioned fleet. Distinct from the campaign
             driver's `max_dispatch_rounds`, which counts whole-dispatch rounds — see
             `sequential_fill.fill_zones_sequential`.
-        look_ahead: Sizes INGEST width only, and only without a live share — the ingest driver
-            then runs ``1 + look_ahead`` cells at a time (with ``ingest_share_of``, the live limit
-            sets it). It is also the width before the first limit reading. It does not bound in-flight
-            mosaics (peak storage is a cluster's mosaics by design, ADR-011) and does not set
-            the retained-failure cap — see ``max_retained_failures``.
+        look_ahead: Sizes INGEST width only: ``1 + look_ahead`` cells at a time without a share,
+            and before the first limit reading with one. It does not bound in-flight mosaics
+            (peak storage is a cluster's mosaics by design, ADR-011) and does not set the
+            retained-failure cap — see ``max_retained_failures``.
         inference_start_delay_minutes: How much longer to hold the GPU request once the first
             mosaic has landed, so more mosaics land and the fleet boots onto a backlog. The hold
             ends early once every cell's ingest has finished, landed or failed, since nothing
@@ -1348,11 +1333,8 @@ def fill_zones_sequential_flow(
             params_for=_ingest_params,
             inputs_bucket=mosaic_root,
             cleanup_mosaics=cleanup_mosaics,
-            # Gated, this cluster's SHARE of the LIVE fleet-wide ingest cap, so the clusters
-            # divide it rather than racing for slots on the global gate (`ingest_limit_name` is
-            # still the hard ceiling). It is the width the flow PRIMES at: at one cell, the
-            # opening window's siblings queue behind the head cell, so "start on whichever
-            # mosaic lands first" can only ever land the head one — the slowest in the window.
+            # Also the width the flow PRIMES at: at one cell the opening window's siblings queue
+            # behind the head cell, so "whichever mosaic lands first" is always the slowest.
             width=ingest_width,
             log=log,
             # Parent-derived tag so the cancellation/crash hook can sweep live child ingests

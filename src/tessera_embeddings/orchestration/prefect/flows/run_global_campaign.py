@@ -1360,17 +1360,10 @@ async def run_global_campaign(
                     len(batch_cells),
                     [len(cells_for[id(cl)]) for cl in clusters],
                 )
-                # The width each fill actually runs at is its EXACT share of the gate's LIVE
-                # value, re-read as it runs: the cluster count and the cluster's index go to it
-                # as `ingest_share_of` / `ingest_share_slot` (see `_fleet_gate.fair_share_width`),
-                # so the shares sum to the limit and an operator moving it moves every fill.
-                # `look_ahead` is only the width before a fill's first reading (and the width of
-                # a fill run without a share), so it is the cap over the clusters rounded DOWN:
-                # a fill whose first read fails must not run more than its smallest share.
-                #
-                # MINUS ONE, because `look_ahead` counts cells BEYOND the current one — the
-                # fill runs `1 + look_ahead` ingests. Floored at 0 so a one-cell-at-a-time
-                # cluster can still start its current cell.
+                # Each fill runs its exact share of the gate's LIVE value (`ingest_share_of` /
+                # `ingest_share_slot` below). `look_ahead` is only the width before a fill's first
+                # reading, so it is the smallest share, rounded DOWN, MINUS ONE because it counts
+                # cells beyond the current one, and floored at 0 so a fill can start its first cell.
                 look_ahead = max(0, max_parallel_ingest // len(clusters) - 1) if clusters else 0
                 if ingest:
                     log.info(
@@ -1458,8 +1451,7 @@ async def run_global_campaign(
                         # This cluster's OWN zone count, so its admission gates never limit
                         # fleet fill (see the dispatch comment above).
                         "look_ahead": cell_look_ahead,
-                        # Every fill of this round shares the ingest gate; each takes the share
-                        # its slot is dealt of the live value. A replacement inherits its slot.
+                        # A replacement fill inherits its predecessor's slot.
                         "ingest_share_of": share_of,
                         "ingest_share_slot": share_slot,
                         "inference_start_delay_minutes": inference_start_delay_minutes,

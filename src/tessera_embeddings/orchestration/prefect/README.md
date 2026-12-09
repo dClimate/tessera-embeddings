@@ -210,36 +210,34 @@ so the semaphore that used to make a cell hold a slot from ingest through to
 cleanup is gone (see ADR-011, where the older "peak input storage is bounded by
 in-flight cells" claim is marked superseded).
 
-What remains is a single number: **`max_parallel_ingest` (40) is how many UTM
+What remains is a single number: **`max_parallel_ingest` (60) is how many UTM
 zones may ingest simultaneously across the whole campaign**, however many clusters
-are running. With `max_parallel_clusters` at 8 that is 5 zones per cluster.
+are running. With `max_parallel_clusters` at 10 that is 6 zones per cluster.
 
 Because the clusters are separate Prefect flow runs on separate machines, no
 in-process semaphore can see across them, so the cap is a **Prefect global
-concurrency limit**. Each zone's ingest
-holds one slot for its whole duration. The campaign upserts the limit to
-`max_parallel_ingest` at start. Each cluster takes its exact share of the cap as
-its own window — `limit // clusters`, plus one for the first `limit % clusters`
-clusters, so the shares sum to the limit — rather than racing for slots: on a bare
-global limit a fill that frees a slot re-takes it for its own next cell, and
-another can starve.
+concurrency limit**, `tessera-global-ingests`. Each zone's ingest holds one slot
+for its whole duration. The campaign upserts the limit to `max_parallel_ingest`
+at start, and each cluster runs its exact share of it — `limit // clusters`, plus
+one for the first `limit % clusters` clusters, so the shares sum to the limit.
+Without shares, a fill that frees a slot on the bare limit re-takes it for its
+own next cell, and another fill can starve.
 
-**The limit is live.** Each fill re-reads it and resizes its window
-(`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, which admits
-cells in densest-first order and holds queued ones without a thread or a server
-call), logging `Ingest width old -> new`. So `prefect global-concurrency-limit
-update tessera-global-ingests --limit N` widens or narrows the whole fleet
-mid-campaign, until the next campaign start rewrites it. A raise takes effect
-within about a minute (a 30 s cached reading behind a 30 s poll); a lowering takes
-effect as running cells finish, since nothing running is interrupted. 0 still
-pauses ingest: each fill keeps one cell at the gate, which holds and says so. That
-floor of one cell per fill also means a limit below the cluster count (but above 0)
-is shared unfairly by the gate, so keep it at or above the cluster count.
+**The limit is live.** Each fill re-reads it and resizes its share
+(`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, a thread pool
+that admits cells in densest-first order at a width it re-reads), logging
+`Ingest width old -> new`. So `prefect global-concurrency-limit update
+tessera-global-ingests --limit N` widens or narrows the whole fleet until the
+next campaign start rewrites it. A raise takes effect within about a minute; a
+lowering as running cells finish, since nothing running is interrupted. 0 pauses
+ingest: each fill keeps one cell at the gate, which holds and says so. That floor
+of one cell per fill means a limit between 1 and the cluster count is shared
+without fairness, so keep it at or above the cluster count, ideally a multiple.
 
-The share divides by the clusters DISPATCHED in the round, not those still
-ingesting, so as fills finish their ingests the fleet runs below the limit; raise
-the limit to compensate if the tail matters. A fill run by hand, or without a
-share, keeps the fixed `1 + look_ahead` width.
+The share divides by the clusters dispatched in the round, not those still
+ingesting, so the fleet runs below the limit as fills finish their ingests; raise
+it to compensate if the tail matters. A fill run by hand, or without a share,
+keeps the fixed `1 + look_ahead` width.
 
 Mosaics can still pile up ahead of the fills that consume them — hundreds of
 terabytes, transient. `cleanup_mosaics` deletes each one as its fill lands and

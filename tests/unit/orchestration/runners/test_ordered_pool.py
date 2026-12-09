@@ -1,8 +1,4 @@
-"""OrderedPool: a thread pool whose width is re-read as it runs, admitting in submission order.
-
-It replaced a fixed-width executor so that a concurrency limit raised or lowered mid-campaign moves
-the ingest fleet, while keeping the densest-first cell order and executor-style cancellation.
-"""
+"""OrderedPool: a thread pool whose width is re-read as it runs, admitting in submission order."""
 
 from __future__ import annotations
 
