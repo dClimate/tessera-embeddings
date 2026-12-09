@@ -943,7 +943,11 @@ copied from has to outlive the cell:
   first fill was allowed to, whatever the retry is told.
 - **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
   and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
-  campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`.
+  campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`. The runner
+  frees the cell's ingest-budget slot when the cell lands all the same, so its mosaics can outlive
+  the slot while provenance is queued. That is accepted: a dense cell's provenance takes less time
+  than its inference, so the queue drains faster than a cluster cycles
+  ([timings](../../../context_docs/storage/provenance-at-zone-scale.md)).
 - **Settling.** `_settle_run` is the one place a marked run's staging and mosaics are deleted, and
   it decides from storage. A run is left to its fill's retry unless the store records its zone-year
   complete with the run in it. A recorded run with no record has it published first. A recorded

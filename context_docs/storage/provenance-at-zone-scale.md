@@ -185,10 +185,8 @@ cell's whole assembly would re-dispatch that cell forever.
   is told to stop at its next progress check and is waited for, with no timeout, and nothing is
   deleted. A marker that outlives its fill is finished by the `sweep-pending-provenance` flow, run
   by hand when yield-embeddings' health check alerts on a marker older than 12 hours. It can run
-  beside a campaign: it acts on a marker only when the store records its zone-year complete, and
-  no fill flow run that has not ended lists that zone-year. Age is not a test: a long fill can hold
-  a marker past any threshold. A marker it leaves alone stays under the health check's alert, and
-  its run ends FAILED only when settling a marker failed.
+  beside a campaign; the two conditions it acts under are in the provenance section of the
+  [inference README](../../src/tessera_embeddings/inference/README.md).
 - **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
   `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
 - `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
