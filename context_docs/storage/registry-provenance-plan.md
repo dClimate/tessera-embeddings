@@ -360,9 +360,11 @@ otherwise skips, folds the index's cast into its write and is shipped: 7% fewer 
 radar graph, none on a plain one. Measurements: [`provenance-dev-verification.md`](provenance-dev-verification.md).
 
 **Publication** took 16 seconds for two shards and 31 seconds for twelve, including the registry
-run file. It copies planes eight shards at a time, for three sensors, so twelve shards are two batches
-of about 15 seconds each; at that rate a zone-year of about 3,000 shards takes about an hour and a
-half, a risk to examine separately (§10).
+run file. That rate, about an hour and a half for a zone-year of about 3,000 shards, did not hold at
+zone scale: the first dense v2 zone-year, 9,057 shards on a 366-slot time axis, took about nine
+hours on eight threads, because each shard's copy writes every slot of the axis. Publication now
+runs beside the shard write on a wider pool in the campaign's chained fill; measurements and the
+sizing are in [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md).
 
 ## 7. How it was tested
 
@@ -418,8 +420,9 @@ The last column is the first draft's choice, where reviews of the plan or the bu
 
 ## 10. Open questions
 
-1. **Publication time at zone scale,** about an hour and a half per zone-year at the measured rate
-   (§6), to be examined separately.
+1. **Publication time at zone scale.** Examined in
+   [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md): about nine hours for a dense
+   zone-year as first shipped, now run beside the shard write.
 2. **Radar file URLs need Earthdata credentials to fetch.** Is it enough to record them, or should
    the record also point to a public mirror where one exists?
 3. **Is anything missing** that a user would need to trust or reproduce an embedding?

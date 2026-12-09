@@ -165,6 +165,8 @@ context_docs/
     │                                              every pixel on every date, for reviewers new to
     │                                              the pipeline
     ├── provenance-dev-verification.md          its end-to-end dev test, and what it costs
+    ├── provenance-at-zone-scale.md             how long publication takes on a dense v2 zone-year,
+    │                                              why, and running it beside the shard write
     └── icechunk-api-ledger.md                  signatures and gotchas the scale tests earned
 ```
 

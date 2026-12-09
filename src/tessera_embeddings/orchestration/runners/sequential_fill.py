@@ -297,10 +297,13 @@ class _ZoneTally:
 _FEEDER_WAIT_S = 5.0
 
 #: The most wall-clock ONE trailing assembly may take before the backlog drain gives up on it.
-#: One-sided: the longest healthy global assembly measured is ~3.5 h, and the fork watchdog
-#: already fails a stalled WRITE in thirty minutes, so only a hang it cannot unwind reaches this.
-#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``.
-TRAILING_ASSEMBLY_CEILING_S = 6 * 3600.0
+#: One-sided: the fork watchdog already fails a stalled WRITE in thirty minutes, so only a hang it
+#: cannot unwind reaches this. It covers the whole cell, provenance copy included. A healthy cell
+#: that reaches it is abandoned and re-dispatched, and its copy starts again from nothing, so it must
+#: sit above a dense cell's whole assembly or that cell would be re-dispatched forever.
+#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``,
+#: ``context_docs/storage/provenance-at-zone-scale.md``.
+TRAILING_ASSEMBLY_CEILING_S = 8 * 3600.0
 
 
 class TrailingAssemblyWedgedError(RuntimeError):

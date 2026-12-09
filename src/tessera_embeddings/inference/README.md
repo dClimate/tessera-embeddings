@@ -915,9 +915,20 @@ observation, negative where it rejected it, zero where no granule had data. It i
 `pixel_sources_<sensor>`, with the summary (each date's `sources` and valid-pixel count) as the
 tile's `provenance` attribute. A holes update cuts its planes to the pixels it embedded and stages
 that mask beside them, which becomes its `update_pixels`. Assembly then
-publishes the record before tagging the cell (`provenance_publish.py`,
+publishes the record before the cell's shards commit (`provenance_publish.py`,
 [`docs/registry.md`](../../../docs/registry.md)). Every mosaic read is pinned to the snapshot the
 plan sampled, so the record describes what the model read.
+
+Publication opens the staged tiles, writes the granule tables, then copies each tile's planes into
+the run's group on a pool of threads, one sharded object per tile per sensor, retrying a tile on
+its own after a transient error. By default it finishes before the shard write starts. A caller that
+passes `provenance_copy_workers` to `assemble_zone_year` (the campaign's chained fill, on the large
+runner) runs the copy on that many threads beside the shard write instead: the write's forks
+finish, wait for the copy, and only then merge and commit, so a committed run still always has its
+record. If the write fails first, the copy is told to stop and is joined before the failure
+propagates; if the copy fails, nothing merges or commits. Either way staging and mosaics are kept
+for the retry, as for any failed assembly. Timings and the sizing are in
+[`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
 
 ### 2. Assembling the staged tiles into the store
 
