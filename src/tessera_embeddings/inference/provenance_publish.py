@@ -26,8 +26,9 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -64,7 +65,7 @@ from tessera_embeddings.storage.provenance import (
     update_pixels_uri,
     write_table,
 )
-from tessera_embeddings.storage.shard_writer import commit_with_rebase
+from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S, commit_with_rebase
 from tessera_embeddings.storage.time_axis import TIME_ENCODING
 from tessera_embeddings.storage.zarr_store import (
     open_or_create_repo,
@@ -241,8 +242,34 @@ def publish_provenance(
         staged = shards[label]
         return [] if staged is None else _copy_shard(target, label, *staged)
 
+    log.info(
+        "Publishing provenance %s/%d run %s: copying %d shard(s) on %d threads",
+        zone,
+        year,
+        run_id,
+        len(shards),
+        _COPY_WORKERS,
+    )
     with ThreadPoolExecutor(max_workers=_COPY_WORKERS) as pool:
-        rows = [row for shard_rows in pool.map(_copy, sorted(shards)) for row in shard_rows]
+        futures = [pool.submit(_copy, label) for label in sorted(shards)]
+        started, pending = time.monotonic(), set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=PROGRESS_INTERVAL_S, return_when=FIRST_EXCEPTION)
+            if failed := next((f for f in done if f.exception() is not None), None):
+                pool.shutdown(wait=False, cancel_futures=True)  # the queued shards would be wasted
+                failed.result()
+            if pending:
+                copied = len(futures) - len(pending)
+                log.info(
+                    "Provenance progress [%s/%d]: %d/%d shards copied (%.0f%%) after %.0f min",
+                    zone,
+                    year,
+                    copied,
+                    len(futures),
+                    100.0 * copied / len(futures),
+                    (time.monotonic() - started) / 60.0,
+                )
+        rows = [row for future in futures for row in future.result()]
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")
 
     shard_dates = write_table(

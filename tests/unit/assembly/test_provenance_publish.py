@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
+import re
 import shutil
+import time
 from pathlib import Path
 
 import dask.array as da
@@ -308,6 +311,21 @@ def test_every_file_written_after_the_shard_copy_asks_for_credentials_again(tmp_
     pins = _mosaics(tmp_path / "mosaics")
     _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins))
     assert "credentials" in events[len(events) - events[::-1].index("copy") :], "shard_dates reused an old token"
+
+
+def test_the_shard_copy_logs_its_start_and_periodic_progress(tmp_path: Path, monkeypatch, caplog) -> None:
+    """The copy is the long, silent part of publication, so it states its size and then its progress."""
+    real_copy = provenance_publish._copy_shard
+    monkeypatch.setattr(provenance_publish, "PROGRESS_INTERVAL_S", 0.01)
+    monkeypatch.setattr(provenance_publish, "_COPY_WORKERS", 1)
+    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: time.sleep(0.05) or real_copy(*a))
+    pins = _mosaics(tmp_path / "mosaics")
+    with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
+        _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins))
+    lines = caplog.messages
+    assert f"Publishing provenance {ZONE}/{YEAR} run {RUN}: copying 4 shard(s) on 1 threads" in lines
+    progress = [m for m in lines if m.startswith(f"Provenance progress [{ZONE}/{YEAR}]: ")]
+    assert progress and all(re.search(r": [0-3]/4 shards copied \(\d+%\) after \d+ min$", m) for m in progress)
 
 
 def test_publishing_again_rewrites_the_same_record(published) -> None:
