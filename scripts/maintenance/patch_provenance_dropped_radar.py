@@ -1,27 +1,9 @@
 """Record radar dates the loader dropped as rejected, not absent, in tiles staged before #294.
 
-Before #294, when every VV pixel of an inference strip was 0 on a date, the loader dropped the date
-and staged nothing for it, so the published ``pixel_sources`` planes hold 0 ("no granule") where a
-granule covered the pixel. #294 records minus the granule's index there instead. This script brings
-the earlier record into line from a capture of the mosaics' source index taken before they were
-deleted (``context_docs/storage/radar-dropped-dates-capture.md``; the plan is
-``context_docs/storage/provenance-dropped-radar-patch.md``).
-
-**What it changes.** In each run group of a zone-year, for each captured tile, orbit and slot: the
-pixels whose plane value is 0 and whose captured index is above 0 become minus that index. Nothing
-else. A strip the loader kept already holds a non-zero value wherever the index is above 0, so the
-rule rewrites exactly the dropped strips, whatever rows the capture spans. It skips a tile and
-sensor the run staged no record for, a holes run's pixels outside its ``update_pixels``, and a run
-that read another mosaic snapshot than the capture's, orbit by orbit. It refuses an orbit whose
-capture is incomplete or missing while a run staged it, and the zone-year outright when the
-capture and a non-zero plane value name different granules. The run's ``shard_dates`` rows for the
-captured slots are then re-derived from the planes, as publication derives them.
-
-**How it commits.** One icechunk commit per zone-year on ``main``, after tagging the snapshot before
-it ``pre-radar-drop-patch-<zone>-<year>``. ``--rollback`` writes the tagged values back over the same
-windows, in a commit of its own. Re-running is a no-op; an interrupted run resumes, because every
-decision is read from the store, not remembered. Dry run unless ``--apply``. Run from the repository
-root, in us-west-2::
+Rewrites the published ``pixel_sources`` planes from a capture of the mosaics' source index, then
+re-derives the affected ``shard_dates`` rows. What it changes, what it refuses, how it commits,
+verifies, rolls back and resumes: ``context_docs/storage/provenance-dropped-radar-patch.md``.
+Dry run unless ``--apply``. Run from the repository root, in us-west-2::
 
     uv run python scripts/maintenance/patch_provenance_dropped_radar.py --registry s3://... --capture s3://... \
         --cells utm37n/2020 utm48n/2020 [--apply | --rollback --apply]
@@ -51,6 +33,7 @@ from tessera_embeddings.storage import zone_grid
 from tessera_embeddings.storage.provenance import (
     days_of,
     pixel_sources_uri,
+    shard_date_rows,
     shard_dates_schema,
     shard_dates_uri,
     update_pixels_uri,
@@ -177,18 +160,20 @@ def _rows(run: _Run, tile: str, sensor: str, block: np.ndarray, slots: list[int]
     """Re-derive the run's rows for ``tile``, ``sensor`` and ``slots`` from ``block``; whether any changed."""
     days = days_of(np.asarray(cast(zarr.Array, run.group[f"{sensor}_date"])[:]))
     mine = [r for r in run.rows if r["tile"] == tile and r["sensor"] == sensor]
-    template = mine[0] | {"valid_px": 0, "sources": []}
-    old = {r["solar_day"]: r for r in mine}
-    new = dict(old)
+    summary: dict[str, list] = {"time": [], "sources": [], "valid_px": []}
     for slot in slots:
-        plane, day = block[slot], days[slot]
-        new.pop(day, None)
+        plane = block[slot]
         if present := sorted(int(v) - 1 for v in np.unique(np.abs(plane[plane != 0]))):
-            new[day] = old.get(day, template | {"solar_day": day}) | {"sources": present}
-            new[day]["valid_px"] = int(np.count_nonzero(plane > 0))
-    if new == old:
+            summary["time"].append(slot)
+            summary["sources"].append(present)
+            summary["valid_px"].append(int(np.count_nonzero(plane > 0)))
+    ids = {k: mine[0][k] for k in ("run_id", "tile", "sensor", "snapshot_id")}
+    redone = {days[slot] for slot in slots}
+    kept = [r for r in mine if r["solar_day"] not in redone]
+    new = sorted(kept + shard_date_rows(ids, summary, days, mine[0]["embedded_px"]), key=lambda r: r["solar_day"])
+    if new == sorted(mine, key=lambda r: r["solar_day"]):
         return False
-    run.rows = [r for r in run.rows if not (r["tile"] == tile and r["sensor"] == sensor)] + list(new.values())
+    run.rows = [r for r in run.rows if not (r["tile"] == tile and r["sensor"] == sensor)] + new
     run.rows.sort(key=lambda r: (r["tile"], r["sensor"], r["solar_day"]))
     return True
 
