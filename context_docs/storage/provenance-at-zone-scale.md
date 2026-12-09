@@ -92,9 +92,21 @@ kept in the repository.
   processes already use 24 cores and 24 saturate the box. p24 to p32 adds 4%.
 - **Memory is about 2.5 GiB per process,** not the 6–9 GiB a full year per sensor at once would
   suggest: a process holds one sensor's year at a time.
-- Two further arms meant to run beside 26 busy processes, standing in for the shard write, are void:
-  the stand-in processes failed to start (a shared semaphore could not be rebuilt in the spawned
-  child), so those arms ran without load and repeat p8 and p16.
+
+**Beside a stand-in for the write.** The same task shape, 2026-12-09 19:01–19:10Z, with 26 busy-loop
+processes beside the copy, measured at 26.0 cores before each arm. (A first attempt at these arms is
+void: its stand-in never started.)
+
+| arm | tiles/min | copy cores | stand-in cores during the arm | peak memory |
+|---|---|---|---|---|
+| p16 + 26 | 33.6 | 12.8 | 19.1 | 38.0 GiB |
+| p24 + 26 | 40.3 | 15.7 | 16.2 | 58.0 GiB |
+| p32 + 26 | 46.6 | 18.4 | 13.4 | 70.4 GiB |
+
+- **The box is shared, not added to:** copy and stand-in together keep 31.9–32 cores busy in every
+  arm. More copy processes take more of it from the write, so the width moves cores between the two
+  and leaves the pair's total time unchanged.
+- **The write slows while both run,** from 26 cores to 13–19, and catches up once the copy is done.
 
 ## Sizing the copy beside the write
 
@@ -106,7 +118,7 @@ average, about 24–27 of the 32 vCPUs. A v2 shard write has not yet been measur
 **Memory is not the limit:** 24 copy processes (61 GiB) beside the write (94 GiB) peak near 155 GiB
 of 244. **Processor time is.** The copy of a dense zone-year is about 70 core-hours at the campaign's
 per-tile cost (9,057 tiles × 23.6 core-seconds, scaled by the 17-to-20 S3 factor), and the write
-about 26 cores for its W hours. Sharing 32 cores, the pair needs at least (70 + 26 W) / 30 hours
+about 26 cores for its W hours. Sharing 32 cores, the pair needs about (70 + 26 W) / 30 hours, allowing two of the 32 cores for everything else
 (estimates):
 
 | | dense cell, W = 4–6 h | what it needs |
@@ -117,9 +129,11 @@ about 26 cores for its W hours. Sharing 32 cores, the pair needs at least (70 + 
 | the copy on its own task | about max(W, 2.5 h) | a second 32 vCPU task per dense cell and a cross-task wait for the record: yield-embeddings infrastructure and dispatch code |
 | a larger runner | | nothing larger on Fargate (32 vCPU / 244 GiB is its largest task, and the cluster has only Fargate capacity), so EC2 capacity in yield-embeddings infrastructure |
 
-The processes are the gain; the overlap adds under an hour, from the cores the write leaves idle.
-Both are in this library and need no infrastructure. Twenty-four, not 32: the two arms differ by 4%,
-and 24 leaves the write more of the box while both run. A caller that publishes before the write
+The loaded arms confirm the box-sharing arithmetic: the pair keeps all 32 cores busy, so the
+estimate is the pair's total processor time over the box, whatever the width. The processes are the
+gain; the overlap adds under an hour, from the cores the write leaves idle.
+Both are in this library and need no infrastructure. Twenty-four, not 32: alone the two differ by 4%, and
+beside the write 32 takes a further 3 cores from it for 12 GiB more. A caller that publishes before the write
 defaults to 8 processes, about 19 GiB, which fits the 64 GiB flow runner.
 
 The ceiling is 12 hours: above the estimate's upper end with margin, since a ceiling below a dense
@@ -159,8 +173,7 @@ commit, not before they are written; the gate keeps exactly that.
 ## Still to measure
 
 - The v2 shard write's own time, CPU and memory, from 48N-2020's `ASSEMBLY_SUMMARY`: W above.
-- The copy's rate beside a real write, from the first dense cell published after deploy, which also
-  replaces the void loaded arms above.
+- The copy's rate beside a real write, from the first dense cell published after deploy.
 
 ## Follow-ups
 
