@@ -229,3 +229,8 @@ def test_read_capture_keeps_the_years_slots_and_refuses_an_incomplete_orbit(scri
     _write_capture(tmp_path / "partial", script, parts=1)
     with pytest.raises(script.CaptureIncompleteError):
         script.read_capture(str(tmp_path / "partial"), ZONE, YEAR)
+
+
+def test_refuses_an_index_the_int16_plane_cannot_negate(script: Any) -> None:
+    with pytest.raises(script.CaptureMismatchError, match="above 32767"):
+        script._patched(np.zeros((1, 1), np.int16), np.full((1, 1), 32769, np.uint16), None, "t")

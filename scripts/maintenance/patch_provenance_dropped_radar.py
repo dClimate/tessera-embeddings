@@ -168,6 +168,8 @@ def _patched(plane: np.ndarray, index: np.ndarray, mask: np.ndarray | None, wher
     if (clash := named & (plane != 0) & (np.abs(plane) != index)).any():
         raise CaptureMismatchError(f"{where}: {int(clash.sum())} pixel(s) where the capture names another granule")
     target = named & (plane == 0) & (True if mask is None else mask)
+    if (index[target] > np.iinfo(np.int16).max).any():  # minus it would wrap in the int16 plane
+        raise CaptureMismatchError(f"{where}: a captured index above {np.iinfo(np.int16).max}")
     return np.where(target, -index.astype(np.int16), plane)
 
 
