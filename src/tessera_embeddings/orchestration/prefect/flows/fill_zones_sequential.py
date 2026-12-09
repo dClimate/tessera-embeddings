@@ -335,22 +335,25 @@ class _DeploymentCellInputs:
         mosaic that does not exist. Whichever sibling lands first is real, and the failure
         still surfaces when the runner reaches that cell.
 
-        Once every cell the pool has ADMITTED has failed — none is still running — this
-        RAISES rather than blocking on the queued rest or nominating one of the failures: reporting
-        a failed cell as landed sends the caller straight into ``ray up``, five to ten
-        minutes of billed GPU bringup for a mosaic that does not exist. Nothing is lost —
+        Once every cell of the FIRST WAVE has failed, this RAISES rather than blocking on the
+        rest or nominating one of the failures: reporting a failed cell as landed sends the
+        caller straight into ``ray up``, five to ten minutes of billed GPU bringup for a
+        mosaic that does not exist. Nothing is lost —
         the underlying ingest error is chained as the cause, and the priming this call
         belongs to runs inside the flow's shutdown guard, so the started children are still
         cancelled on the way out.
 
-        The quorum is what the pool actually admitted, read from the futures themselves (an
-        admitted cell's future is running or settled; a queued one is pending). It is NOT a
-        width reading — the width moves both ways during priming, and either direction moved
-        a width-derived wave the wrong way — and NOT a running failure count, which aborts
-        while a slow admitted cell is still running and about to land. The pool admits a
-        successor as each failure frees its slot, and a successor is admitted like any other
-        cell, so a systematic failure can take more than one wave to surface, never more
-        than the list.
+        The first wave is what the pool had ADMITTED when the first failure settled, read
+        from the futures themselves (an admitted cell's future is running or settled; a queued
+        one is pending), then frozen. Not a width reading — the width moves both ways during
+        priming, and either direction moved a width-derived wave the wrong way. Not every
+        admitted cell either: the pool admits a successor as each failure frees its slot, so a
+        systemic failure would consume the whole list before surfacing. And not a running
+        failure count, which aborts while a slow first-wave cell is still about to land. The
+        accepted corner: a limit raised AFTER the first failure does not extend the wave, so if
+        the whole wave then fails the fill aborts while the raise-admitted cell runs. A whole
+        wave failing is the systemic-fault evidence acted on, and a wrong abort costs one fill
+        restart over resumable ingests.
 
         ``None`` therefore means one thing only: the wait timed out (or no cell of ``cells``
         was ever started).
@@ -361,6 +364,7 @@ class _DeploymentCellInputs:
         deadline = None if timeout is None else time.monotonic() + timeout
         pending = set(futs)
         failed: set[Future[None]] = set()
+        wave: set[Future[None]] | None = None
         while pending:
             budget = None if deadline is None else max(0.0, deadline - time.monotonic())
             done, pending = wait(pending, timeout=budget, return_when=FIRST_COMPLETED)
@@ -375,9 +379,11 @@ class _DeploymentCellInputs:
                 except CancelledError:
                     pass
                 failed.add(fut)
-            # No admitted cell still running = every admitted cell failed (a landing returned
-            # above). See the docstring for why this, and not a width, is the quorum.
-            if not any(f.running() for f in futs):
+            # Frozen at the first failure: see the docstring for why this, and neither a width nor
+            # every admitted cell, is the quorum.
+            if wave is None:
+                wave = {f for f in futs if f.running() or f.done()}
+            if wave <= failed:
                 # EVERY failure, not this iteration's `done`: the loop drains `pending` over
                 # several waits, so `done` holds only whatever settled last, and reporting that
                 # makes a whole pool's failure read as one cell — hiding the extent and, when

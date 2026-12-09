@@ -562,12 +562,36 @@ def test_the_priming_abort_quorum_is_the_first_wave():
         adapter.shutdown()
 
 
-def test_the_priming_abort_quorum_is_what_the_pool_admitted_not_a_width():
-    """The width moves both ways during priming; the quorum must follow what actually STARTED.
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_a_systemic_failure_aborts_after_about_one_wave_of_the_real_pool(width):
+    """Every ingest failing (bad credentials) must surface after the first wave, not the list.
 
-    Two width-derived quorums each aborted a fill on its head cell while admitted siblings were
-    still running — and shutdown then cancelled those healthy ingests.
+    Driven through the real pool: each failure frees a slot and the pool admits a successor
+    before the waiter looks, so a quorum of "every admitted cell" walked the whole list.
     """
+    cells = [(f"{i:02d}N", 2024) for i in range(1, 41)]
+    attempted: list[tuple[str, int]] = []
+    adapter = _adapter(width=lambda: width)
+
+    def fail(zone: str, year: int) -> None:
+        attempted.append((zone, year))
+        time.sleep(0.01)
+        raise RuntimeError("bad credentials")
+
+    adapter._run = fail
+    try:
+        for cell in cells:
+            adapter.start(*cell)
+        with pytest.raises(RuntimeError, match="none landing"):
+            adapter.wait_first(cells, timeout=10.0)
+        at_abort = len(attempted)
+    finally:
+        adapter.shutdown()
+    assert at_abort <= 3 * width, f"aborted only after {at_abort} of {len(cells)} cells at width {width}"
+
+
+def test_the_priming_abort_quorum_is_frozen_at_the_first_failure_not_a_width():
+    """The width moves both ways during priming; the wave is what had STARTED at the first failure."""
     head, second, third = ("01N", 2024), ("02N", 2024), ("03N", 2024)
 
     def wait(futures: dict, timeline) -> tuple | None:
@@ -580,10 +604,6 @@ def test_the_priming_abort_quorum_is_what_the_pool_admitted_not_a_width():
         finally:
             adapter.shutdown()
 
-    # A head failure with only queued siblings is a whole admitted wave failing: abort.
-    with pytest.raises(RuntimeError, match="none landing"):
-        wait({head: _settled(RuntimeError("bad")), second: Future()}, lambda w: None)
-
     # LOWERED mid-priming (or zeroed to pause) with three running: the head failing alone is
     # not a wave failing.
     futs = {head: _admitted(), second: _admitted(), third: _admitted()}
@@ -595,20 +615,6 @@ def test_the_priming_abort_quorum_is_what_the_pool_admitted_not_a_width():
 
     assert wait(futs, lower_then_fail_the_head) == third
 
-    # RAISED after a first failure: the cell it admits joins the wave, so the remaining
-    # original failing does not abort while it runs.
-    futs = {head: _admitted(), second: _admitted(), third: Future()}
-
-    def fail_raise_fail(width):
-        futs[head].set_exception(RuntimeError("head failed"))
-        width[0] = 3
-        futs[third].set_running_or_notify_cancel()  # the pool admitting it
-        time.sleep(0.05)
-        futs[second].set_exception(RuntimeError("second failed"))
-        threading.Timer(0.2, lambda: futs[third].set_result(None)).start()
-
-    assert wait(futs, fail_raise_fail) == third
-
     # RAISED before anything settles: the admitted sibling is in the wave.
     futs = {head: _admitted(), second: Future()}
 
@@ -618,6 +624,21 @@ def test_the_priming_abort_quorum_is_what_the_pool_admitted_not_a_width():
         threading.Timer(0.2, lambda: futs[second].set_result(None)).start()
 
     assert wait(futs, raise_then_fail_the_head) == second
+
+    # The accepted corner: RAISED after the first failure, the admitted cell is NOT in the frozen
+    # wave, so the rest of the wave failing aborts while it runs.
+    futs = {head: _admitted(), second: _admitted(), third: Future()}
+
+    def fail_then_raise_then_fail(width):
+        futs[head].set_exception(RuntimeError("head failed"))
+        time.sleep(0.2)  # the waiter has frozen the wave
+        width[0] = 3
+        futs[third].set_running_or_notify_cancel()
+        futs[second].set_exception(RuntimeError("second failed"))
+
+    with pytest.raises(RuntimeError, match="none landing") as caught:
+        wait(futs, fail_then_raise_then_fail)
+    assert "03N-2024" not in str(caught.value)
 
 
 def test_shutdown_cancels_the_ingests_still_queued_in_the_pool():
