@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-import functools
 import json
 import logging
 import threading
@@ -794,20 +793,17 @@ def settle_provenance(
 @contextmanager
 def _provenance_beside_the_write(
     cell: _ProvenanceCell,
-    embedded: Collection[str],
-    refused: Collection[str],
-    mosaic_snapshots: Mapping[str, str] | None,
+    marker: Mapping[str, Any] | None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     *,
     defer: Callable[[threading.Thread], object] | None = None,
     copy_workers: int | None = None,
-    cleanup_staging: bool,
-    cleanup_mosaics: bool,
 ) -> Generator[bool]:
     """Publish the run's provenance beside the block, which writes, commits and tags it without waiting for provenance.
 
-    Marks the run pending, then starts provenance on a thread of its own and yields whether it did:
-    ``False`` when the run owes no record, and the caller cleans up as it always has. Otherwise the
+    Given the run's pending marker (:func:`_mark_provenance_pending`), it starts provenance on a
+    thread of its own and yields whether it did: ``False`` when there is no marker, because the
+    run owes no record, and the caller cleans up as it always has. Otherwise the
     thread is the only thing that deletes the run's staging and mosaics, and only once provenance has
     succeeded AND the block has ended cleanly, through :func:`_settle_run`, which checks both
     against storage. Whichever of the two is second sets it off.
@@ -821,9 +817,6 @@ def _provenance_beside_the_write(
     After a clean block the thread is handed to ``defer``, whose caller must join it before the
     process ends, or joined here when there is none.
     """
-    marker = _mark_provenance_pending(
-        cell, embedded, refused, mosaic_snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
-    )
     if marker is None:
         yield False
         return
@@ -1659,16 +1652,17 @@ def assemble_zone_year(
     # Recorded with the run, so the registry can tell which runs' pixels have a provenance record.
     if carried:
         input_coverage = {**(input_coverage or {}), "provenance_version": PROVENANCE_VERSION}
-    # `beside(cell, embedded, refused)`: the run's provenance, around its write, commit and tag.
-    beside = functools.partial(
-        _provenance_beside_the_write,
-        mosaic_snapshots=handoff.mosaic_snapshots if carried else None,
-        log=log,
-        defer=defer_provenance,
-        copy_workers=provenance_copy_workers,
-        cleanup_staging=cleanup_staging,
-        cleanup_mosaics=cleanup_mosaics,
-    )
+    snapshots = handoff.mosaic_snapshots if carried else None
+
+    def beside(cell: _ProvenanceCell, embedded: Collection[str], refused: Collection[str]) -> Any:  # noqa: ANN401
+        """The run's provenance, marked pending and then run around its write, commit and tag."""
+        marker = _mark_provenance_pending(
+            cell, embedded, refused, snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
+        )
+        return _provenance_beside_the_write(
+            cell, marker, log, defer=defer_provenance, copy_workers=provenance_copy_workers
+        )
+
     summary, live, results = handoff.summary, handoff.live, handoff.results
     writer = ZarrWriter(staging_base)
 
