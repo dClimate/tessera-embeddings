@@ -133,11 +133,15 @@ On the optical path the index is masked to the ROI only, like SCL: it names the 
 every pixel, cloudy or clear. The model's stage later negates it wherever its own validity test
 rejects the observation, so the published record keeps the granule behind a cloudy pixel and marks
 it as not used. On the radar path the dB transform runs over the bands before the index
-is added, so the index is never rescaled. The index follows the granule's own data, not the stored
-value: an amplitude too faint for the dB scale is stored as VV zero, the store's nodata, yet the
-index still names the granule that supplied it. About one radar pixel in ten thousand does this. The model's
-validity test rejects such a pixel unless its VH holds data, and the published record then names
-the granule as rejected.
+is added, so the index is never rescaled. The index follows the granule's own data, not the
+stored value. The transform's floor sits at about −25 dB of true backscatter
+([radar.md](radar.md#backscatter-to-decibels)), so over dark surfaces such as calm water a real
+measurement is stored as zero in both bands, the store's nodata, while the index still names the
+granule that supplied it. The model's validity test rejects such a pixel, and the published record
+names the granule as rejected. A negative radar value therefore means the granule had data here
+and the model did not use it, not that the pixel lay outside the granule's footprint: either both
+bands fell below the floor, or VV did across the loader's whole strip on that date, which drops the
+date from the model's input.
 
 ## What it costs
 

@@ -4,7 +4,7 @@ Radar comes from OPERA RTC-S1, ASF's terrain-corrected Sentinel-1 product, and f
 reading it have no counterpart on the optical path. It is found through NASA's CMR rather than a
 STAC search. One date arrives as ten separate burst granules. Overlapping bursts are ranked by how
 often each was acquired, not by cloud cover. The items carry no projection metadata for the loader
-to read. And amplitude is converted to decibels before it is stored.
+to read. And backscatter is converted to decibels before it is stored.
 
 This document is for anyone changing `opera_query.py`, `s1_roi.py` or `transforms.py`, or asking
 why a radar pixel came from the burst it did, or why a zone has no radar at all. Two neighbouring
@@ -113,18 +113,26 @@ CMR-STAC OPERA items lack the `proj:` extension, so `odc.stac.load` cannot infer
 CRS. The radar leg never asks it to: every load passes the ROI's own `geobox` (CRS, transform and
 shape from `read_roi_metadata`), so the output grid is the ROI's.
 
-## Amplitude to decibels
+## Backscatter to decibels
 
-OPERA products store linear amplitude (float32). `transforms.amplitude_to_db` converts to a
-compact scaled uint16 suitable for storage and model inference:
+OPERA RTC-S1 stores gamma0 backscatter as linear power (float32), as its GeoTIFF tags state,
+despite the transform's name, `transforms.amplitude_to_db`. It converts to a compact scaled
+uint16 for storage and model inference:
 
 ```text
-dB = 20 × log10(amplitude) + 50
+dB = 20 × log10(power) + 50
 scaled = dB × 200
 result = clip(scaled, 0, 32767).astype(uint16)
 ```
 
 Constants (`S1_DB_SHIFT = 50`, `S1_DB_SCALE = 200`) are ported from
-`tessera_preprocessing/s1_fast_processor.py`. Zero/negative amplitudes are masked to `1e-10`
-before `log10` to avoid domain errors; they are written back as 0 (nodata) after conversion.
+`tessera_preprocessing/s1_fast_processor.py`, which applies the same `20 × log10` to the same
+power data, so the stored values match what the model was trained on. Because the input is power,
+`20 × log10` doubles true decibels: the clip floor, stored 0, sits at about −25 dB of true
+backscatter, not −50 dB. Dark surfaces such as calm water and dry sand fall below it, so a real
+measurement there is stored as 0, the same code as nodata; how often is in
+[issue #292](https://github.com/dClimate/tessera-embeddings/issues/292). Changing the formula or
+the floor would change model inputs relative to training, which is the model owner's decision.
+Zero/negative values are masked to `1e-10` before `log10` to avoid domain errors; they are
+written back as 0 (nodata) after conversion.
 This is a fully lazy Dask operation — no data is materialised until the Zarr write.
