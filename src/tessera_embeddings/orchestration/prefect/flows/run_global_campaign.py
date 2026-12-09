@@ -166,9 +166,9 @@ _SETTLE_DELAY_S = CANCELLATION_CONFIRM_S
 #: per cluster. ``context_docs/storage/writing-to-the-global-store.md``.
 ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER = 32
 
-#: Provenance copy threads beside those workers. The copy and the write are both processor-bound,
-#: so they share the box while both run and the copy has most of it once the write is done; memory is
-#: not the limit. ``context_docs/storage/provenance-at-zone-scale.md``.
+#: Provenance copy processes beside those workers. Both are processor-bound, so they share the box
+#: while both run and the copy has most of it once the write is done; memory is not the limit.
+#: ``context_docs/storage/provenance-at-zone-scale.md``.
 PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER = 24
 
 

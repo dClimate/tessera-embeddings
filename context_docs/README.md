@@ -166,7 +166,8 @@ context_docs/
     │                                              the pipeline
     ├── provenance-dev-verification.md          its end-to-end dev test, and what it costs
     ├── provenance-at-zone-scale.md             how long publication takes on a dense v2 zone-year,
-    │                                              why, and running it beside the shard write
+    │                                              why threads cannot speed it up, and the copy on
+    │                                              processes beside the shard write
     └── icechunk-api-ledger.md                  signatures and gotchas the scale tests earned
 ```
 

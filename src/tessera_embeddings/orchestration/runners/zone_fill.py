@@ -1371,7 +1371,7 @@ def assemble_zone_year(
     (:mod:`tessera_embeddings.config.fault_injection`).
 
     ``provenance_copy_workers`` moves a fill's provenance copy beside its shard write, on that many
-    threads: the two read the same staged tiles and nothing else of each other's, and the write's
+    processes: the two read the same staged tiles and nothing else of each other's, and the write's
     merge and commits wait for the record, so a committed run still always has it. ``None`` publishes
     the record first, as every caller did before; set it only on a host sized for both at once.
     """

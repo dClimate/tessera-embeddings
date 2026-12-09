@@ -93,7 +93,7 @@ _COPY_BATCH = 16
 
 #: Processes copying shards when the caller does not say. Each holds a shard's whole year of planes
 #: per sensor in memory, so a caller on a larger host passes more.
-_COPY_WORKERS = 4
+_COPY_WORKERS = 8
 
 _Creds = Callable[[], icechunk.S3StaticCredentials] | None
 

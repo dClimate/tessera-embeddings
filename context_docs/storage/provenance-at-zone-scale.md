@@ -1,26 +1,31 @@
 # Provenance publication at zone scale
 
-**Status.** Measured on the v2 campaign in prod on 2026-12-09, on the first two zone-years to publish
-a provenance record at full size (48N-2020, run `v2-utm48n-2020-6475fba4`, and 37N-2020, run
-`v2-utm37n-2020-75222f28`). The change it motivated, running the copy beside the shard write on a
-wider pool and raising the trailing-assembly ceiling, is in the PR that adds this document.
+**Status.** Measured on the v2 campaign in prod on 2026-12-09: the first two zone-years to publish a
+provenance record at full size (48N-2020, run `v2-utm48n-2020-6475fba4`, and 37N-2020, run
+`v2-utm37n-2020-75222f28`), and a benchmark on the campaign's own runner shape reading 48N-2020's
+staged tiles. The change it motivated, copying on forked processes beside the shard write and raising
+the trailing-assembly ceiling, is in the PR that adds this document.
 
 ## Summary
 
-- **Publication takes about nine hours on a dense zone-year,** not the hour and a half the dev test
-  projected. A cell's trailing assembly (publication, then the shard write) then takes 13–15 hours
-  against about 8 hours of inference, so the assembly backlog grows with every dense cell.
-- **It is bound by processor time on eight threads,** not by S3 or memory. The task has 32 vCPUs and
-  used 8 of them.
+- **Publication took about nine hours on a dense zone-year,** not the hour and a half the dev test
+  projected. A cell's trailing assembly (publication, then the shard write) then took 13–15 hours
+  against about 8 hours of inference, so the assembly backlog grew with every dense cell.
+- **Threads cannot speed it up.** One process copies at most about eight cores' worth, however many
+  threads it has: every zarr call in a process queues behind that process's single event-loop
+  thread. Eight threads and twenty-four copied at the same rate.
+- **Processes do.** Spawned processes, each writing into a fork of one session as the shard write
+  does, scale nearly linearly to 16 and saturate the 32-vCPU box at 24–32: about 3.6 times the
+  thread rate at 24.
 - **Each shard's copy writes every slot of the mosaic's time axis,** 306–366 slots for v2, whatever
-  the shard's own date count. That is why the dev rate (about 120 slots, 3,000 shards) did not
-  carry over.
+  the shard's own date count, which is why the dev rate (about 120 slots) did not carry over.
 - **The old 6-hour trailing-assembly ceiling could not hold a dense cell:** in a final backlog drain
   the cell would be abandoned, re-dispatched, restart its copy from nothing and be abandoned again.
-- **The fix:** the campaign's chained fill now copies on 24 threads beside the shard write, the
-  write's merge and commits wait for the record, and the ceiling is 8 hours.
+- **The change:** the campaign's chained fill copies on 24 processes beside the shard write, the
+  write's merge and commits wait for the record, and the ceiling is 12 hours. Estimated dense cell:
+  about 6–7.5 hours.
 
-## What was measured
+## What was measured in the campaign
 
 **Phases.** From the fill runner's log (CloudWatch `/ecs/global-tessera-prod`) and the S3 listing of
 `provenance/pixel_sources.icechunk/`:
@@ -30,13 +35,13 @@ wider pool and raising the trailing-assembly ceiling, is in the PR that adds thi
 | live tiles, all staged | 9,057 | 9,315 |
 | inference, queued to staged | 05:10:39Z to 13:16:22Z, 8.1 h | 04:56Z to 14:08:02Z |
 | opening the staged tiles, granule tables, group creation | 13:16:22Z to 13:30:58Z, 14.6 min | 14:08:02Z to 14:24:20Z, 16.3 min |
-| copy rate | 43.6 objects/min, steady | about the same; the two did not slow each other |
+| copy rate, 8 threads | 43.6 objects/min, steady | about the same; the two did not slow each other |
 | objects per tile | 2.57 (200-tile sample: every tile has optical, 62% ascending, 95% descending) | 2.6 |
 | copy, projected from the rate | 9,057 / 17.0 tiles/min = 8.9 h | |
 
-The opening phase is a serial loop over the staged tiles, about 0.2 vCPU, so it is latency, not work.
+The opening phase was a serial loop over the staged tiles, about 0.2 vCPU: latency, not work.
 
-**What bounds the copy.** Container Insights for the `yield-tessera-assembly-large-flow-runner-prod`
+**The runner during the copy.** Container Insights for the `yield-tessera-assembly-large-flow-runner-prod`
 family (Fargate ARM64, 32 vCPU / 244 GiB; the metrics carry no task dimension, only the family's
 per-minute maximum):
 
@@ -46,81 +51,116 @@ per-minute maximum):
 | memory, maximum | 1.4 GB | 11–12 GB of 244 |
 | network | negligible | 4 MB/s in, 2.3 MB/s out |
 
-Eight threads use eight cores, so the copy is processor-bound at its pool width, and the interpreter
-lock does not bind at eight. Whether it scales linearly past eight is not measured.
+**Corrected in place:** this document first read the 8 busy vCPUs as "bound by processor time on
+eight threads", one core per thread, and so projected that 24 threads would copy three times as fast.
+The benchmark below shows eight cores is the ceiling of one process, not of eight threads: 24 threads
+also kept about eight cores busy, at the same rate.
 
 **Why a shard costs what it does.** A shard's planes are read per date (about 6 MB in about 190
 objects), checked, and written as one sharded object holding every slot of the mosaic's axis: for
 48N-2020 a 3.07 GB optical year, 2.57 GB ascending and 3.07 GB descending in memory, mostly zeros,
 compressed to a median 2.1 MB object (10th percentile 0.8 MB, 90th 5.0 MB, largest 16 MB). On an
 M3 Max, one thread, one three-sensor tile (`chunk_389_1`) took 3.6 s to build and encode those years
-and 2.2 s for the checks; on the runner the same work is about 28 core-seconds per tile. The cost
-scales with slots times shard area, not with the dates the shard has.
+and 2.2 s for the checks. The cost scales with slots times shard area, not with the dates the shard
+has.
 
-## What it cost before the fix
+## The benchmark: threads against processes
 
-- **The backlog.** Admission to inference is unbounded and nothing waits on an assembly, so the GPUs
-  and ingest are unaffected; but a dense cell's trailing assembly (about 0.25 h + 8.9 h + the write)
-  outran its 8 hours of inference by 4–7 hours, and every queued cell kept its mosaic (about 14 TB
-  on average) and staging (about 6.7 TB for 48N-2020) until it landed: about $15 a day per dense
-  cell at S3 Standard prices (estimate).
-- **The ceiling.** `TRAILING_ASSEMBLY_CEILING_S` applies to each assembly in the final backlog drain.
-  At 6 hours a dense cell could never pass it, and a re-dispatched dense cell resumes straight into a
-  drain, so it would be abandoned on every attempt.
-- **Retries.** A transient error anywhere in nine hours of copy restarted the whole copy (three
-  attempts at the publication level, the run's group rewritten).
+**Method.** One Fargate task on the campaign's runner task definition
+(`yield-tessera-assembly-large-flow-runner-prod:4`: 32 vCPU / 244 GiB, ARM64, the prod image),
+2026-12-09 17:19–17:40Z. It read 96 staged tiles of 48N-2020, a seeded random sample, read-only, and
+copied them with the production `_copy_shard` into an icechunk repo on the task's own disk: on one
+process with N threads (`tN`), or on N spawned processes, each copying its share serially into a
+fork of one session (`pN`). Rate is tiles over the arm's wall clock, including process start-up;
+cores busy is the process tree's CPU time over that wall clock; memory is the peak resident total of
+the tree, sampled each second. Script: `bench_copy.py` in the investigation's scratch directory, not
+kept in the repository.
 
-## Can the assembly box be shared?
+| arm | tiles/min | cores busy | core-seconds per tile | peak memory |
+|---|---|---|---|---|
+| t8 | 20.0 | 7.2 | 21.7 | 14.7 GiB |
+| t24 | 22.0 | 8.0 | 21.7 | 33.0 GiB |
+| p8 | 37.4 | 13.9 | 22.3 | 18.9 GiB |
+| p16 | 63.3 | 24.4 | 23.1 | 39.9 GiB |
+| p24 | 72.4 | 28.5 | 23.6 | 60.7 GiB |
+| p32 | 75.2 | 30.0 | 24.0 | 72.8 GiB |
+
+- **Threads plateau at one process's eight cores.** t24 copies 10% faster than t8 for 2.2 times the
+  memory. The campaign's 17 tiles/min against the benchmark's 20 is the S3 write the benchmark
+  replaces with a local disk.
+- **A process uses nearly two cores** (p8: 13.9), its event-loop thread beside its own, so 16
+  processes already use 24 cores and 24 saturate the box. p24 to p32 adds 4%.
+- **Memory is about 2.5 GiB per process,** not the 6–9 GiB a full year per sensor at once would
+  suggest: a process holds one sensor's year at a time.
+- Two further arms meant to run beside 26 busy processes, standing in for the shard write, are void:
+  the stand-in processes failed to start (a shared semaphore could not be rebuilt in the spawned
+  child), so those arms ran without load and repeat p8 and p16.
+
+## Sizing the copy beside the write
 
 The v1.1 measurements of a 32-worker shard write on this runner family
 ([`../assembly/what-bounds-assembly-2026-09-09.md`](../assembly/what-bounds-assembly-2026-09-09.md)):
 peak memory 93.5 GiB, CPU reaching 99.7% of 32 vCPU at moments, and 0.75–0.83 core per worker on
-average, so about 24–27 of the 32 vCPUs. The box is processor-bound, not memory-bound: the copy
-adds about 1.4 GB per thread. A v2 shard write has not yet been measured.
+average, about 24–27 of the 32 vCPUs. A v2 shard write has not yet been measured.
 
-With W the write's hours on its own, about 26 cores of it, and the copy's 71 core-hours (8 vCPU ×
-8.9 h), the options for a dense cell (estimates):
+**Memory is not the limit:** 24 copy processes (61 GiB) beside the write (94 GiB) peak near 155 GiB
+of 244. **Processor time is.** The copy of a dense zone-year is about 70 core-hours at the campaign's
+per-tile cost (9,057 tiles × 23.6 core-seconds, scaled by the 17-to-20 S3 factor), and the write
+about 26 cores for its W hours. Sharing 32 cores, the pair needs at least (70 + 26 W) / 30 hours
+(estimates):
 
-| option | dense cell | what it needs |
+| | dense cell, W = 4–6 h | what it needs |
 |---|---|---|
-| today: copy on 8 threads, then the write | 0.25 + 8.9 + W, 13–15 h | |
-| (a) a larger runner | | nothing larger on Fargate: 32 vCPU / 244 GiB is its largest task, and this cluster has only Fargate capacity. EC2 capacity in yield-embeddings infra |
-| (b) the copy on its own task | about max(W, 2.5 h) | a second 32 vCPU task per dense cell for about 2.5 h, and a cross-task wait for the record: yield-embeddings infra plus dispatch code |
-| (c) the copy first, on most of the box | 2.5 + W, 6.5–8.5 h | a wider pool |
-| (c') the copy beside the write, on the same box | at least (71 + 26 W) / 30 cores, 5.8–7.6 h for W = 4–6 h | a wider pool and the gate below |
+| as first shipped: 8 threads, then the write | 0.25 + 8.9 + W = 13–15 h | |
+| 24 processes, then the write | 0.25 + 2.5 + W = 6.8–8.8 h | this change, without the overlap |
+| 24 processes beside the write | (70 + 26 W) / 30 = 5.8–7.5 h | this change |
+| the copy on its own task | about max(W, 2.5 h) | a second 32 vCPU task per dense cell and a cross-task wait for the record: yield-embeddings infrastructure and dispatch code |
+| a larger runner | | nothing larger on Fargate (32 vCPU / 244 GiB is its largest task, and the cluster has only Fargate capacity), so EC2 capacity in yield-embeddings infrastructure |
 
-(c') wins over (c) only by the cores the write leaves idle, about an hour per dense cell, but it costs
-no infrastructure and is all in this library, so it is what shipped; (b) is the follow-up if the
-48N-2020 write measures W at about 6 hours or more, which would leave (c') within the hour of the
-new ceiling. Opening the staged tiles adds minutes now that it runs on the pool, not the quarter of
-an hour it took serially. Twenty-four copy threads keep memory near half the box (94 + 34 GiB) and give the copy
-most of the processor once the write has finished.
+The processes are the gain; the overlap adds under an hour, from the cores the write leaves idle.
+Both are in this library and need no infrastructure. Twenty-four, not 32: the two arms differ by 4%,
+and 24 leaves the write more of the box while both run. A caller that publishes before the write
+defaults to 8 processes, about 19 GiB, which fits the 64 GiB flow runner.
+
+The ceiling is 12 hours: above the estimate's upper end with margin, since a ceiling below a dense
+cell's whole assembly would re-dispatch that cell forever.
 
 ## The change
 
-- `publish_provenance(copy_workers=…, stop=…)`: the staged tiles are opened on the pool too, and
-  each shard's copy is retried on its own under the store-write policy.
-- `assemble_zone_year(provenance_copy_workers=…)`, set to 24 by the campaign's chained fill: the copy
-  starts on a thread beside `assemble_global`, and the write's `before_merge` waits for it after the
-  forks finish and before the merge, inside the catch-up timer, so the waiting session stays cheap to
-  keep current and the fork-stall watchdog, which watches only the forks, is untouched. Unset, the
-  record is published before the write, as before.
-- Failures: a failed copy raises at `before_merge` and nothing merges or commits; a failed write
-  stops the copy, joins it and re-raises the write's error, logging the copy's own failure if it had
-  one. Staging and mosaics are kept, as for any failed assembly. The store root's inference-stack
-  stamp (`claim_root_stack`) can now land before the copy has finished; it is not a shard commit, so
-  no reader reaches the run through it.
-- `TRAILING_ASSEMBLY_CEILING_S` is 8 hours. It still applies per assembly and resets on each
-  completion.
+- **The copy runs on processes.** `publish_provenance(copy_workers=…)` copies on that many spawned
+  processes through `run_forked`, each writing a round-robin share of the shards into a fork of the
+  run's session, merged before the commit; the staged tiles are opened on that many threads first.
+  The copy logs `Publishing provenance … copying N shard(s) on K processes` and then
+  `Provenance progress [<group>/<year>]: …` every `PROGRESS_INTERVAL_S`, and the fork-stall watchdog
+  covers it as it covers the shard write.
+- **Retries do not multiply.** Each shard's copy is retried on its own under the store-write policy;
+  when its attempts run out it raises `ProvenanceCopyFailedError`, which the publication-level retry
+  does not retry.
+- **Beside the write.** `assemble_zone_year(provenance_copy_workers=…)`, set to 24 by the campaign's
+  chained fill, starts the copy on a thread beside `assemble_global`. The write's `before_merge`
+  waits for it after the forks finish and before the merge, inside the catch-up timer, logging
+  `Shards of <zone>-<year> written; waiting for its provenance copy before merging them`. The wait
+  polls: it ends at once if the copy fails or a catch-up fails. A failed copy also sets the write's
+  `abort`, so the write ends at its next progress check instead of running on. Unset, the record is
+  published before the write, as before.
+- **Failures.** A failed copy fails the fill with its own error, and nothing merges or commits. A
+  failed write is logged, then the copy is told to stop at its next progress check and is waited
+  for, with no timeout; the write's error fails the fill, and a copy failure behind it is logged.
+  Staging and mosaics are kept, as for any failed assembly. The store root's inference-stack stamp
+  (`claim_root_stack`) can land before the copy has finished; it is not a shard commit, so no reader
+  reaches the run through it.
+- **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
+  `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
+- `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
 
 ADR 035 decision 6 and the plan's rule 3 require the record to be published before the run's shards
 commit, not before they are written; the gate keeps exactly that.
 
 ## Still to measure
 
-- The v2 shard write's own time, CPU and memory, from 48N-2020's `ASSEMBLY_SUMMARY`. It decides
-  whether 8 hours has enough margin and whether (b) is needed.
-- Whether the copy scales from 8 to 24 threads, from the first cell published after deploy.
+- The v2 shard write's own time, CPU and memory, from 48N-2020's `ASSEMBLY_SUMMARY`: W above.
+- The copy's rate beside a real write, from the first dense cell published after deploy, which also
+  replaces the void loaded arms above.
 
 ## Follow-ups
 
