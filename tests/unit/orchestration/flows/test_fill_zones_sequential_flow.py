@@ -772,15 +772,37 @@ def test_the_ingest_adapter_can_run_every_cell_the_flow_primes(wired):
     assert wired["seq_kwargs"]["look_ahead"] == 2
 
 
-def test_a_gated_fill_ingests_its_share_of_the_live_limit(wired, monkeypatch):
-    """Gated, the width is ``ceil(limit / ingest_share_of)`` of the limit as READ, not ``look_ahead``.
+def _limit_unreadable(name):
+    raise RuntimeError("api down")
+
+
+@pytest.mark.parametrize(
+    ("share", "reader", "width"),
+    [
+        ({"ingest_share_of": 8, "ingest_share_slot": 0}, lambda name: (30, True), 4),
+        ({"ingest_share_of": 8, "ingest_share_slot": 7}, lambda name: (30, True), 3),
+        # Not told its share (a hand-run fill, or one an older driver dispatched): it must not
+        # take the whole limit, so it keeps the fixed width.
+        ({}, lambda name: (30, True), 2),
+        # Before any reading succeeds the width is `1 + look_ahead`, not one.
+        ({"ingest_share_of": 8, "ingest_share_slot": 7}, _limit_unreadable, 2),
+    ],
+    ids=["slot-with-remainder", "slot-without", "no-share", "unreadable"],
+)
+def test_a_gated_fill_ingests_its_share_of_the_live_limit(wired, monkeypatch, share, reader, width):
+    """Gated and told its share, a fill's width is its slot's share of the limit as READ.
 
     A width frozen at dispatch could not follow an operator raising the limit mid-campaign.
     """
-    monkeypatch.setattr(_fleet_gate, "_read_limit_via_prefect", lambda name: (30, True))
+    monkeypatch.setattr(_fleet_gate, "_read_limit_via_prefect", reader)
     monkeypatch.setattr(mod, "FleetGate", lambda *a, **k: nullcontext())
-    _run(zones=["01N", "02N", "03N"], look_ahead=1, ingest_limit_name="g", ingest_share_of=8)
-    assert wired["seq_kwargs"]["inputs"]._width() == 4
+    _run(zones=["01N", "02N", "03N"], look_ahead=1, ingest_limit_name="g", **share)
+    assert wired["seq_kwargs"]["inputs"]._width() == width
+
+
+def test_a_share_slot_outside_the_share_is_rejected(wired):
+    with pytest.raises(ValueError, match="ingest_share_slot"):
+        _run(zones=["01N"], ingest_limit_name="g", ingest_share_of=8, ingest_share_slot=8)
 
 
 # --- the inference pause reaches the runner --------------------------------------------

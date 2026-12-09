@@ -218,19 +218,26 @@ Because the clusters are separate Prefect flow runs on separate machines, no
 in-process semaphore can see across them, so the cap is a **Prefect global
 concurrency limit**. Each zone's ingest
 holds one slot for its whole duration. The campaign upserts the limit to
-`max_parallel_ingest` at start, so the parameter is the only place the number is
-written and it cannot drift from the server's. Each cluster also takes an even
-share of the cap as its own window, `ceil(limit / clusters)`, so the clusters
-divide it by construction rather than racing for slots — on a bare global limit a
-fill that frees a slot re-takes it for its own next cell, and another can starve.
+`max_parallel_ingest` at start. Each cluster takes its exact share of the cap as
+its own window — `limit // clusters`, plus one for the first `limit % clusters`
+clusters, so the shares sum to the limit — rather than racing for slots: on a bare
+global limit a fill that frees a slot re-takes it for its own next cell, and
+another can starve.
 
-**The limit is live.** Each fill re-reads it about every 30 s and resizes its
-window (`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, which
-admits cells in densest-first order and holds queued ones without a thread or a
-server call), logging `Ingest width old -> new`. So `prefect
-global-concurrency-limit update tessera-global-ingests --limit N` widens or
-narrows the whole fleet mid-campaign, and 0 still pauses it: each fill keeps one
-cell at the gate, which holds and says so.
+**The limit is live.** Each fill re-reads it and resizes its window
+(`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, which admits
+cells in densest-first order and holds queued ones without a thread or a server
+call), logging `Ingest width old -> new`. So `prefect global-concurrency-limit
+update tessera-global-ingests --limit N` widens or narrows the whole fleet
+mid-campaign, until the next campaign start rewrites it. A raise takes effect
+within about a minute (a 30 s cached reading behind a 30 s poll); a lowering takes
+effect as running cells finish, since nothing running is interrupted. 0 still
+pauses ingest: each fill keeps one cell at the gate, which holds and says so.
+
+The share divides by the clusters DISPATCHED in the round, not those still
+ingesting, so as fills finish their ingests the fleet runs below the limit; raise
+the limit to compensate if the tail matters. A fill run by hand, or without a
+share, keeps the fixed `1 + look_ahead` width.
 
 Mosaics can still pile up ahead of the fills that consume them — hundreds of
 terabytes, transient. `cleanup_mosaics` deletes each one as its fill lands and

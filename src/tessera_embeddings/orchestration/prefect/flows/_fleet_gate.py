@@ -317,18 +317,23 @@ def pause_signal(
 def fair_share_width(
     name: str,
     share_of: int,
+    slot: int,
     *,
     initial: int,
     log: logging.Logger | logging.LoggerAdapter | None = None,
     ttl_s: float = PAUSE_TTL_S,
     read_limit: Callable[[str], tuple[int, bool] | None] | None = None,
 ) -> Callable[[], int]:
-    """One fill's ingest width: its fair share of gate ``name``'s LIVE limit, ``ceil(limit / share_of)``.
+    """Fill ``slot`` of ``share_of``'s ingest width: its exact share of gate ``name``'s LIVE limit.
+
+    The limit is dealt out like cards — ``limit // share_of`` each, and one more to each of the
+    first ``limit % share_of`` slots — so the shares SUM TO THE LIMIT. That is the fairness:
+    :class:`FleetGate` has none, and any surplus over the limit would contend on it, where a fill
+    releasing a slot re-takes it for its own next cell long before a blocked fill's retry, so a
+    rounded-up share lets whole fills starve.
 
     The width source for an :class:`~tessera_embeddings.orchestration.runners.ordered_pool.OrderedPool`,
-    so the limit is the one concurrency control and an operator can move it either way mid-campaign:
-    every fill follows within ``ttl_s``. Each fill taking only its share is what keeps one fill from
-    re-taking every slot it frees while another gets none — :class:`FleetGate` has no fairness.
+    so the limit is the one concurrency control and an operator can move it either way mid-campaign.
 
     Floored at 1: at limit 0 one cell still reaches the :class:`FleetGate`, which HOLDS and says so,
     keeping the pause lever and its log line. A failed read or an absent gate keeps the last width
@@ -353,10 +358,19 @@ def fair_share_width(
         if reading is None:
             return int(state["width"])
         with lock:
-            old, new = int(state["width"]), max(1, -(-reading[0] // share_of))
+            old = int(state["width"])
+            new = max(1, reading[0] // share_of + (slot < reading[0] % share_of))
             state["width"] = new
         if new != old and log is not None:
-            log.info("Ingest width %d -> %d: gate %r at %d, shared by %d fill(s)", old, new, name, reading[0], share_of)
+            log.info(
+                "Ingest width %d -> %d: gate %r at %d, shared by %d fill(s) (this is slot %d)",
+                old,
+                new,
+                name,
+                reading[0],
+                share_of,
+                slot,
+            )
         return new
 
     return width

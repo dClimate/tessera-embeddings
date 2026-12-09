@@ -353,12 +353,20 @@ def test_the_pause_is_noticed_within_a_ttl(monkeypatch) -> None:
 # control an operator moves mid-campaign, and no fill can take every slot it frees.
 
 
+@pytest.mark.parametrize("limit", [8, 12, 30, 45])
+def test_the_shares_sum_to_the_limit(limit) -> None:
+    """Rounded-up shares oversubscribe, and the surplus contends on the gate, where it starves."""
+    widths = [mod.fair_share_width("g", 8, slot, initial=1, read_limit=_reading(limit))() for slot in range(8)]
+    assert sum(widths) == limit
+    assert max(widths) - min(widths) <= 1
+
+
 def test_the_width_follows_the_live_limit_up_and_down(monkeypatch, caplog) -> None:
     state = {"limit": 12}
     clock = {"t": 0.0}
     monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
     width = mod.fair_share_width(
-        "g", 8, initial=2, log=logging.getLogger("t"), ttl_s=30.0, read_limit=lambda n: (state["limit"], True)
+        "g", 8, 0, initial=2, log=logging.getLogger("t"), ttl_s=30.0, read_limit=lambda n: (state["limit"], True)
     )
     seen = []
     with caplog.at_level(logging.INFO):
@@ -369,7 +377,7 @@ def test_the_width_follows_the_live_limit_up_and_down(monkeypatch, caplog) -> No
         state["limit"] = 30
         assert width() == 1, "within the TTL the previous reading stands"
     assert seen == [2, 4, 4, 1, 1]
-    assert "Ingest width 2 -> 4: gate 'g' at 30, shared by 8 fill(s)" in caplog.text
+    assert "Ingest width 2 -> 4: gate 'g' at 30, shared by 8 fill(s) (this is slot 0)" in caplog.text
     assert caplog.text.count("Ingest width") == 2, "a change is logged once; an unchanged width is not"
 
 
@@ -383,10 +391,14 @@ def test_an_unreadable_limit_keeps_the_last_width(monkeypatch, reader) -> None:
     clock = {"t": 0.0}
     monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
     readers = iter([lambda n: (24, True), reader])
-    width = mod.fair_share_width("g", 4, initial=2, read_limit=lambda n: next(readers)(n))
+    width = mod.fair_share_width("g", 4, 0, initial=2, read_limit=lambda n: next(readers)(n))
     assert width() == 6
     clock["t"] += 31.0
     assert width() == 6
+
+
+def test_the_width_before_any_reading_is_the_initial_one() -> None:
+    assert mod.fair_share_width("g", 4, 0, initial=3, read_limit=_api_down)() == 3
 
 
 def test_the_gate_is_thread_safe(monkeypatch):

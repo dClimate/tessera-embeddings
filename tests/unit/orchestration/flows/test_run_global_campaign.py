@@ -646,8 +646,9 @@ class TestIngestBoundAcrossClusters:
                 max_parallel_ingest=ingest_cap,
             )
         )
-        # Each fill then re-divides the LIVE cap by this count, so it must be the cluster count.
-        assert wired["arun"][0][1]["ingest_share_of"] == clusters
+        # Each fill then takes its slot's share of the LIVE cap: one slot per cluster, each once.
+        assert [p["ingest_share_of"] for _d, p in wired["arun"]] == [clusters] * clusters
+        assert sorted(p["ingest_share_slot"] for _d, p in wired["arun"]) == list(range(clusters))
         # The cluster's ingest WIDTH, which is what the cap is expressed in.
         return 1 + wired["arun"][0][1]["look_ahead"]
 
@@ -1376,6 +1377,10 @@ class TestImmediateRefill:
         assert len(before) == 3 and before.count(("01N",)) == 2, before
         refill = [p for d, p in wired["arun"] if "fill-zones-sequential" in d][2]
         assert sorted(map(tuple, refill["cells"])) == [("01N", 2025)]
+        # A replacement takes over its predecessor's SHARE of the ingest limit, not a new one.
+        fills = [p for d, p in wired["arun"] if "fill-zones-sequential" in d]
+        predecessor = next(p for p in fills[:2] if _zones_of(p) == ("01N",))
+        assert refill["ingest_share_slot"] == predecessor["ingest_share_slot"]
 
     def test_no_two_dispatches_ever_hold_one_zone_at_once(self, wired, monkeypatch):
         """The two-writer property, asserted across the whole run rather than at a moment.

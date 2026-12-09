@@ -381,9 +381,9 @@ and no ingest equivalent — is intentional, not an omission.
 **Changing a gate while the campaign runs is a different matter, and it is the only way to throttle
 or pause one in flight.** The campaign writes all three gates at start and never again, so a value
 set by hand mid-campaign holds until the next campaign start. Raise `tessera-global-ingests` to
-widen the intake or lower it to slow it — every fill re-reads it within about 30 s and ingests
-`ceil(limit / clusters)` at a time, logging `Ingest width old -> new` — or set it to **zero to pause
-ingest**; set `tessera-global-inference` to **zero to pause
+widen the intake or lower it to slow it — every fill re-reads it within about a minute and ingests
+its exact share of it, logging `Ingest width old -> new`; a lowering bites as running cells finish —
+or set it to **zero to pause ingest**; set `tessera-global-inference` to **zero to pause
 inference** (§8). Change the parameter as well as the gate if a new width is meant to survive a
 re-dispatch.
 

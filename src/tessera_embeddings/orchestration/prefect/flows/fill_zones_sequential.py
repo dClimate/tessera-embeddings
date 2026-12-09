@@ -195,9 +195,9 @@ class _DeploymentCellInputs:
     def _run(self, zone: str, year: int) -> None:
         """Hold a fleet-wide ingest slot for this zone, then dispatch and poll it.
 
-        The slot is the ONLY thing limiting how many zones ingest at once: every cluster
-        submits all of its zones immediately, and the gate decides how many actually start,
-        so the rest wait here. Held across the whole ingest (dispatch through terminal
+        The slot is the fleet-wide ceiling: every cluster submits all of its zones at once, the
+        adapter's pool admits this fill's share of them, and the gate bounds the fleet as a
+        whole, so an admitted cell may still wait here. Held across the whole ingest (dispatch through terminal
         state), because that is the window in which the zone owns a Dask cluster. A Prefect
         GLOBAL limit rather than a local semaphore, because the clusters are separate flow
         runs on separate machines and nothing in-process can see across them.
@@ -339,12 +339,13 @@ class _DeploymentCellInputs:
         still surfaces when the runner reaches that cell.
 
         Once every cell of the FIRST WAVE — the first ``width()`` of ``cells``, the ones
-        the pool starts — has failed, this RAISES rather than blocking on the rest or
-        nominating one of the failures: reporting a failed cell as landed sends the caller
-        straight into ``ray up``, five to ten minutes of billed GPU bringup for a mosaic that
-        does not exist. Nothing is lost — the underlying ingest error is chained as the cause,
-        and the priming this call belongs to runs inside the flow's shutdown guard, so the
-        started children are still cancelled on the way out.
+        the pool starts, widening if the width rises during the wait — has failed, this
+        RAISES rather than blocking on the rest or nominating one of the failures: reporting
+        a failed cell as landed sends the caller straight into ``ray up``, five to ten
+        minutes of billed GPU bringup for a mosaic that does not exist. Nothing is lost —
+        the underlying ingest error is chained as the cause, and the priming this call
+        belongs to runs inside the flow's shutdown guard, so the started children are still
+        cancelled on the way out.
 
         The quorum is that named wave, NOT the whole list (which would hold a systematic
         failure through wave after wave before surfacing it) and NOT a running failure count.
@@ -364,11 +365,9 @@ class _DeploymentCellInputs:
         # The abort quorum is the fully-failed FIRST WAVE — the cells the pool starts first, so
         # "all failed" cannot be true while any might still succeed. See the docstring for why
         # neither the whole list nor a running failure total works.
-        ordered = [c for c in cells if c in self._futures]
-        # The width as of now: the pool admits in this order, so any prefix is started before the
-        # cells after it, and a width changed later only makes the quorum wait longer or fire later.
-        first_wave = {self._futures[c] for c in ordered[: max(1, self._width())]}
-        failed_first_wave: set[Future[None]] = set()
+        ordered = [self._futures[c] for c in cells if c in self._futures]
+        first_wave: set[Future[None]] = set()
+        failed: set[Future[None]] = set()
         while pending:
             budget = None if deadline is None else max(0.0, deadline - time.monotonic())
             done, pending = wait(pending, timeout=budget, return_when=FIRST_COMPLETED)
@@ -382,14 +381,18 @@ class _DeploymentCellInputs:
                         return futs[fut]
                 except CancelledError:
                     pass
-                if fut in first_wave:
-                    failed_first_wave.add(fut)
-            if failed_first_wave == first_wave:
-                # EVERY first-wave failure, not this iteration's `done`: the loop drains
-                # `pending` over several waits, so `done` holds only whatever settled last, and
-                # reporting that makes a whole pool's failure read as one cell — hiding the
-                # extent and, when they failed for one shared reason, the cause.
-                self._raise_window_all_failed(futs, failed_first_wave)
+                failed.add(fut)
+            # Re-read after every settlement and only ever GROWN: the pool admits in this order,
+            # so a prefix is started before what follows it, and a width raised mid-wait must not
+            # leave the quorum at the narrower wave — that aborts on the head cell while siblings
+            # still run.
+            first_wave.update(ordered[: max(1, self._width())])
+            if first_wave <= failed:
+                # EVERY failure, not this iteration's `done`: the loop drains `pending` over
+                # several waits, so `done` holds only whatever settled last, and reporting that
+                # makes a whole pool's failure read as one cell — hiding the extent and, when
+                # they failed for one shared reason, the cause.
+                self._raise_window_all_failed(futs, failed)
         return None
 
     @staticmethod
@@ -728,7 +731,8 @@ def fill_zones_sequential_flow(
     attempts_per_cell_in_cluster: int = 2,
     inference_pause_gate: str | None = None,
     ingest_limit_name: str | None = None,
-    ingest_share_of: int = 1,
+    ingest_share_of: int | None = None,
+    ingest_share_slot: int | None = None,
     cleanup_mosaics: bool = True,
     ingest_settings: IngestSettings = IngestSettings(),  # noqa: B008
     fault_injection: FaultInjection | None = None,
@@ -837,22 +841,25 @@ def fill_zones_sequential_flow(
             simultaneously across ALL clusters. Every zone of this cluster is submitted at once
             and each holds one slot for the duration of its ingest, so a cluster starts only as
             many as fit under the fleet-wide cap and the rest queue. It is also this fill's
-            WIDTH: the fill re-reads the limit as it runs and ingests its fair share of it, so
-            raising or lowering the limit mid-campaign widens or narrows every fill (see
-            ``ingest_share_of``). ``None`` disables the gate and the fill ingests
-            ``1 + look_ahead`` at a time, which suits a direct single-cluster run and not a
-            campaign.
-        ingest_share_of: How many fills share ``ingest_limit_name``; this one ingests
-            ``ceil(limit / ingest_share_of)`` cells at a time. Without the split, a fill that
-            frees a slot re-takes it for its own next cell and another fill can starve. The
-            campaign passes its cluster count; the default, 1, gives a standalone fill the whole
-            limit.
+            WIDTH when ``ingest_share_of`` is given: the fill re-reads the limit as it runs and
+            ingests its share of it, so moving the limit mid-campaign widens or narrows every
+            fill. ``None`` disables the gate; the fill then ingests ``1 + look_ahead`` at a
+            time, which suits a direct single-cluster run and not a campaign.
+        ingest_share_of: How many fills share ``ingest_limit_name``, with ``ingest_share_slot``
+            saying which one this is (``0 <= slot < share_of``). The fill ingests
+            ``limit // share_of`` cells at a time, plus one if its slot is below
+            ``limit % share_of``, so the shares sum to the limit exactly and no fill can starve
+            another (:func:`fair_share_width`). The campaign passes its cluster count and each
+            cluster's index. ``None`` (the default, for a hand-run fill or one dispatched by an
+            older driver) keeps the fixed ``1 + look_ahead`` width: a fill not told its share
+            must not take the whole limit.
+        ingest_share_slot: This fill's index among ``ingest_share_of``; required with it.
         attempts_per_cell_in_cluster: Attempts per cell within THIS cluster, including the
             first; 2 means one retry on the still-provisioned fleet. Distinct from the campaign
             driver's `max_dispatch_rounds`, which counts whole-dispatch rounds — see
             `sequential_fill.fill_zones_sequential`.
-        look_ahead: Sizes INGEST width only, and only when ``ingest_limit_name`` is unset — the
-            ingest driver then runs ``1 + look_ahead`` cells at a time (gated, the live limit
+        look_ahead: Sizes INGEST width only, and only without a live share — the ingest driver
+            then runs ``1 + look_ahead`` cells at a time (with ``ingest_share_of``, the live limit
             sets it). It is also the width before the first limit reading. It does not bound in-flight
             mosaics (peak storage is a cluster's mosaics by design, ADR-011) and does not set
             the retained-failure cap — see ``max_retained_failures``.
@@ -928,8 +935,8 @@ def fill_zones_sequential_flow(
     # ever ingest — and it would only wedge AFTER priming and cluster bringup.
     if look_ahead < 0:
         raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
-    if ingest_share_of < 1:
-        raise ValueError(f"ingest_share_of must be >= 1, got {ingest_share_of}")
+    if ingest_share_of is not None and not (ingest_share_slot is not None and 0 <= ingest_share_slot < ingest_share_of):
+        raise ValueError(f"ingest_share_slot must be in [0, {ingest_share_of}), got {ingest_share_slot}")
     if inference_start_delay_minutes < 0:
         raise ValueError(f"inference_start_delay_minutes must be >= 0, got {inference_start_delay_minutes}")
     if attempts_per_cell_in_cluster < 1:
@@ -1326,8 +1333,8 @@ def fill_zones_sequential_flow(
     )
 
     ingest_width = (
-        fair_share_width(ingest_limit_name, ingest_share_of, initial=1 + look_ahead, log=log)
-        if ingest_limit_name
+        fair_share_width(ingest_limit_name, ingest_share_of, ingest_share_slot, initial=1 + look_ahead, log=log)
+        if ingest_limit_name and ingest_share_of is not None and ingest_share_slot is not None
         else lambda: 1 + look_ahead
     )
     inputs = (

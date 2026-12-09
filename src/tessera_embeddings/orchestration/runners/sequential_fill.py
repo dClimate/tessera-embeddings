@@ -700,7 +700,7 @@ def fill_zones_sequential(
     def _start_ingests(pending: list[SequentialCell]) -> None:
         """Start an ingest for EVERY pending cell. Idempotent, so it is safe per feed step.
 
-        Ingest concurrency is the driver's own ``max_parallel`` and nothing else — starting
+        Ingest concurrency is the ``inputs`` adapter's own width and nothing else — starting
         only a window here is what chained ingest to assembly. Density order is unaffected:
         the driver works its queue in the order given, which is ``pending`` order.
         """

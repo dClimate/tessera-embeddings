@@ -555,6 +555,99 @@ def test_the_priming_abort_quorum_is_the_first_wave():
         adapter.shutdown()
 
 
+def test_the_priming_abort_quorum_follows_the_live_width():
+    """The first wave is the cells the pool starts, which is the LIVE width, grown as it rises.
+
+    (a) at width 1 the head alone is the wave, so its failure aborts with a sibling still queued;
+    (b) a width raised during the wait must grow the wave, or the head failing alone aborts the
+    fill — and shutdown then cancels siblings that were healthy and running.
+    """
+    head, sibling = ("01N", 2024), ("02N", 2024)
+    adapter = _adapter(width=lambda: 1)
+    try:
+        adapter._futures = {head: _settled(RuntimeError("bad")), sibling: Future()}
+        with pytest.raises(RuntimeError, match="none landing"):
+            adapter.wait_first([head, sibling], timeout=2.0)
+    finally:
+        adapter.shutdown()
+
+    width = [1]
+    adapter = _adapter(width=lambda: width[0])
+    head_fut, sibling_fut = Future(), Future()
+
+    def raise_the_limit_then_fail_the_head():
+        width[0] = 2
+        head_fut.set_exception(RuntimeError("head failed"))
+        threading.Timer(0.2, lambda: sibling_fut.set_result(None)).start()
+
+    try:
+        adapter._futures = {head: head_fut, sibling: sibling_fut}
+        threading.Timer(0.1, raise_the_limit_then_fail_the_head).start()
+        assert adapter.wait_first([head, sibling], timeout=5.0) == sibling
+    finally:
+        adapter.shutdown()
+
+
+def test_shutdown_cancels_the_ingests_still_queued_in_the_pool():
+    with _one_running_four_queued() as adapter:
+        queued = [adapter._futures[(f"{i:02d}N", 2024)] for i in range(2, 6)]
+        adapter.shutdown()
+        assert all(f.cancelled() for f in queued)
+
+
+def test_a_zeroed_limit_holds_one_cell_at_the_gate_and_raising_it_resumes(monkeypatch):
+    """The pause lever end to end: at limit 0 exactly one cell reaches the gate and HOLDS there,
+    the rest wait in the pool, nothing fails, and raising the limit drains them all.
+    """
+    limit = [0]
+    entered: list[int] = []
+
+    class _HoldingGate:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            entered.append(1)
+            while limit[0] == 0:
+                time.sleep(0.01)
+
+        def __exit__(self, *a) -> bool:
+            return False
+
+    monkeypatch.setattr(mod, "FleetGate", _HoldingGate)
+    width = mod.fair_share_width("g", 2, 0, initial=2, ttl_s=0.0, read_limit=lambda name: (limit[0], True))
+    adapter = _adapter(width=width, ingest_limit_name="g")
+    adapter._dispatch_and_wait = lambda zone, year: None
+    try:
+        for i in range(1, 4):
+            adapter.start(f"{i:02d}N", 2024)
+        time.sleep(0.2)
+        assert len(entered) == 1, "at limit 0 one cell per fill reaches the gate, the rest wait in the pool"
+        assert not any(f.done() for f in adapter._futures.values()), "a hold must not fail anything"
+        limit[0] = 4
+        for fut in list(adapter._futures.values()):
+            fut.result(timeout=5.0)
+        assert len(entered) == 3
+    finally:
+        limit[0] = 1
+        adapter.shutdown()
+
+
+def test_a_cell_admitted_after_shutdown_began_creates_no_run(monkeypatch):
+    created = []
+    monkeypatch.setattr(mod, "run_deployment", lambda *a, **k: created.append(1))
+    width = [0]
+    adapter = _adapter(width=lambda: width[0])
+    adapter.start("33N", 2025)
+    adapter._stopping.set()
+    width[0] = 1
+    adapter._pool._admit()  # the pool's poll admitting it in the gap before shutdown closes the pool
+    with pytest.raises(RuntimeError, match="not dispatched"):
+        adapter._futures[("33N", 2025)].result(timeout=5)
+    adapter.shutdown()
+    assert created == []
+
+
 def test_the_all_failed_report_names_cells_that_failed_in_earlier_waits():
     """A fleet-wide failure must not report as one cell.
 
