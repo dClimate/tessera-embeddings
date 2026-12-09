@@ -143,19 +143,18 @@ def _options(uri: str, region: str | None) -> dict | None:
     return plain_zarr_storage_options(uri, icechunk_credentials_for(uri), region)
 
 
-def _runs(session: icechunk.Session, registry: str, zone: str, year: int, region: str | None) -> Iterator[_Run]:
+def _runs(session: icechunk.Session, registry: str, group: str, year: int, region: str | None) -> Iterator[_Run]:
     """Each run group of the zone-year, with its ``shard_dates`` rows and, for a holes run, its masks."""
-    zone = zone_grid.zone(zone).group_name  # a v2 half (utm37n) publishes into its column's group (utm37)
-    cell = zarr.open_group(session.store, path=f"{zone}/{year}", mode="r")
-    for run_id, group in sorted(cell.groups()):
-        uri = shard_dates_uri(registry, zone, year, run_id)
+    cell = zarr.open_group(session.store, path=f"{group}/{year}", mode="r")
+    for run_id, node in sorted(cell.groups()):
+        uri = shard_dates_uri(registry, group, year, run_id)
         table = pq.read_table(_fs_for(uri, _options(uri, region)).open(uri, "rb"))
         masks: dict[str, np.ndarray] = {}
-        if group.attrs.get("mode") == "holes":
-            holes = update_pixels_uri(registry, zone, year, run_id)
+        if node.attrs.get("mode") == "holes":
+            holes = update_pixels_uri(registry, group, year, run_id)
             store = zarr.open_group(holes, mode="r", storage_options=_options(holes, region))
             masks = {label: np.asarray(arr[:]) for label, arr in store.arrays()}
-        yield _Run(run_id, group, table.to_pylist(), dict(table.schema.metadata or {}), masks)
+        yield _Run(run_id, node, table.to_pylist(), dict(table.schema.metadata or {}), masks)
 
 
 def _window(tile: str, shape: tuple[int, ...], shard_px: int) -> tuple[slice, slice]:
@@ -213,9 +212,12 @@ def patch_cell(
     before = repo.readonly_session(tag=tag) if rollback else None
     changed: dict[tuple[str, str, str, int], int] = {}
     touched_rows: list[_Run] = []
-    for run in _runs(session, registry, zone, year, region):
+    group = zone_grid.group_and_half(zone)[0]  # a v2 half (utm37n) publishes into its column's group (utm37)
+    for run in _runs(session, registry, group, year, region):
         px = int(cast(int, run.group.attrs["shard_px"]))
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
+        if not staged & set(capture.indices):
+            continue  # the other half's run, or one the capture names nothing in
         snaps = capture.snapshots
         if other := [s for s in snaps if run.group.attrs.get(f"snapshot_{s}") not in (None, snaps[s])]:
             print(f"  {run.run_id}: {other} skipped, read another mosaic snapshot than the capture's")
@@ -255,7 +257,7 @@ def patch_cell(
         commit_with_rebase(session, ("rollback of " if rollback else "") + MESSAGE.format(zone=zone, year=year))
     # After the commit, and re-derived from the planes on every run, so a run interrupted here resumes.
     for run in touched_rows:
-        uri = shard_dates_uri(registry, zone_grid.zone(zone).group_name, year, run.run_id)
+        uri = shard_dates_uri(registry, group, year, run.run_id)
         meta = {k.decode(): v.decode() for k, v in run.metadata.items()}
         write_table(
             uri,
