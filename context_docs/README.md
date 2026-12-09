@@ -165,6 +165,8 @@ context_docs/
     │                                              every pixel on every date, for reviewers new to
     │                                              the pipeline
     ├── provenance-dev-verification.md          its end-to-end dev test, and what it costs
+    ├── provenance-dropped-radar-patch.md       the one-off fix for radar dates the loader dropped
+    │                                              before #294: what changes, commit, rollback
     └── icechunk-api-ledger.md                  signatures and gotchas the scale tests earned
 ```
 
