@@ -715,6 +715,7 @@ def fill_zones_sequential_flow(
     s3_region: str | None = None,
     cleanup_staging: bool = True,
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
     allow_partial_window: bool = False,
     allow_s2_only: bool = False,
     allow_ingest_code_mismatch: bool = False,
@@ -791,6 +792,8 @@ def fill_zones_sequential_flow(
         n_assembly_workers: Override the assembly process-pool size for every cell in this run;
             ``None`` uses ``AssemblyConfig``'s sizing. Per cell, not per run — assemblies here
             run one at a time on the trailing thread, so each gets the whole pool.
+        provenance_copy_workers: Run each cell's provenance copy beside its shard write on this many
+            threads (``zone_fill.assemble_zone_year``); ``None`` publishes it before the write.
         allow_partial_window: Relax each cell's temporal-coverage gate to "non-empty".
         allow_s2_only: Embed S2-valid pixels with ZERO S1 observations (sub-zone SAR coverage
             gaps) via the upstream v1.1 missing-S1 convention instead of skipping them.
@@ -1527,6 +1530,7 @@ def fill_zones_sequential_flow(
                 # Executor.submit takes *args, which ty does not match to a one-argument callable.
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
+                provenance_copy_workers=provenance_copy_workers,
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
             ),

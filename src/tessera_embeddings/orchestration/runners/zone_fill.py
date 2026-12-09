@@ -46,11 +46,14 @@ cell lands — including a deliberate refill, which fails at the tag step by des
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
+import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -58,7 +61,6 @@ import fsspec
 import icechunk
 import numpy as np
 import zarr
-from tenacity import retry_if_not_exception_type
 
 from tessera_embeddings.config.assembly import AssemblyConfig
 from tessera_embeddings.config.fault_injection import ArmedFault
@@ -79,9 +81,10 @@ from tessera_embeddings.inference.chunk_spec import ChunkSpec, enumerate_chunks
 from tessera_embeddings.inference.data_loading import _active_orbits
 from tessera_embeddings.inference.provenance_publish import (
     ProvenanceAccess,
-    ProvenanceCheckError,
+    ProvenanceCopyStoppedError,
     ProvenanceRun,
     mosaics_carry_provenance,
+    provenance_retrying,
     publish_provenance,
 )
 from tessera_embeddings.inference.runner import run_inference
@@ -106,12 +109,10 @@ from tessera_embeddings.storage.update import (
     update_state,
 )
 from tessera_embeddings.storage.zarr_store import (
-    CONCURRENT_WRITER_ERRORS,
     is_missing_repo,
     open_repo,
     open_store_as_zarr_group,
     plain_zarr_storage_options,
-    store_write_retrying,
 )
 from tessera_embeddings.storage.zone_grid import (
     PIXEL_M,
@@ -496,6 +497,7 @@ def _publish_provenance(
     refused: Collection[str],
     mosaic_snapshots: Mapping[str, str] | None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    **copy: Any,  # noqa: ANN401 — `publish_provenance`'s `copy_workers` and `stop`
 ) -> None:
     """Publish the run's provenance record beside the registry, BEFORE its shard commit. Raises.
 
@@ -530,12 +532,41 @@ def _publish_provenance(
         mode=cell.mode,
     )
     access = ProvenanceAccess(cell.get_credentials, store_credentials, cell.s3_region)
-    retrying = store_write_retrying(log).copy(
-        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError))
-    )
-    for attempt in retrying:
+    for attempt in provenance_retrying(log):
         with attempt:
-            publish_provenance(run, access, log)
+            publish_provenance(run, access, log, **copy)
+
+
+@contextmanager
+def _provenance_beside_the_write(
+    publish: Callable[..., None],
+    copy_workers: int | None,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+) -> Generator[Callable[[], None] | None]:
+    """Publish the provenance record before the block, or, given ``copy_workers``, alongside it.
+
+    Yields the shard write's ``before_merge``: ``None`` when the record is already published, else a
+    wait for the copy that re-raises its failure, so the write merges and commits nothing until the
+    record is published (``_publish_provenance``). If the block fails first, the copy is told to stop
+    and joined before the failure propagates, so no copy outlives its write into the retry, and a
+    failure of its own is logged rather than lost.
+    """
+    if copy_workers is None:
+        publish()
+        yield None
+        return
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="provenance") as pool:
+        copy = pool.submit(publish, copy_workers=copy_workers, stop=stop)
+        try:
+            yield copy.result
+        except BaseException as exc:
+            stop.set()
+            failed = copy.exception()  # waits for the shards already being copied
+            if failed is not None and failed is not exc and not isinstance(failed, ProvenanceCopyStoppedError):
+                log.error("The provenance copy failed too, behind the write's failure: %r", failed)
+            raise
+        copy.result()  # the write waited on it already; a path that did not must still not pass
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -555,6 +586,7 @@ def fill_zone_year(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     run_id: str | None = None,
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
     cleanup_staging: bool = True,
     get_credentials: Callable[[], icechunk.S3StaticCredentials] | None = None,
     s3_region: str | None = None,
@@ -590,6 +622,7 @@ def fill_zone_year(
             resume it (staged tiles are skipped, the year index overwritten idempotently).
         n_assembly_workers: Assembly worker-process count; defaults to ``AssemblyConfig``
             sizing from the live-tile count.
+        provenance_copy_workers: See :func:`assemble_zone_year`.
         cleanup_staging: Delete staged tiles after a successful fill.
         get_credentials: Optional icechunk credential callback (actors + store).
         s3_region: Optional S3 region override for the global store.
@@ -638,6 +671,7 @@ def fill_zone_year(
         optical_min_obs=config.optical_min_obs,
         log=log,
         n_assembly_workers=n_assembly_workers,
+        provenance_copy_workers=provenance_copy_workers,
         cleanup_staging=cleanup_staging,
         get_credentials=get_credentials,
         s3_region=s3_region,
@@ -1287,6 +1321,7 @@ def assemble_zone_year(
     optical_min_obs: int | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
     cleanup_staging: bool = True,
     # How to run the staging delete. None runs it INLINE, which on the trailing-assembly thread
     # makes the next cell's assembly wait out a multi-terabyte delete — measured at ~2 h per
@@ -1311,6 +1346,11 @@ def assemble_zone_year(
     and the all-skipped path so the drill does not depend on which one a cell takes. Inert
     unless the run was armed for a fault this path hosts and for this cell
     (:mod:`tessera_embeddings.config.fault_injection`).
+
+    ``provenance_copy_workers`` moves a fill's provenance copy beside its shard write, on that many
+    threads: the two read the same staged tiles and nothing else of each other's, and the write's
+    merge and commits wait for the record, so a committed run still always has it. ``None`` publishes
+    the record first, as every caller did before; set it only on a host sized for both at once.
     """
     _check_assembly_workers(n_assembly_workers)
     if handoff.done is not None:
@@ -1483,27 +1523,29 @@ def assemble_zone_year(
             radar_coverage["s1_thin_below_obs"],
             radar_coverage["tiles_fully_s1_free"],
         )
-    _publish_provenance(cell, staged_labels, skipped_labels, handoff.mosaic_snapshots, log)
-    snapshot = writer.assemble_global(
-        store_path,
-        zone,
-        year=year,
-        registry_root=registry_root,
-        optical_min_obs=optical_min_obs,
-        embedded_records=embedded_records,
-        run_id=run_id,
-        n_workers=n_workers,
-        staged_labels=staged_labels,
-        skipped_labels=skipped_labels,
-        radar_coverage=radar_coverage,
-        # The STORE's credential: assemble_global uses it only to open the global store and to
-        # write the registry run file beside it — both live in the store's own bucket.
-        get_credentials=_store_credentials(store_path, get_credentials),
-        s3_region=s3_region,
-        log=log,
-        fault=fault,
-        input_coverage=input_coverage,
-    )
+    publish = functools.partial(_publish_provenance, cell, staged_labels, skipped_labels, handoff.mosaic_snapshots, log)
+    with _provenance_beside_the_write(publish, provenance_copy_workers, log) as before_merge:
+        snapshot = writer.assemble_global(
+            store_path,
+            zone,
+            year=year,
+            registry_root=registry_root,
+            optical_min_obs=optical_min_obs,
+            embedded_records=embedded_records,
+            run_id=run_id,
+            n_workers=n_workers,
+            staged_labels=staged_labels,
+            skipped_labels=skipped_labels,
+            radar_coverage=radar_coverage,
+            # The STORE's credential: assemble_global uses it only to open the global store and to
+            # write the registry run file beside it — both live in the store's own bucket.
+            get_credentials=_store_credentials(store_path, get_credentials),
+            s3_region=s3_region,
+            log=log,
+            fault=fault,
+            input_coverage=input_coverage,
+            before_merge=before_merge,
+        )
     # Before the tag, as on the all-refused branch: a deliberate refill fails at the tag step.
     _merge_registry_master(
         registry_root, store_path, zone, year, run_id, get_credentials=get_credentials, s3_region=s3_region, log=log

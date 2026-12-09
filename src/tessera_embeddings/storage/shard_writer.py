@@ -448,6 +448,7 @@ def run_forked(
     label: str | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     catch_up: Callable[[], str] | None = None,
+    before_merge: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Fork ``session``, run ``worker_fn`` over ``payloads``, merge the forks back.
 
@@ -495,6 +496,11 @@ def run_forked(
     a hang there is silent where a hung COMMIT at least raises the stall alarm. See
     :func:`~tessera_embeddings.storage.session_catch_up.catch_up_to_branch` for why an assembly
     needs this and when it deliberately refuses.
+
+    ``before_merge`` is called once every worker has finished and the pool is gone, before the merge;
+    raising from it merges nothing. It runs inside the catch-up timer, because the session still
+    holds no changes of its own and stays cheap to keep current however long it waits. It is outside
+    the stall watchdog, which watches workers that have all finished by then.
     """
     t0 = time.monotonic()
     fork = session.fork()
@@ -548,6 +554,8 @@ def run_forked(
             # A `finally` rather than an enumeration of exits, so a path added later cannot leak
             # the pool. See `_terminate_pool` for why the clean path terminates too.
             _terminate_pool(ex)
+        if before_merge is not None:
+            before_merge()
 
     # NO FINAL CATCH-UP HERE: it would sit outside `ticking` with nothing bounding it. The
     # residual is at most one CATCH_UP_INTERVAL_S of commits, which the commit's own rebase
@@ -962,6 +970,7 @@ def write_year_shards(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     fault: ArmedFault | None = None,
     commit_attrs: Callable[[icechunk.Repository, str, int, Mapping[str, str]], str] | None = None,
+    before_merge: Callable[[], None] | None = None,
 ) -> str:
     """Fill one (zone, year) with whole shards from ``source``, then mark it complete in a second commit.
 
@@ -1026,6 +1035,10 @@ def write_year_shards(
     shards into a year that is already complete records the update and leaves ``years_complete``
     and ``runs`` exactly as the original fill left them.
 
+    ``before_merge`` gates both commits: :func:`run_forked` calls it after the shards are written and
+    before they are merged, and an exception from it commits nothing. The zone fill waits there for
+    the provenance record it publishes beside this write.
+
     Returns the ATTR commit's snapshot id — a tag must point at a state where the
     year is both written and marked.
     """
@@ -1056,6 +1069,7 @@ def write_year_shards(
         catch_up=lambda: catch_up_best_effort(
             repo, session, group, shards={(year_index, sy, sx) for sy, sx in shards}, log=log
         ),
+        before_merge=before_merge,
     )
 
     year_label = _year_label(_group_node(session.store, group), year_index)

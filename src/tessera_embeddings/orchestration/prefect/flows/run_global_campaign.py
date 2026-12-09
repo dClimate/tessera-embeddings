@@ -166,6 +166,11 @@ _SETTLE_DELAY_S = CANCELLATION_CONFIRM_S
 #: per cluster. ``context_docs/storage/writing-to-the-global-store.md``.
 ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER = 32
 
+#: Provenance copy threads beside those workers. The copy and the write are both processor-bound,
+#: so they share the box while both run and the copy has most of it once the write is done; memory is
+#: not the limit. ``context_docs/storage/provenance-at-zone-scale.md``.
+PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER = 24
+
 
 def _still_running(live: dict[asyncio.Task[Any], int | None]) -> bool:
     """Is any dispatch in ``live`` genuinely unfinished?
@@ -1458,6 +1463,7 @@ async def run_global_campaign(
                         # This deployment runs on the 244 GiB `assembly_large` family; every
                         # other caller keeps the library default.
                         "n_assembly_workers": ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER,
+                        "provenance_copy_workers": PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER,
                         # The account's RunInstances quota is the fleet-wide rate these
                         # clusters share, and each autoscaler enforces its own share
                         # client-side rather than being handed a divided count.

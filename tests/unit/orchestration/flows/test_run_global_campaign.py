@@ -613,6 +613,7 @@ def test_chained_fill_dispatches_one_run_per_year(wired):
     # inference family that every other caller runs on; only this deployment is the 244 GiB
     # `assembly_large` family that can hold a 32-process pool. See AssemblyConfig.
     assert params["n_assembly_workers"] == mod.ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER == 32
+    assert params["provenance_copy_workers"] == mod.PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER
     # Mosaic lifecycle belongs to the child in this mode.
     assert wired["deletes"] == []
     assert result["dispatched"] == 1

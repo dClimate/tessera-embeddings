@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -12,6 +14,7 @@ from tessera_embeddings.config.inference import InferenceConfig
 from tessera_embeddings.config.store_geometry import band_axis, level0
 from tessera_embeddings.config.time_windows import TimeWindow
 from tessera_embeddings.inference.assembly import ZarrWriter
+from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceCopyStoppedError
 from tessera_embeddings.orchestration.runners import zone_fill
 from tessera_embeddings.storage import global_store, shard_writer
 from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
@@ -1101,13 +1104,19 @@ def test_non_affine_mosaic_axis_raises(tmp_path, monkeypatch):
         run_fill(tmp_path, store, land_mask_path=make_mask(tmp_path, [(0, 0)]), mosaic_base=mosaic_base)
 
 
+def _run_commits(store: str) -> list[str]:
+    """The messages of the commits a run's shard write made: the ones a committed run is read through."""
+    repo = global_store.open_global_repo(store)
+    return [s.message for s in repo.ancestry(branch="main") if s.message.startswith("Run ")]
+
+
 def _recording_publish(calls: list[dict], store: str, *, fail: bool = False):
     """A stand-in for ``publish_provenance`` recording what it was given and the store's tip when it ran."""
 
-    def publish(run, *_args):
+    def publish(run, *_args, **_copy):
         calls.append({**vars(run), "tip": global_store.open_global_repo(store).lookup_branch("main")})
         if fail:
-            raise zone_fill.ProvenanceCheckError("a plane disagrees with its row")
+            raise ProvenanceCheckError("a plane disagrees with its row")
         return {}
 
     return publish
@@ -1137,25 +1146,112 @@ def test_provenance_is_published_before_the_shard_commit_from_the_runs_shards(tm
     ]
 
 
-def test_a_failed_publication_commits_nothing_and_its_retry_publishes_then_commits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("copy_workers", [None, 2], ids=["before-the-write", "beside-the-write"])
+def test_a_failed_publication_commits_nothing_and_its_retry_publishes_then_commits(tmp_path, monkeypatch, copy_workers):
     """A committed run always has its record: a publication that fails leaves the store untouched."""
     store = seed_global(tmp_path)
-    repo = global_store.open_global_repo(store)
-    before = repo.lookup_branch("main")
     mask, mosaic_base = make_mask(tmp_path, [(0, 0)]), make_mosaic(tmp_path)
     monkeypatch.setattr(zone_fill, "run_inference", staging_inference_stub({}))
     calls: list[dict] = []
     monkeypatch.setattr(zone_fill, "publish_provenance", _recording_publish(calls, store, fail=True))
-    fill = {"land_mask_path": mask, "mosaic_base": mosaic_base, "registry_root": str(tmp_path / "registry")}
-    with pytest.raises(zone_fill.ProvenanceCheckError):
+    fill = {
+        "land_mask_path": mask,
+        "mosaic_base": mosaic_base,
+        "registry_root": str(tmp_path / "registry"),
+        "provenance_copy_workers": copy_workers,
+    }
+    with pytest.raises(ProvenanceCheckError):
         run_fill(tmp_path, store, run_id="r1", **fill)
     assert len(calls) == 1, "a failed check is not retried"
-    assert repo.lookup_branch("main") == before, "nothing committed"
+    assert _run_commits(store) == [], "no shards committed"
 
     monkeypatch.setattr(zone_fill, "publish_provenance", _recording_publish(calls, store))
     retry = run_fill(tmp_path, store, run_id="r1", **fill)
-    assert len(calls) == 2 and calls[-1]["tip"] == before and calls[-1]["embedded"] == ["chunk_0_0"]
+    assert len(calls) == 2 and calls[-1]["embedded"] == ["chunk_0_0"]
     assert "zone-01N-2025" in global_store.open_global_repo(store).list_tags() and retry["tag"]
+
+
+class _BesideTheWrite:
+    """A fill whose provenance copy runs beside its shard write, with both ends instrumented.
+
+    ``copy`` stands in for ``publish_provenance``; it runs once the write has started. The shard
+    commit records whether the copy had returned by then.
+    """
+
+    def __init__(self, tmp_path, monkeypatch, copy, *, write_fails: bool = False):
+        self.store, self.started, self.copied = seed_global(tmp_path), threading.Event(), threading.Event()
+        self.commits: list[tuple[str, bool]] = []
+        real_assemble, real_commit = ZarrWriter.assemble_global, shard_writer.commit_with_rebase
+
+        def assemble(*args, **kwargs):
+            self.started.set()
+            if write_fails:
+                raise RuntimeError("the shard write failed")
+            return real_assemble(*args, **kwargs)
+
+        def commit(session, message, **kwargs):
+            self.commits.append((message, self.copied.is_set()))
+            return real_commit(session, message, **kwargs)
+
+        def publish(run, *_args, **kwargs):
+            assert self.started.wait(10), "the copy did not run beside the write"
+            try:
+                return copy(self, kwargs)
+            finally:
+                self.copied.set()
+
+        monkeypatch.setattr(ZarrWriter, "assemble_global", assemble)
+        monkeypatch.setattr(shard_writer, "commit_with_rebase", commit)
+        monkeypatch.setattr(zone_fill, "run_inference", staging_inference_stub({}))
+        monkeypatch.setattr(zone_fill, "publish_provenance", publish)
+        self.fill = {
+            "land_mask_path": make_mask(tmp_path, [(0, 0), (1, 1)]),
+            "mosaic_base": make_mosaic(tmp_path),
+            "registry_root": str(tmp_path / "registry"),
+            "provenance_copy_workers": 3,
+        }
+        self.tmp_path = tmp_path
+
+    def run(self):
+        return run_fill(self.tmp_path, self.store, run_id="r1", **self.fill)
+
+
+def test_beside_the_write_the_shards_commit_only_after_the_copy_returns(tmp_path, monkeypatch):
+    def copy(fill, kwargs):
+        assert kwargs["copy_workers"] == 3
+        time.sleep(3)  # long enough for an ungated write to commit while the copy is still running
+
+    fill = _BesideTheWrite(tmp_path, monkeypatch, copy)
+    assert fill.run()["tag"]
+    shard_commits = [copied for message, copied in fill.commits if message.startswith("Run r1")]
+    assert shard_commits == [True], "the shards committed before their provenance record"
+
+
+def test_beside_the_write_a_failed_write_stops_the_copy_and_commits_nothing(tmp_path, monkeypatch):
+    seen: list[bool] = []
+
+    def copy(fill, kwargs):
+        seen.append(kwargs["stop"].wait(10))
+        raise ProvenanceCopyStoppedError("stopped")
+
+    fill = _BesideTheWrite(tmp_path, monkeypatch, copy, write_fails=True)
+    with pytest.raises(RuntimeError, match="the shard write failed"):
+        fill.run()
+    assert seen == [True], "the copy was not told to stop"
+    assert fill.copied.is_set(), "the failure surfaced before the copy was joined"
+    assert _run_commits(fill.store) == []
+    assert (tmp_path / "staging").exists(), "staging kept for the retry"
+
+
+def test_beside_the_write_a_copy_failing_behind_a_failed_write_is_logged(tmp_path, monkeypatch, caplog):
+    def copy(_fill, _kwargs):
+        raise ProvenanceCheckError("a plane disagrees with its row")
+
+    fill = _BesideTheWrite(tmp_path, monkeypatch, copy, write_fails=True)
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="the shard write failed"):
+        fill.run()
+    assert "a plane disagrees with its row" in caplog.text
+    assert _run_commits(fill.store) == []
 
 
 @pytest.mark.parametrize("carried", [True, False], ids=["mosaics-with-the-record", "mosaics-without"])
