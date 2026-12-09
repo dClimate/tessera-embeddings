@@ -22,8 +22,9 @@ alerting on one that grows old. The flow run ends FAILED only when settling a ma
 each. It refuses to start while another sweep has not ended.
 
 No cluster: provenance runs on this flow's own runner, on ``copy_workers`` processes. It writes the
-provenance store beside the registry and deletes staging and mosaics, so it needs the role a
-campaign fill runs under, and a dense zone-year's provenance wants that fill's host size.
+provenance store beside the registry and deletes staging and mosaics, as each marker says its fill
+was allowed to, so it needs the role a campaign fill runs under, and a dense zone-year's provenance
+wants that fill's host size.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from prefect.runtime import flow_run as flow_run_ctx
 from prefect.states import StateType
 
 from tessera_embeddings.config.paths import BucketPaths
+from tessera_embeddings.inference.provenance_publish import ProvenanceAccess
 from tessera_embeddings.orchestration.runners.zone_fill import settle_provenance
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
@@ -120,8 +122,6 @@ def sweep_pending_provenance(
     update: str | None = None,
     store_name: str = "tessera",
     copy_workers: int | None = None,
-    cleanup_staging: bool = True,
-    cleanup_mosaics: bool = True,
     s3_region: str | None = None,
 ) -> dict[str, Any]:
     """Settle every pending provenance marker in scope that is safe to settle; fail if settling one failed.
@@ -133,9 +133,6 @@ def sweep_pending_provenance(
         update: Sweep this targeted update's staging instead of the campaign's.
         store_name: Global-store repo basename; only an update's staging root depends on it.
         copy_workers: Processes for each run's provenance; default the publication's own.
-        cleanup_staging: Delete a settled run's staging.
-        cleanup_mosaics: Delete a settled zone-year's mosaics once no run of it is marked, where the
-            marker says its fill was allowed to (it ingested them). Turn off to keep them regardless.
         s3_region: Region of the stores, when it is not Icechunk's default.
 
     Returns:
@@ -164,12 +161,9 @@ def sweep_pending_provenance(
     log.info("Sweeping pending provenance under %s: %d staged zone-year(s) in scope", staging_root, len(bases))
     markers = settle_provenance(
         bases,
+        access=ProvenanceAccess(iam_icechunk_credentials, s3_region=s3_region),
         log=log,
-        get_credentials=iam_icechunk_credentials,
-        s3_region=s3_region,
         copy_workers=copy_workers,
-        cleanup_staging=cleanup_staging,
-        cleanup_mosaics=cleanup_mosaics,
         busy=live_fill_listing,
     )
     for path, outcome in markers.items():

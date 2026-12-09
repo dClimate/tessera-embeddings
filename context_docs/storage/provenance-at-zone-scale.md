@@ -163,7 +163,7 @@ cell's whole assembly would re-dispatch that cell forever.
   late as its provenance and failed provenance fail the fill, and it is removed.
 - **What provenance reads is kept until the record exists.** The run writes a pending marker,
   `provenance_pending.json`, in its staging prefix before provenance and the write start. Its staging
-  and the zone-year's mosaics are deleted only by `settle_provenance`, once the store records the
+  and the zone-year's mosaics are deleted only by `_settle_run`, once the store records the
   run and the record's last table exists; provenance's thread calls it when provenance and the write
   have both ended cleanly. Every other delete of mosaics skips a zone-year with a marker.
 - **One provenance run at a time in a process.** The trailing-assembly thread moves to the next cell's write

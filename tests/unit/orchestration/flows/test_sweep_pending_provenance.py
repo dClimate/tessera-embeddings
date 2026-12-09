@@ -74,9 +74,9 @@ def test_the_sweep_covers_the_staged_zone_years_in_scope_and_never_an_updates_ro
 
 def test_the_sweep_takes_the_fills_credentials_and_width_and_asks_about_live_fills(swept):
     mod.sweep_pending_provenance.fn(paths=swept["paths"], zones=["utm48n"], copy_workers=24, s3_region="us-west-2")
-    assert (swept["copy_workers"], swept["s3_region"], swept["busy"]) == (24, "us-west-2", mod.live_fill_listing)
-    assert (swept["cleanup_staging"], swept["cleanup_mosaics"]) == (True, True)
-    assert swept["get_credentials"].__name__ == "iam_icechunk_credentials"
+    assert (swept["copy_workers"], swept["busy"]) == (24, mod.live_fill_listing)
+    assert swept["access"].mosaic_credentials.__name__ == "iam_icechunk_credentials"
+    assert swept["access"].s3_region == "us-west-2"
 
 
 def test_an_updates_staging_is_swept_under_its_own_root(swept):

@@ -12,13 +12,17 @@ import pytest
 import zarr
 
 from tessera_embeddings.inference.assembly import ZarrWriter
-from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceCopyStoppedError
+from tessera_embeddings.inference.provenance_publish import (
+    ProvenanceAccess,
+    ProvenanceCheckError,
+    ProvenanceCopyStoppedError,
+)
 from tessera_embeddings.orchestration.runners import zone_fill
 from tessera_embeddings.storage import global_store, shard_writer
 from tessera_embeddings.storage.provenance import shard_dates_uri
 from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
+from tests.unit.orchestration.runners.test_zone_fill import _all_skip_inference
 from tests.unit.orchestration.runners.zone_fixtures import (
-    BAND,
     ZONE,
     log,
     make_mask,
@@ -27,14 +31,6 @@ from tests.unit.orchestration.runners.zone_fixtures import (
     seed_global,
     staging_inference_stub,
 )
-
-
-def _all_refused(num_actors, config, chunks, mosaic_base, staging_base, run_id, t0, log, **kwargs):
-    """Every tile refused, with nothing staged but its skip marker."""
-    writer = ZarrWriter(staging_base, embedding_dim=BAND)
-    for chunk in chunks:
-        writer.write_skip_marker(chunk, run_id, {"label": chunk.label, "refused": {"no_optical": 4}})
-    return [{"chunk": c.label, "status": "skipped", "valid_pixels": 0, "elapsed_sec": 0.0} for c in chunks]
 
 
 class _Cell:
@@ -93,7 +89,7 @@ class _Cell:
 
     def sweep(self, busy=None):
         """The sweep flow's call, with no fill running unless a test says otherwise."""
-        return zone_fill.settle_provenance([str(self.staging)], log=log, cleanup_mosaics=True, busy=busy)
+        return zone_fill.settle_provenance([str(self.staging)], log=log, busy=busy)
 
     def mark_complete(self, complete: bool) -> None:
         """Set or clear the zone-year's completeness mark in the store, as nothing but a fill's landing does."""
@@ -151,7 +147,7 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
     )
     snapshots = {str(cell.mosaics / "reflectance.zarr"): "SNAP"}
     first = zone_fill._mark_provenance_pending(
-        provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots, cleanup_mosaics=True
+        provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots, cleanup_staging=False, cleanup_mosaics=True
     )
     assert json.loads(cell.marker.read_text()) == first
     assert {k: v for k, v in first.items() if k != "created_at"} == {
@@ -165,6 +161,7 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
         "store_path": cell.store,
         "registry_root": cell.registry,
         "staging_base": str(cell.staging),
+        "cleanup_staging": False,
         "cleanup_mosaics": True,
     }
     assert datetime.datetime.fromisoformat(first["created_at"]).utcoffset() == datetime.timedelta(0)
@@ -222,10 +219,18 @@ def test_a_fill_that_fails_after_its_commit_deletes_nothing_and_the_sweep_settle
     with pytest.raises(RuntimeError, match="the tag failed"):
         cell.assemble(cell.infer())
     assert cell.kept() == (True, True, True)
-    # A fill settles its own run only.
-    assert zone_fill.settle_provenance([str(cell.staging)], log=log, run_id="another") == {}
     assert list(cell.sweep().values()) == ["settled"]
     assert cell.kept() == (False, False, False) and len(cell.copies) == 1
+
+
+def test_a_fill_settles_its_own_run_and_leaves_another_runs_marker_to_the_sweep(cell):
+    """Only the sweep asks whether a fill still running may be running another run's provenance."""
+    handoff = cell.infer()
+    other = zone_fill._ProvenanceCell(cell.store, str(cell.staging), cell.registry, ZONE, 2025, "r0", None, None)
+    zone_fill._mark_provenance_pending(other, [], [], handoff.mosaic_snapshots)
+    cell.assemble(handoff)
+    assert (cell.staging / "r0" / zone_fill.PROVENANCE_PENDING).exists()
+    assert cell.kept() == (False, False, True) and len(cell.copies) == 1
 
 
 def test_the_sweep_leaves_a_zone_year_a_live_fill_lists_or_the_store_does_not_record_complete(cell):
@@ -262,6 +267,19 @@ def test_a_fill_run_another_run_superseded_is_cleaned_up_with_no_record_and_an_u
     [swept] = cell.sweep().values()
     assert swept.startswith(outcome) and cell.kept() == (kept, kept, kept)
     assert cell.copies == [] and not cell.record.exists()
+
+
+def test_the_sweep_settles_each_run_with_its_callers_credentials_region_and_width(cell, monkeypatch):
+    cell.fail_in_its_fill()
+    seen: list = []
+    monkeypatch.setattr(
+        zone_fill,
+        "_settle_run",
+        lambda c, _marker, _log, **width: seen.append((c.get_credentials, c.s3_region, width)) or "settled",
+    )
+    access = ProvenanceAccess(credentials := lambda: None, s3_region="us-west-2")
+    zone_fill.settle_provenance([str(cell.staging)], access, log=log, copy_workers=24)
+    assert seen == [(credentials, "us-west-2", {"copy_workers": 24})]
 
 
 def test_a_staging_prefix_that_cannot_be_listed_is_reported_not_passed_over(cell, monkeypatch):
@@ -331,7 +349,7 @@ def test_the_sweep_settles_only_a_committed_run_and_copies_only_a_missing_record
 
 
 def test_an_all_refused_cell_still_lands_its_record(cell):
-    summary = cell.assemble(cell.infer(_all_refused))
+    summary = cell.assemble(cell.infer(_all_skip_inference))
     assert summary["empty"] is True and cell.record.exists()
     [run] = cell.copies
     assert (list(run.embedded), list(run.refused), run.fill_zone) == ([], ["chunk_0_0", "chunk_1_1"], ZONE)
