@@ -198,7 +198,9 @@ def _coverage_from_scl(
 
     Both sides of the coverage ratio must be cropped together or every percentage is skewed:
     under ``windows`` the numerator reduces over the windows only, which equals the full-extent
-    count because the mask is False outside them and row bands are chunk-disjoint. ``any_valid``
+    count because the mask is False outside them and row bands are chunk-disjoint. The ingest
+    passes ONE DATE's footprint windows, a subset of the run's, so the count further rests on no
+    valid pixel lying outside that footprint (``live_windows.footprint_grid``). ``any_valid``
     stays LAZY there — materialising it would defeat the cropping, and the write pulls only
     window slices of it.
 
@@ -213,7 +215,15 @@ def _coverage_from_scl(
         return (False, None)
 
     invalid_classes = np.array(sorted(S2_SCL_INVALID_CLASSES), dtype=scl_2d.dtype)
-    any_valid = ~scl_2d.isin(invalid_classes)
+    # Element-wise, not `DataArray.isin`: dask builds that as a reduction over a shared constant
+    # array, which blocks fusion, so this way the gate and the mask fuse to one task per chunk.
+    any_valid = xr.apply_ufunc(
+        np.isin,
+        scl_2d,
+        kwargs={"test_elements": invalid_classes, "invert": True},
+        dask="parallelized",
+        output_dtypes=[bool],
+    )
 
     if windows is not None:
         masked = any_valid & roi_mask
@@ -738,6 +748,22 @@ def ingest_s2_roi_reflectance(
         # Rebuilding moves the resolution to the date that consumes it, and the graph itself is
         # cheap next to the pixels it reads.
         date_mask = read_roi_mask(roi_zarr_path, spatial_chunks, storage_options=storage_options)
+
+        # Narrow this date to the land its own imagery reaches, BEFORE the gate, so the gate and
+        # the write both run over it. The run's windows cover the whole ROI's land on every date,
+        # but one pass images a fraction of a wide ROI, so most hold nothing today: tasks over them
+        # find no data, and an all-fill chunk is never stored.
+        #
+        # The gate's NUMERATOR reduces over these windows; its denominator stays the constant
+        # `roi_pixel_count`, so the ratio is still "how much of the ROI's land did this date see".
+        # The count is unchanged because the footprint is conservative (`footprint_grid`), so no
+        # valid pixel lies outside it — and it is now exactly the valid pixels the write keeps.
+        # An EMPTY list is passed as-is: it counts zero and the date is skipped as "coverage".
+        date_windows: list[tuple[int, int, int, int]] = live_windows
+        if run_windows:
+            # Passed in when batching, which narrowed every date up front to size its batches.
+            narrowed = _narrow(day_items) if narrowed is None else narrowed
+            date_windows = [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
         try:
             with read_failure_context(log, roi=roi_label, date=date, items=day_items, client=client):
                 for attempt in source_read_retrying(log):
@@ -748,7 +774,7 @@ def ingest_s2_roi_reflectance(
                             roi_pixel_count,
                             min_valid_coverage,
                             client,
-                            windows=live_windows,
+                            windows=date_windows,
                         )
         except Exception as exc:
             # The gate is the FIRST compute of the date, so an SCL object that will never read
@@ -771,37 +797,23 @@ def ingest_s2_roi_reflectance(
         # it describes, unique per slice and monotonic across them.
         day_ds["time"] = [np.datetime64(date, "ns")]
 
-        # Narrow this date's writes to the land its own imagery reaches. The run's windows cover
-        # the whole ROI's land on every date, but one pass images a fraction of a wide ROI, so most
-        # hold nothing today: those tasks run, find no data and write nothing, since an all-fill
-        # chunk is never stored. Dropping them cannot change the mosaic, only what is computed.
-        #
-        # The COVERAGE GATE above deliberately keeps the run's FULL window set: its ratio is "how
-        # much of the ROI's land did this date see", so cropping its denominator would rescale
-        # every percentage. The numerator is unaffected, there being no valid pixels outside the
-        # footprint to count.
-        date_windows: list[tuple[int, int, int, int]] = live_windows
-        if run_windows:
-            # Passed in when batching, which narrowed every date up front to size its batches.
-            narrowed = _narrow(day_items) if narrowed is None else narrowed
-            if not narrowed:
-                # No live cell is reachable today. Nothing to write, and writing an
-                # empty window set would commit a date holding nothing.
-                # DEBUG: per skipped date; counted in the coverage-filter summary.
-                log.debug("Skipping date: its imagery reaches no live window")
-                return _PreparedDate(date, None, [], build_s, gate_s, "no-live-window")
-            date_windows = [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
-            if len(narrowed) != len(run_windows):
-                # DEBUG, not INFO: this fires once per date, and Prefect ships every task log
-                # line to the orchestrator API from whichever DASK WORKER ran the task
-                # (logging.to_api is on by default), so a per-date INFO line scales with total
-                # worker count rather than cell count. The per-date TIMING line stays at INFO as
-                # the progress signal; this one is detail, and its numbers appear there too.
-                log.debug(
-                    "Date footprint: writing %d of %d live window(s)",
-                    len(narrowed),
-                    len(run_windows),
-                )
+        if narrowed is not None and not narrowed:
+            # No live cell is reachable today. Reached only under a zero threshold, since an
+            # empty footprint counts zero above; writing no windows would commit an empty date.
+            # DEBUG: per skipped date; counted in the coverage-filter summary.
+            log.debug("Skipping date: its imagery reaches no live window")
+            return _PreparedDate(date, None, [], build_s, gate_s, "no-live-window")
+        if narrowed and len(narrowed) != len(run_windows):
+            # DEBUG, not INFO: this fires once per date, and Prefect ships every task log
+            # line to the orchestrator API from whichever DASK WORKER ran the task
+            # (logging.to_api is on by default), so a per-date INFO line scales with total
+            # worker count rather than cell count. The per-date TIMING line stays at INFO as
+            # the progress signal; this one is detail, and its numbers appear there too.
+            log.debug(
+                "Date footprint: writing %d of %d live window(s)",
+                len(narrowed),
+                len(run_windows),
+            )
 
         # ONE masking pass, not two. Zeroing invalid pixels and zeroing outside the
         # ROI both fill with 0, so `x.where(A, 0).where(B, 0)` is `x.where(A & B, 0)`
