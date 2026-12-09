@@ -47,6 +47,7 @@ from tessera_embeddings.config.store_layout import SHARD_PX
 from tessera_embeddings.inference.assembly import _fs_for
 from tessera_embeddings.inference.chunk_spec import parse_chunk_label
 from tessera_embeddings.providers.aws.credentials import icechunk_credentials_for
+from tessera_embeddings.storage import zone_grid
 from tessera_embeddings.storage.provenance import (
     days_of,
     pixel_sources_uri,
@@ -144,6 +145,7 @@ def _options(uri: str, region: str | None) -> dict | None:
 
 def _runs(session: icechunk.Session, registry: str, zone: str, year: int, region: str | None) -> Iterator[_Run]:
     """Each run group of the zone-year, with its ``shard_dates`` rows and, for a holes run, its masks."""
+    zone = zone_grid.zone(zone).group_name  # a v2 half (utm37n) publishes into its column's group (utm37)
     cell = zarr.open_group(session.store, path=f"{zone}/{year}", mode="r")
     for run_id, group in sorted(cell.groups()):
         uri = shard_dates_uri(registry, zone, year, run_id)
@@ -253,7 +255,7 @@ def patch_cell(
         commit_with_rebase(session, ("rollback of " if rollback else "") + MESSAGE.format(zone=zone, year=year))
     # After the commit, and re-derived from the planes on every run, so a run interrupted here resumes.
     for run in touched_rows:
-        uri = shard_dates_uri(registry, zone, year, run.run_id)
+        uri = shard_dates_uri(registry, zone_grid.zone(zone).group_name, year, run.run_id)
         meta = {k.decode(): v.decode() for k, v in run.metadata.items()}
         write_table(
             uri,

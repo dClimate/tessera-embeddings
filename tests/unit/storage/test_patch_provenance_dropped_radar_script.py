@@ -29,7 +29,8 @@ from tessera_embeddings.storage.provenance import (
 from tessera_embeddings.storage.zarr_store import open_or_create_repo
 
 _SCRIPT = Path(__file__).parents[3] / "scripts" / "maintenance" / "patch_provenance_dropped_radar.py"
-ZONE, YEAR, RUN, PX, SNAP = "37N", 2020, "fill-1", 4, "SNAPASC"
+ZONE, YEAR, RUN, PX, SNAP = "utm37n", 2020, "fill-1", 4, "SNAPASC"
+GROUP = "utm37"  # the v2 half utm37n publishes into its column's group
 DAYS = [datetime.date(2020, 1, d) for d in (1, 13, 25)]
 
 
@@ -63,14 +64,14 @@ def _rows(plane: np.ndarray) -> list[dict[str, Any]]:
 def _publish(repo: Any, registry: str, run: str, mode: str = "fill") -> None:
     """Commit ``run``'s group with the planes of :func:`_before` and write its ``shard_dates``."""
     session = repo.writable_session("main")
-    group = zarr.open_group(session.store, path=f"{ZONE}/{YEAR}/{run}", mode="w")
+    group = zarr.open_group(session.store, path=f"{GROUP}/{YEAR}/{run}", mode="w")
     group.attrs.update({"shard_px": PX, "snapshot_s1_asc": SNAP, "mode": mode})
     group.create_array("s1_asc", shape=(3, PX, 2 * PX), chunks=(3, PX, PX), dtype=np.int16, fill_value=0)[:] = _before()
     group.create_array("s1_asc_date", shape=(3,), dtype=np.int64)[:] = np.array(DAYS, dtype="datetime64[ns]").astype(
         "int64"
     )
     session.commit(f"publish {run}")
-    uri = shard_dates_uri(registry, ZONE, YEAR, run)
+    uri = shard_dates_uri(registry, GROUP, YEAR, run)
     Path(uri).parent.mkdir(parents=True, exist_ok=True)
     write_table(
         uri,
@@ -91,7 +92,7 @@ def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
     if holes:
         mask = np.zeros((PX, PX), dtype=bool)
         mask[:3] = True
-        zarr.open_group(update_pixels_uri(registry, ZONE, YEAR, RUN), mode="w").create_array(
+        zarr.open_group(update_pixels_uri(registry, GROUP, YEAR, RUN), mode="w").create_array(
             "chunk_0_0", shape=mask.shape, dtype=bool
         )[:] = mask
     return repo, registry
@@ -108,7 +109,7 @@ def _capture(script: Any, index: int = 2) -> Any:
 
 def _plane(repo: Any, run: str = RUN) -> np.ndarray:
     return np.asarray(
-        zarr.open_array(repo.readonly_session("main").store, path=f"{ZONE}/{YEAR}/{run}/s1_asc", mode="r")[:]
+        zarr.open_array(repo.readonly_session("main").store, path=f"{GROUP}/{YEAR}/{run}/s1_asc", mode="r")[:]
     )
 
 
@@ -129,7 +130,7 @@ def test_dry_run_reports_and_writes_nothing(script: Any, cell: tuple[Any, str]) 
     assert changed == {(RUN, "chunk_0_0", "s1_asc", 0): 8, (RUN, "chunk_0_0", "s1_asc", 1): 16}
     assert cell[0].lookup_branch("main") == tip
     np.testing.assert_array_equal(_plane(cell[0]), _before())
-    assert pq.read_table(shard_dates_uri(cell[1], ZONE, YEAR, RUN)).to_pylist() == _rows(_before())
+    assert pq.read_table(shard_dates_uri(cell[1], GROUP, YEAR, RUN)).to_pylist() == _rows(_before())
 
 
 def test_apply_changes_only_dropped_zeros_and_rederives_rows(script: Any, cell: tuple[Any, str]) -> None:
@@ -138,7 +139,7 @@ def test_apply_changes_only_dropped_zeros_and_rederives_rows(script: Any, cell: 
     _patch(script, cell, apply=True)
     np.testing.assert_array_equal(_plane(repo), _expected())  # non-zero values, other tile and slot 2 untouched
     assert repo.lookup_snapshot(repo.lookup_tag(f"pre-radar-drop-patch-{ZONE}-{YEAR}")).id == tip
-    table = pq.read_table(shard_dates_uri(registry, ZONE, YEAR, RUN))
+    table = pq.read_table(shard_dates_uri(registry, GROUP, YEAR, RUN))
     assert table.to_pylist() == _rows(_expected())
     assert table.schema.metadata[b"k"] == b"v"
 
@@ -173,7 +174,7 @@ def test_rollback_restores_the_tagged_values(script: Any, cell: tuple[Any, str])
     _patch(script, cell, apply=True)
     _patch(script, cell, apply=True, rollback=True)
     np.testing.assert_array_equal(_plane(cell[0]), _before())
-    assert pq.read_table(shard_dates_uri(cell[1], ZONE, YEAR, RUN)).to_pylist() == _rows(_before())
+    assert pq.read_table(shard_dates_uri(cell[1], GROUP, YEAR, RUN)).to_pylist() == _rows(_before())
 
 
 def test_rollback_leaves_a_run_published_after_the_tag(script: Any, cell: tuple[Any, str]) -> None:
