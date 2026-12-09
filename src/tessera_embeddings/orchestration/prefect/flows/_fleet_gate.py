@@ -1,8 +1,9 @@
 """Fleet-wide concurrency gates that HOLD when their limit is lowered below what they need.
 
 The campaign bounds how many zone ingests run at once with a named Prefect global concurrency
-limit, acquired through :class:`FleetGate`. A second limit is only read, as the inference pause
-flag (:func:`pause_signal`).
+limit, acquired through :class:`FleetGate`; each fill also READS that limit to size its own share
+of it (:func:`fair_share_width`). A second limit is only read, as the inference pause flag
+(:func:`pause_signal`).
 
 **Why this exists rather than a bare ``concurrency()`` call.** Prefect's server refuses a request
 for more slots than a limit holds with ``422``, a client error the acquisition service does not
@@ -311,6 +312,54 @@ def pause_signal(
         return is_paused
 
     return paused
+
+
+def fair_share_width(
+    name: str,
+    share_of: int,
+    *,
+    initial: int,
+    log: logging.Logger | logging.LoggerAdapter | None = None,
+    ttl_s: float = PAUSE_TTL_S,
+    read_limit: Callable[[str], tuple[int, bool] | None] | None = None,
+) -> Callable[[], int]:
+    """One fill's ingest width: its fair share of gate ``name``'s LIVE limit, ``ceil(limit / share_of)``.
+
+    The width source for an :class:`~tessera_embeddings.orchestration.runners.ordered_pool.OrderedPool`,
+    so the limit is the one concurrency control and an operator can move it either way mid-campaign:
+    every fill follows within ``ttl_s``. Each fill taking only its share is what keeps one fill from
+    re-taking every slot it frees while another gets none — :class:`FleetGate` has no fairness.
+
+    Floored at 1: at limit 0 one cell still reaches the :class:`FleetGate`, which HOLDS and says so,
+    keeping the pause lever and its log line. A failed read or an absent gate keeps the last width
+    (``initial`` before any reading), as :func:`pause_signal` fails open: a read must not stop work.
+    """
+    reader = read_limit if read_limit is not None else _read_limit_via_prefect
+    state: dict[str, Any] = {"width": initial, "checked_at": None}
+    lock = threading.Lock()
+
+    def width() -> int:
+        now = time.monotonic()
+        with lock:
+            if state["checked_at"] is not None and now - state["checked_at"] < ttl_s:
+                return int(state["width"])
+            state["checked_at"] = now  # claimed before reading, so concurrent callers use the cache
+        try:
+            reading = reader(name)
+        except Exception as exc:
+            if log is not None:
+                log.warning("Could not read ingest gate %r (%s) — keeping width %d", name, exc, state["width"])
+            return int(state["width"])
+        if reading is None:
+            return int(state["width"])
+        with lock:
+            old, new = int(state["width"]), max(1, -(-reading[0] // share_of))
+            state["width"] = new
+        if new != old and log is not None:
+            log.info("Ingest width %d -> %d: gate %r at %d, shared by %d fill(s)", old, new, name, reading[0], share_of)
+        return new
+
+    return width
 
 
 def _read_limit_via_prefect(name: str) -> tuple[int, bool] | None:

@@ -24,8 +24,9 @@ that rationale, and the flow and README point here.
 - **Nothing gates the three stages against each other.** GPUs are by far the most expensive
   resource here, so inference waits only on its own input:
 
-  * INGEST runs ``1 + look_ahead`` cells at a time (which is all ``look_ahead`` sizes), with an
-    ingest started for every pending cell up front so the next begins the moment one finishes.
+  * INGEST runs as wide as the ``inputs`` adapter allows (the Prefect flow: ``1 + look_ahead``,
+    or its share of a live concurrency limit), with an ingest started for every pending cell up
+    front so the next begins the moment one finishes.
   * INFERENCE is admitted without bound, paced only by ``inputs.wait`` on the chosen cell's
     own mosaic.
   * ASSEMBLY serialises on one trailing thread and may lag arbitrarily far behind inference,
@@ -480,10 +481,10 @@ def fill_zones_sequential(
             run takes this counter with it), which is what the driver's ``max_dispatch_rounds``
             is for. The two are nested, not alternatives: a deterministic failure burns both,
             and what stops that is the driver's no-progress check rather than either count.
-        look_ahead: Sizes INGEST width only — the driver runs ``1 + look_ahead`` cells at a
-            time. It bounds neither inference nor assembly, and it is deliberately not tied to
-            ``max_retained_failures``, since coupling a failure budget to an ingest width
-            meant neither could be tuned alone.
+        look_ahead: The ingest width the ``inputs`` adapter was built with, logged here; the
+            adapter, not this runner, applies it. It bounds neither inference nor assembly,
+            and it is deliberately not tied to ``max_retained_failures``, since coupling a
+            failure budget to an ingest width meant neither could be tuned alone.
         max_retained_failures: How many failed cells may hold mosaics off-budget before the
             feeder stops admitting. **A ceiling against a systematic fault, not a tripwire for
             a bad hour** — set it near the roster size, because a value low enough for a bad
@@ -513,8 +514,8 @@ def fill_zones_sequential(
             cells are already committed + tagged and drop out of the next campaign pass).
     """
     if look_ahead < 0:
-        # Sizes the ingest driver's `max_parallel` (1 + look_ahead) in the flow, so a negative
-        # value asks for a zero-width pool. The flow validates it earlier too.
+        # Sizes the flow's ungated ingest pool (1 + look_ahead), so a negative value asks for a
+        # zero-width pool. The flow validates it earlier too.
         raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
     t0 = time.monotonic()
     lock = threading.Lock()

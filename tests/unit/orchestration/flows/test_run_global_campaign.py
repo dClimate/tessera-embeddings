@@ -646,6 +646,8 @@ class TestIngestBoundAcrossClusters:
                 max_parallel_ingest=ingest_cap,
             )
         )
+        # Each fill then re-divides the LIVE cap by this count, so it must be the cluster count.
+        assert wired["arun"][0][1]["ingest_share_of"] == clusters
         # The cluster's ingest WIDTH, which is what the cap is expressed in.
         return 1 + wired["arun"][0][1]["look_ahead"]
 

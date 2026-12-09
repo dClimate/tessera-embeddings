@@ -494,7 +494,8 @@ src/tessera_embeddings/
       tasks/             thin @task wrappers (Layer 2)
     runners/             non-Prefect entry points: plain.py (one area),
                          zone_fill.py (one campaign cell),
-                         sequential_fill.py (many cells, one Ray session)
+                         sequential_fill.py (many cells, one Ray session),
+                         ordered_pool.py (live-width, in-order thread pool)
   providers/             concrete cloud-provisioning glue
     aws/                 ray.py, dask.py, credentials.py, fleet_mix.py,
                          cluster.yaml.template, gotchas.md

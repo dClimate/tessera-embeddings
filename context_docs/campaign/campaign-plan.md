@@ -105,7 +105,7 @@ exposure.** Size storage on how fast the *deletions* land, not on how many inges
 > storage rationale had lapsed independently: the flow ingests a whole cluster before requesting
 > GPUs, so peak storage is a cluster's mosaics by design (ADR-011).
 >
-> So GPUs now wait for nothing but their own input: ingest runs `1 + look_ahead` per cluster,
+> So GPUs now wait for nothing but their own input: ingest runs each cluster's share of the ingest gate,
 > inference admits without bound and waits on its chosen cell's mosaic, and assembly runs one
 > trailing thread per cluster that may lag arbitrarily far behind. A failed cell keeps its mosaic
 > for staged resume and is counted, and on reaching `max_retained_failures` the feeder logs
@@ -380,8 +380,10 @@ and no ingest equivalent — is intentional, not an omission.
 
 **Changing a gate while the campaign runs is a different matter, and it is the only way to throttle
 or pause one in flight.** The campaign writes all three gates at start and never again, so a value
-set by hand mid-campaign holds until the next campaign start. Lower `tessera-global-ingests` to slow
-the intake, or set it to **zero to pause ingest**; set `tessera-global-inference` to **zero to pause
+set by hand mid-campaign holds until the next campaign start. Raise `tessera-global-ingests` to
+widen the intake or lower it to slow it — every fill re-reads it within about 30 s and ingests
+`ceil(limit / clusters)` at a time, logging `Ingest width old -> new` — or set it to **zero to pause
+ingest**; set `tessera-global-inference` to **zero to pause
 inference** (§8). Change the parameter as well as the gate if a new width is meant to survive a
 re-dispatch.
 
@@ -409,9 +411,9 @@ cluster, zones run densest to sparsest.
 That ordering does two jobs, and it is **not** a barrier: a cluster requests GPUs
 as soon as *any* mosaic in its opening window lands, not its densest one. Blocking on the
 densest, which is also the slowest to ingest, idles a fleet about six hours per cluster-year with
-finished mosaics already on disk. The ingest adapter's executor is sized to
-`1 + look_ahead`, matching what the flow primes: one thread short and a sibling queues behind the
-head cell, which silently restores the barrier.
+finished mosaics already on disk. The ingest adapter's pool runs the cluster's share of the
+ingest gate, the same width the flow primes at: at one cell wide a sibling queues behind the head
+cell, which silently restores the barrier.
 
 ---
 

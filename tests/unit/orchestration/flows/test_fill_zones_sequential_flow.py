@@ -14,7 +14,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ import pytest
 from prefect.exceptions import TerminationSignal
 from prefect.states import StateType
 
+import tessera_embeddings.orchestration.prefect.flows._fleet_gate as _fleet_gate
 import tessera_embeddings.orchestration.prefect.flows.fill_zones_sequential as mod
 from tessera_embeddings.config.inference import assert_run_id_matches_model
 from tessera_embeddings.config.paths import BucketPaths
@@ -758,7 +759,7 @@ def test_every_year_is_validated_before_any_ingest_is_dispatched(wired):
 
 
 def test_the_ingest_adapter_can_run_every_cell_the_flow_primes(wired):
-    """The opening window is ``1 + look_ahead`` cells and the flow waits for whichever
+    """Ungated, the opening window is ``1 + look_ahead`` cells and the flow waits for whichever
     mosaic lands FIRST — which only means anything if they are all actually started.
 
     Sized at ``look_ahead`` alone, the executor had one fewer thread than the flow
@@ -767,8 +768,19 @@ def test_the_ingest_adapter_can_run_every_cell_the_flow_primes(wired):
     """
     _run(zones=["01N", "02N", "03N"], look_ahead=2)
     inputs = wired["seq_kwargs"]["inputs"]
-    assert inputs._executor._max_workers == 3
+    assert inputs._width() == 3
     assert wired["seq_kwargs"]["look_ahead"] == 2
+
+
+def test_a_gated_fill_ingests_its_share_of_the_live_limit(wired, monkeypatch):
+    """Gated, the width is ``ceil(limit / ingest_share_of)`` of the limit as READ, not ``look_ahead``.
+
+    A width frozen at dispatch could not follow an operator raising the limit mid-campaign.
+    """
+    monkeypatch.setattr(_fleet_gate, "_read_limit_via_prefect", lambda name: (30, True))
+    monkeypatch.setattr(mod, "FleetGate", lambda *a, **k: nullcontext())
+    _run(zones=["01N", "02N", "03N"], look_ahead=1, ingest_limit_name="g", ingest_share_of=8)
+    assert wired["seq_kwargs"]["inputs"]._width() == 4
 
 
 # --- the inference pause reaches the runner --------------------------------------------

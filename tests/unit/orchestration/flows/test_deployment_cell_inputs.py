@@ -35,7 +35,7 @@ def _adapter(**over):
         params_for=lambda z, y: {"zone": z, "year": y},
         inputs_bucket="s3://in",
         cleanup_mosaics=True,
-        max_parallel=2,
+        width=lambda: 2,
         log=logging.getLogger("test-adapter"),
     )
     kwargs.update(over)
@@ -457,7 +457,7 @@ def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
 @contextmanager
 def _one_running_four_queued():
     """An adapter with one worker busy on 01N while 02N-05N queue behind it."""
-    adapter = _adapter(max_parallel=1)
+    adapter = _adapter(width=lambda: 1)
     started = threading.Event()
     release = threading.Event()
 
@@ -521,7 +521,7 @@ def test_the_priming_abort_quorum_is_the_first_wave():
     succeed, and aborting there cancels it.
     """
     # (a) first wave all failed, four cells still ingesting -> raise (pre-change: None).
-    adapter = _adapter(max_parallel=2)
+    adapter = _adapter(width=lambda: 2)
     try:
         adapter._futures = {
             ("01N", 2024): _settled(RuntimeError("bad credentials")),
@@ -539,7 +539,7 @@ def test_the_priming_abort_quorum_is_the_first_wave():
         adapter.shutdown()
 
     # (b) a second-wave failure must NOT complete the quorum while 02N can still land.
-    adapter = _adapter(max_parallel=2)
+    adapter = _adapter(width=lambda: 2)
     slow_but_good: Future = Future()
     try:
         adapter._futures = {

@@ -1364,7 +1364,10 @@ async def run_global_campaign(
                 # Each cluster's EVEN SHARE of the fleet-wide ingest cap, so the clusters
                 # divide it by construction rather than racing for slots on the global gate,
                 # which sets the hard ceiling but not who reaches it first. Rounded up:
-                # flooring would silently deliver less ingest width than was asked for.
+                # flooring would silently deliver less ingest width than was asked for. This is
+                # the share at dispatch only: each fill re-reads the gate and takes
+                # `ceil(limit / ingest_share_of)` of its LIVE value, so an operator moving the
+                # limit moves every fill; `look_ahead` is the width before its first reading.
                 #
                 # MINUS ONE, because `look_ahead` counts cells BEYOND the current one — the
                 # fill runs `1 + look_ahead` ingests per cluster (its ingest driver is sized
@@ -1381,7 +1384,8 @@ async def run_global_campaign(
                 if ingest:
                     log.info(
                         "chained-clusters: %d cluster(s) x %d zone(s) at a time = %d simultaneous ingest(s), "
-                        "hard-capped fleet-wide at max_parallel_ingest=%d by %r",
+                        "hard-capped fleet-wide at max_parallel_ingest=%d by %r; each fill follows that "
+                        "limit's live value from here",
                         len(clusters),
                         1 + look_ahead,
                         (1 + look_ahead) * len(clusters),
@@ -1414,6 +1418,7 @@ async def run_global_campaign(
                     cells: list[list[Any]],
                     cell_look_ahead: int,
                     snapshot: CampaignStatus = status,
+                    share_of: int = len(clusters),
                 ) -> dict[str, Any]:
                     return {
                         # (zone, year) PAIRS. With `overlap_years` a cluster's pairs span
@@ -1461,6 +1466,9 @@ async def run_global_campaign(
                         # This cluster's OWN zone count, so its admission gates never limit
                         # fleet fill (see the dispatch comment above).
                         "look_ahead": cell_look_ahead,
+                        # Every fill of this round shares the ingest gate, each taking an even
+                        # share of its live value.
+                        "ingest_share_of": share_of,
                         "inference_start_delay_minutes": inference_start_delay_minutes,
                         # This deployment runs on the 244 GiB `assembly_large` family; every
                         # other caller keeps the library default.

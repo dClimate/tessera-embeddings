@@ -347,6 +347,48 @@ def test_the_pause_is_noticed_within_a_ttl(monkeypatch) -> None:
     assert paused() is True
 
 
+# --- the fair-share width ---------------------------------------------------------------
+#
+# Each fill's ingest width is its share of the gate's LIVE limit, so the limit is the one
+# control an operator moves mid-campaign, and no fill can take every slot it frees.
+
+
+def test_the_width_follows_the_live_limit_up_and_down(monkeypatch, caplog) -> None:
+    state = {"limit": 12}
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    width = mod.fair_share_width(
+        "g", 8, initial=2, log=logging.getLogger("t"), ttl_s=30.0, read_limit=lambda n: (state["limit"], True)
+    )
+    seen = []
+    with caplog.at_level(logging.INFO):
+        for limit in (12, 30, 30, 4, 0):  # 0: floored at 1, so one cell reaches the FleetGate and HOLDS
+            state["limit"] = limit
+            clock["t"] += 31.0
+            seen.append(width())
+        state["limit"] = 30
+        assert width() == 1, "within the TTL the previous reading stands"
+    assert seen == [2, 4, 4, 1, 1]
+    assert "Ingest width 2 -> 4: gate 'g' at 30, shared by 8 fill(s)" in caplog.text
+    assert caplog.text.count("Ingest width") == 2, "a change is logged once; an unchanged width is not"
+
+
+def _api_down(name: str):
+    raise RuntimeError("api down")
+
+
+@pytest.mark.parametrize("reader", [lambda n: None, _api_down], ids=["absent", "failed"])
+def test_an_unreadable_limit_keeps_the_last_width(monkeypatch, reader) -> None:
+    """A failed or absent read must not stop the campaign or snap the width back to ``initial``."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    readers = iter([lambda n: (24, True), reader])
+    width = mod.fair_share_width("g", 4, initial=2, read_limit=lambda n: next(readers)(n))
+    assert width() == 6
+    clock["t"] += 31.0
+    assert width() == 6
+
+
 def test_the_gate_is_thread_safe(monkeypatch):
     """One FleetGate is shared across threads, and each exit must pair with the SAME
     thread's entered context — an instance slot let a concurrent enter overwrite the

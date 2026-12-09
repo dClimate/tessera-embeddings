@@ -220,8 +220,17 @@ concurrency limit**. Each zone's ingest
 holds one slot for its whole duration. The campaign upserts the limit to
 `max_parallel_ingest` at start, so the parameter is the only place the number is
 written and it cannot drift from the server's. Each cluster also takes an even
-share of the cap as its own window, so the clusters divide it by construction
-rather than racing for slots.
+share of the cap as its own window, `ceil(limit / clusters)`, so the clusters
+divide it by construction rather than racing for slots — on a bare global limit a
+fill that frees a slot re-takes it for its own next cell, and another can starve.
+
+**The limit is live.** Each fill re-reads it about every 30 s and resizes its
+window (`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, which
+admits cells in densest-first order and holds queued ones without a thread or a
+server call), logging `Ingest width old -> new`. So `prefect
+global-concurrency-limit update tessera-global-ingests --limit N` widens or
+narrows the whole fleet mid-campaign, and 0 still pauses it: each fill keeps one
+cell at the gate, which holds and says so.
 
 Mosaics can still pile up ahead of the fills that consume them — hundreds of
 terabytes, transient. `cleanup_mosaics` deletes each one as its fill lands and
@@ -277,7 +286,7 @@ cluster still boots and keeps its full fleet while landed work waits
 ([`the-fleet-and-the-work-source.md`](../../../../context_docs/inference/the-fleet-and-the-work-source.md)).
 
 ```text
-every zone starts ingesting, 1 + look_ahead at a time
+every zone starts ingesting, its share of the ingest gate at a time
    first lands ──►│ hold ─►│                     (densest lands much later)
                             ray up ──► stream, taking whichever zone has landed
                                        (density order preserved, minus the barrier)
