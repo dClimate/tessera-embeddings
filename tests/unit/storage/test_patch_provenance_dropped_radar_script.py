@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import icechunk
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
@@ -87,6 +88,8 @@ def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
     """A published zone-year; ``holes`` (indirect param) makes the run a holes update embedding rows 0-2."""
     holes = getattr(request, "param", False)
     registry = str(tmp_path / "registry")
+    config = icechunk.RepositoryConfig(inline_chunk_threshold_bytes=0)  # chunks as objects, as in production
+    icechunk.Repository.create(icechunk.local_filesystem_storage(pixel_sources_uri(registry)), config)
     repo, _ = open_or_create_repo(pixel_sources_uri(registry))
     _publish(repo, registry, RUN, "holes" if holes else "fill")
     if holes:
@@ -126,7 +129,9 @@ def _expected() -> np.ndarray:
 
 def test_dry_run_reports_and_writes_nothing(script: Any, cell: tuple[Any, str]) -> None:
     tip = cell[0].lookup_branch("main")
+    objects = sorted(Path(cell[1]).rglob("*"))
     changed = _patch(script, cell)
+    assert sorted(Path(cell[1]).rglob("*")) == objects  # not even an unreferenced chunk
     assert changed == {(RUN, "chunk_0_0", "s1_asc", 0): 8, (RUN, "chunk_0_0", "s1_asc", 1): 16}
     assert cell[0].lookup_branch("main") == tip
     np.testing.assert_array_equal(_plane(cell[0]), _before())
@@ -156,6 +161,12 @@ def test_refuses_a_capture_naming_another_granule(script: Any, cell: tuple[Any, 
     with pytest.raises(script.CaptureMismatchError):
         _patch(script, cell, _capture(script, index=3), apply=True)
     assert cell[0].lookup_branch("main") == tip
+
+
+def test_refuses_a_run_that_staged_an_orbit_the_capture_lacks(script: Any, cell: tuple[Any, str]) -> None:
+    descending_only = {(tile, "s1_desc"): loaders for (tile, _), loaders in _capture(script).indices.items()}
+    with pytest.raises(script.CaptureIncompleteError, match="s1_asc"):
+        _patch(script, cell, script.Capture({"s1_desc": SNAP}, descending_only), apply=True)
 
 
 def test_skips_a_run_that_read_another_snapshot(script: Any, cell: tuple[Any, str]) -> None:

@@ -13,7 +13,7 @@ else. A strip the loader kept already holds a non-zero value wherever the index 
 rule rewrites exactly the dropped strips, whatever rows the capture spans. It skips a tile and
 sensor the run staged no record for, a holes run's pixels outside its ``update_pixels``, and a run
 that read another mosaic snapshot than the capture's, orbit by orbit. It refuses an orbit whose
-capture is incomplete, and the zone-year outright when the
+capture is incomplete or missing while a run staged it, and the zone-year outright when the
 capture and a non-zero plane value name different granules. The run's ``shard_dates`` rows for the
 captured slots are then re-derived from the planes, as publication derives them.
 
@@ -91,7 +91,7 @@ class _Run:
     group: zarr.Group
     rows: list[dict[str, Any]]
     metadata: dict[bytes, bytes]
-    masks: dict[str, np.ndarray]
+    masks: dict[str, zarr.Array]
 
 
 def read_capture(capture_root: str, zone: str, year: int) -> Capture:
@@ -144,16 +144,16 @@ def _options(uri: str, region: str | None) -> dict | None:
 
 
 def _runs(session: icechunk.Session, registry: str, group: str, year: int, region: str | None) -> Iterator[_Run]:
-    """Each run group of the zone-year, with its ``shard_dates`` rows and, for a holes run, its masks."""
+    """Each run group of the zone-year, with its ``shard_dates`` rows and, for a holes run, its mask arrays."""
     cell = zarr.open_group(session.store, path=f"{group}/{year}", mode="r")
     for run_id, node in sorted(cell.groups()):
         uri = shard_dates_uri(registry, group, year, run_id)
         table = pq.read_table(_fs_for(uri, _options(uri, region)).open(uri, "rb"))
-        masks: dict[str, np.ndarray] = {}
+        masks: dict[str, zarr.Array] = {}
         if node.attrs.get("mode") == "holes":
             holes = update_pixels_uri(registry, group, year, run_id)
             store = zarr.open_group(holes, mode="r", storage_options=_options(holes, region))
-            masks = {label: np.asarray(arr[:]) for label, arr in store.arrays()}
+            masks = dict(store.arrays())  # read one tile's mask at a time: each is 4 MiB
         yield _Run(run_id, node, table.to_pylist(), dict(table.schema.metadata or {}), masks)
 
 
@@ -204,8 +204,9 @@ def patch_cell(
 ) -> dict[tuple[str, str, str, int], int]:
     """Patch, or with ``rollback`` restore, one zone-year; returns the values changed per run, tile, sensor, slot.
 
-    Writes nothing unless ``apply``. Raises :class:`CaptureMismatchError` before writing anything when
-    the capture and the record disagree about a granule.
+    Writes nothing unless ``apply``. Raises before committing anything: :class:`CaptureMismatchError`
+    when the capture and the record disagree about a granule, :class:`CaptureIncompleteError` when a
+    run staged an orbit the capture lacks.
     """
     tag = TAG.format(zone=zone, year=year)
     session = repo.writable_session("main")
@@ -216,8 +217,10 @@ def patch_cell(
     for run in _runs(session, registry, group, year, region):
         px = int(cast(int, run.group.attrs["shard_px"]))
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
-        if not staged & set(capture.indices):
+        if not {t for t, _ in staged} & {t for t, _ in capture.indices}:
             continue  # the other half's run, or one the capture names nothing in
+        if missing := sorted({s for _, s in staged} - set(capture.snapshots)):
+            raise CaptureIncompleteError(f"{run.run_id} staged {missing} but the capture has no such orbit")
         snaps = capture.snapshots
         if other := [s for s in snaps if run.group.attrs.get(f"snapshot_{s}") not in (None, snaps[s])]:
             print(f"  {run.run_id}: {other} skipped, read another mosaic snapshot than the capture's")
@@ -237,14 +240,13 @@ def patch_cell(
                 new = np.asarray(cast(zarr.Array, old_group[sensor])[(slice(None), *window)])
             else:
                 new = block.copy()
+                mask = np.asarray(run.masks[tile][:]) if tile in run.masks else None
                 for slot, index in slots.items():
-                    new[slot] = _patched(
-                        block[slot], index, run.masks.get(tile), f"{run.run_id} {tile} {sensor} {slot}"
-                    )
+                    new[slot] = _patched(block[slot], index, mask, f"{run.run_id} {tile} {sensor} {slot}")
             for slot in sorted(slots):
                 if n := int(np.count_nonzero(new[slot] != block[slot])):
                     changed[(run.run_id, tile, sensor, slot)] = n
-            if (new != block).any():  # into the session; committed only with ``apply``
+            if apply and (new != block).any():  # a session write uploads chunks, so a dry run makes none
                 arr[(slice(None), *window)] = new
             rows_moved |= _rows(run, tile, sensor, new, sorted(slots))
         if rows_moved:

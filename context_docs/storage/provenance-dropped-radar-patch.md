@@ -61,6 +61,10 @@ rows in kept strips, and the rule leaves those alone.
 - An orbit whose capture is incomplete (a missing `part_*.json`, or fewer shard files than
   `meta.json`'s `shards_with_index`) is refused (`CaptureIncompleteError`), because it may not
   name every dropped strip. Re-run the capture's missing parts first.
+- An orbit with no capture at all (no `meta.json`) is refused (`CaptureIncompleteError`) as soon as
+  a run that shares a tile with the capture has `shard_dates` rows for that orbit. A complete
+  capture writes `meta.json` even when it found nothing, so a missing one means the capture never
+  ran for that orbit.
 - For a run whose `snapshot_s1_asc` or `snapshot_s1_desc` attribute differs from the snapshot the
   capture read, that orbit is skipped, and the skip is printed.
 - Only slots whose solar day falls in the cell's year are used, the window a fill reads.
@@ -92,7 +96,8 @@ Patch a zone-year only after its assembly has finished. A retried publication of
 
 ## Verification
 
-**Before writing.** Run a dry run (the default) over the cells. It prints the number of values it
+**Before writing.** Run a dry run (the default) over the cells. It writes nothing to the store, not
+even chunk objects that no commit references. It prints the number of values it
 would change for each run, tile, orbit and slot, and a total for each cell. A mismatch refusal or a
 snapshot skip is visible here, before anything is written. If the capture records which dates were
 dropped, compare that list with the printed slots. For a zone-year from #292 (utm37n/2020, tile
@@ -143,7 +148,8 @@ A radar plane shard holds every slot of the year for one 2048 × 2048 tile: 0.07
 for each orbit ([provenance-dev-verification.md](provenance-dev-verification.md)). Decompressed,
 it is about 8 MiB per slot, so 0.5–1 GiB for a year of 60–120 slots. One tile is in memory at a
 time: the capture is held compressed and each tile's index arrays are decoded only when the
-script reaches that tile, so a host with 8 GiB is enough.
+script reaches that tile, and a holes run's 4 MiB `update_pixels` mask is read for one tile at a
+time too, so a host with 8 GiB is enough.
 
 Time scales with the number of captured tile-orbits, which only the capture's manifest will show.
 A tile-orbit costs one object read, decoding, re-encoding and one write. In the dev rehearsal, a
