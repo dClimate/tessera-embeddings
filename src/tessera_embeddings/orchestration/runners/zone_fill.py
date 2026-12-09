@@ -54,7 +54,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from typing import Any, Literal, NamedTuple, cast
 
@@ -1654,7 +1654,9 @@ def assemble_zone_year(
         input_coverage = {**(input_coverage or {}), "provenance_version": PROVENANCE_VERSION}
     snapshots = handoff.mosaic_snapshots if carried else None
 
-    def beside(cell: _ProvenanceCell, embedded: Collection[str], refused: Collection[str]) -> Any:  # noqa: ANN401
+    def beside(
+        cell: _ProvenanceCell, embedded: Collection[str], refused: Collection[str]
+    ) -> AbstractContextManager[bool]:
         """The run's provenance, marked pending and then run around its write, commit and tag."""
         marker = _mark_provenance_pending(
             cell, embedded, refused, snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
@@ -1885,7 +1887,7 @@ def _assemble_update(
     fault: ArmedFault | None,
     input_coverage: dict | None,
     cleanup: Callable[[], None],
-    beside: Callable[..., Any],  # `assemble_zone_year`'s `_provenance_beside_the_write`
+    beside: Callable[..., Any],  # `assemble_zone_year`'s `beside`: the marker, then `_provenance_beside_the_write`
 ) -> dict[str, Any]:
     """The assembly phase of a targeted update: write its shards, record it, keep the rest.
 
