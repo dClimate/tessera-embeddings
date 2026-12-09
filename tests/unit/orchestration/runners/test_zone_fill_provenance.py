@@ -1,0 +1,310 @@
+"""Zone-fill runner: the provenance copy beside the shard write, its pending marker and its sweep."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import zarr
+
+from tessera_embeddings.inference.assembly import ZarrWriter
+from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceCopyStoppedError
+from tessera_embeddings.orchestration.runners import zone_fill
+from tessera_embeddings.storage import global_store, shard_writer
+from tessera_embeddings.storage.provenance import shard_dates_uri
+from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
+from tests.unit.orchestration.runners.zone_fixtures import (
+    BAND,
+    ZONE,
+    log,
+    make_mask,
+    make_mosaic,
+    run_infer,
+    seed_global,
+    staging_inference_stub,
+)
+
+
+def _all_refused(num_actors, config, chunks, mosaic_base, staging_base, run_id, t0, log, **kwargs):
+    """Every tile refused, with nothing staged but its skip marker."""
+    writer = ZarrWriter(staging_base, embedding_dim=BAND)
+    for chunk in chunks:
+        writer.write_skip_marker(chunk, run_id, {"label": chunk.label, "refused": {"no_optical": 4}})
+    return [{"chunk": c.label, "status": "skipped", "valid_pixels": 0, "elapsed_sec": 0.0} for c in chunks]
+
+
+class _Cell:
+    """One inferred cell whose mosaics carry the record, with a stand-in for the publication.
+
+    The stand-in runs ``copy`` (a test's to replace) and then writes the record's last file, which is
+    all that says a record exists. ``copies`` is every publication that ran.
+    """
+
+    RUN = "r1"
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp_path, self.monkeypatch, self.store = tmp_path, monkeypatch, seed_global(tmp_path)
+        self.registry, self.staging = str(tmp_path / "registry"), tmp_path / "staging"
+        self.mosaics = tmp_path / "mosaics"
+        self.marker = self.staging / self.RUN / zone_fill.PROVENANCE_PENDING
+        self.record = Path(shard_dates_uri(self.registry, ZONE, 2025, self.RUN))
+        self.copies: list = []
+        self.copy = lambda **_kwargs: None
+        monkeypatch.setattr(zone_fill, "mosaics_carry_provenance", lambda *_a, **_k: True)
+        monkeypatch.setattr(zone_fill, "publish_provenance", self._publish)
+
+    def _publish(self, run, *_args, **kwargs):
+        self.copies.append(run)
+        self.copy(**kwargs)
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        self.record.touch()
+
+    def infer(self, inference=None):
+        self.monkeypatch.setattr(zone_fill, "run_inference", inference or staging_inference_stub({}))
+        return run_infer(
+            self.tmp_path,
+            self.store,
+            land_mask_path=make_mask(self.tmp_path, [(0, 0), (1, 1)]),
+            mosaic_base=make_mosaic(self.tmp_path),
+            run_id=self.RUN,
+        )
+
+    def assemble(self, handoff, **overrides):
+        return zone_fill.assemble_zone_year(
+            handoff,
+            store_path=self.store,
+            staging_base=str(self.staging),
+            registry_root=self.registry,
+            log=log,
+            cleanup_mosaics=True,
+            **overrides,
+        )
+
+    def sweep(self, min_age_hours: float = 0):
+        """The sweep flow's call; any age by default, where a test's marker is seconds old."""
+        return zone_fill.settle_provenance(
+            [str(self.staging)], log=log, cleanup_mosaics=True, min_age_hours=min_age_hours
+        )
+
+    def kept(self) -> tuple[bool, bool, bool]:
+        """Whether the run's marker, its staging and its mosaics are still there."""
+        return self.marker.exists(), (self.staging / self.RUN).exists(), self.mosaics.exists()
+
+
+@pytest.fixture
+def cell(tmp_path, monkeypatch) -> _Cell:
+    return _Cell(tmp_path, monkeypatch)
+
+
+def test_the_run_commits_and_tags_without_waiting_for_its_copy(cell, monkeypatch):
+    """The copy is still running when the fill returns; staging and mosaics go only when it ends."""
+    release, marked_at = threading.Event(), {}
+    real_commit = shard_writer.commit_with_rebase
+
+    def commit(session, message, **kwargs):
+        marked_at.setdefault("commit", cell.marker.exists())
+        return real_commit(session, message, **kwargs)
+
+    def copy(**_kwargs):
+        marked_at["copy"] = cell.marker.exists()
+        assert release.wait(30), "the fill never returned while its copy ran"
+
+    monkeypatch.setattr(shard_writer, "commit_with_rebase", commit)
+    cell.copy = copy
+    copies: list[threading.Thread] = []
+    summary = cell.assemble(cell.infer(), defer_provenance=copies.append)
+
+    assert summary["tag"] and zone_fill.zone_year_complete(cell.store, ZONE, 2025)
+    [run] = cell.copies
+    assert (run.embedded, run.refused, run.mode) == (["chunk_0_0", "chunk_1_1"], [], "fill")
+    assert sorted(Path(path).name for path in run.mosaic_snapshots) == [
+        "reflectance.zarr",
+        "sar_ascending.zarr",
+        "sar_descending.zarr",
+    ]
+    assert marked_at == {"copy": True, "commit": True}, "the marker was not written before the copy and the commit"
+    assert copies[0].is_alive() and cell.kept() == (True, True, True), "something was deleted under a running copy"
+    release.set()
+    copies[0].join(30)
+    assert cell.record.exists() and cell.kept() == (False, False, False)
+
+
+def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
+    provenance_cell = zone_fill._ProvenanceCell(
+        cell.store, str(cell.staging), cell.registry, ZONE, 2025, "r1", None, None
+    )
+    snapshots = {str(cell.mosaics / "reflectance.zarr"): "SNAP"}
+    first = zone_fill._mark_provenance_pending(provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots)
+    assert json.loads(cell.marker.read_text()) == first
+    assert {k: v for k, v in first.items() if k != "created_at"} == {
+        "zone": ZONE,
+        "year": 2025,
+        "run_id": "r1",
+        "mode": "fill",
+        "embedded": ["chunk_0_0", "chunk_1_1"],
+        "refused": [],
+        "mosaic_snapshots": snapshots,
+        "store_path": cell.store,
+        "registry_root": cell.registry,
+        "staging_base": str(cell.staging),
+    }
+    assert datetime.datetime.fromisoformat(first["created_at"]).utcoffset() == datetime.timedelta(0)
+    # A retry must not reset the age the health check reads off the object.
+    written = cell.marker.stat().st_mtime_ns
+    assert zone_fill._mark_provenance_pending(provenance_cell, ["chunk_0_0"], [], snapshots) == first
+    assert cell.marker.stat().st_mtime_ns == written
+
+
+def test_a_failed_copy_leaves_the_run_committed_and_what_it_reads_in_place(cell, caplog):
+    def copy(**_kwargs):
+        raise ProvenanceCheckError("a plane disagrees with its row")
+
+    cell.copy = copy
+    with caplog.at_level(logging.ERROR, logger=log.name):
+        summary = cell.assemble(cell.infer())
+    assert summary["tag"], "the fill did not carry on past its failed copy"
+    assert cell.kept() == (True, True, True) and not cell.record.exists()
+    assert f"Provenance FAILED for zone={ZONE} year=2025 run_id=r1: " in caplog.text
+    assert "sweep-pending-provenance" in caplog.text
+    # A sweep whose copy fails too deletes nothing either.
+    assert list(cell.sweep().values()) == ["failed, and kept as it was"]
+    assert cell.kept() == (True, True, True) and len(cell.copies) == 2
+
+
+def test_a_copy_that_finished_before_a_failed_write_deletes_nothing_and_is_not_repeated(cell, monkeypatch):
+    """A record whose run did not commit is harmless; its staging is the retry's, which does not copy again."""
+    handoff, real_assemble = cell.infer(), ZarrWriter.assemble_global
+
+    def failing_write(*_args, **_kwargs):
+        for _ in range(3000):
+            if cell.record.exists():
+                raise RuntimeError("the shard write failed")
+            threading.Event().wait(0.01)
+        raise AssertionError("the copy never finished beside the write")
+
+    monkeypatch.setattr(ZarrWriter, "assemble_global", failing_write)
+    with pytest.raises(RuntimeError, match="the shard write failed"):
+        cell.assemble(handoff)
+    cell.sweep()  # the run is not committed, so the sweep leaves it to its retry
+    assert cell.kept() == (True, True, True) and len(cell.copies) == 1
+
+    monkeypatch.setattr(ZarrWriter, "assemble_global", real_assemble)
+    assert cell.assemble(handoff)["tag"]
+    assert cell.kept() == (False, False, False) and len(cell.copies) == 1
+
+
+def test_a_fill_that_fails_after_its_commit_deletes_nothing_and_the_sweep_settles_it(cell, monkeypatch):
+    """A failed assembly keeps its staging and mosaics, as it always has, even with the run committed."""
+
+    def failing_tag(*_args, **_kwargs):
+        raise RuntimeError("the tag failed")
+
+    monkeypatch.setattr(zone_fill, "tag_zone_year", failing_tag)
+    with pytest.raises(RuntimeError, match="the tag failed"):
+        cell.assemble(cell.infer())
+    assert cell.kept() == (True, True, True)
+    # A fill settles its own run only, and the default age leaves a marker this recent to its fill.
+    assert zone_fill.settle_provenance([str(cell.staging)], log=log, min_age_hours=0, run_id="another") == {}
+    [outcome] = cell.sweep(min_age_hours=12).values()
+    assert outcome.startswith("left alone: written less than 12 h ago") and cell.kept() == (True, True, True)
+    old = time.time() - 13 * 3600
+    os.utime(cell.marker, (old, old))
+    assert list(cell.sweep(min_age_hours=12).values()) == ["settled"]
+    assert cell.kept() == (False, False, False) and len(cell.copies) == 1
+
+
+def test_a_failed_write_stops_its_copy_before_the_failure_surfaces(cell, monkeypatch, caplog):
+    stopped: list[bool] = []
+
+    def copy(*, stop, **_kwargs):
+        stopped.append(stop.wait(30))
+        raise ProvenanceCopyStoppedError("stopped")
+
+    def failing_write(*_args, **_kwargs):
+        raise RuntimeError("the shard write failed")
+
+    cell.copy = copy
+    monkeypatch.setattr(ZarrWriter, "assemble_global", failing_write)
+    with caplog.at_level(logging.ERROR, logger=log.name), pytest.raises(RuntimeError, match="the shard write failed"):
+        cell.assemble(cell.infer())
+    assert stopped == [True], "the copy outlived its write into the retry"
+    assert cell.kept() == (True, True, True)
+    assert "stopping its provenance" in caplog.text and "Provenance FAILED" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("committed", "recorded", "copies", "kept"),
+    [
+        (False, False, 0, True),
+        (False, True, 0, True),
+        (True, True, 0, False),
+        (True, False, 1, False),
+    ],
+    ids=["uncommitted", "uncommitted-with-its-record", "committed-with-its-record", "committed-without"],
+)
+def test_the_sweep_settles_only_a_committed_run_and_copies_only_a_missing_record(
+    cell, committed, recorded, copies, kept
+):
+    handoff = cell.infer()
+    if committed:
+        # A fill whose copy failed: committed, with its marker and no record.
+        cell.copy = lambda **_kwargs: (_ for _ in ()).throw(ProvenanceCheckError("failed in its fill"))
+        cell.assemble(handoff)
+        cell.copy = lambda **_kwargs: None
+    else:
+        provenance_cell = zone_fill._ProvenanceCell(
+            cell.store, str(cell.staging), cell.registry, ZONE, 2025, cell.RUN, None, None
+        )
+        zone_fill._mark_provenance_pending(provenance_cell, ["chunk_0_0", "chunk_1_1"], [], handoff.mosaic_snapshots)
+    if recorded:
+        cell.record.parent.mkdir(parents=True, exist_ok=True)
+        cell.record.touch()
+    cell.copies.clear()
+
+    cell.sweep()
+    assert len(cell.copies) == copies and cell.kept() == (kept, kept, kept)
+    assert cell.record.exists() is (committed or recorded)
+    cell.sweep()
+    assert len(cell.copies) == copies, "sweeping again copied again"
+
+
+def test_an_all_refused_cell_still_lands_its_record(cell):
+    summary = cell.assemble(cell.infer(_all_refused))
+    assert summary["empty"] is True and cell.record.exists()
+    [run] = cell.copies
+    assert (list(run.embedded), list(run.refused), run.fill_zone) == ([], ["chunk_0_0", "chunk_1_1"], ZONE)
+    assert cell.kept() == (False, False, False)
+
+
+def test_a_fill_told_to_keep_its_staging_still_clears_its_marker(cell):
+    cell.assemble(cell.infer(), cleanup_staging=False)
+    assert cell.record.exists() and cell.kept() == (False, True, False)
+
+
+def test_an_update_run_counts_as_committed_once_its_record_is_in_the_store(cell):
+    provenance_cell = zone_fill._ProvenanceCell(cell.store, None, None, ZONE, 2025, "u-run", None, None, "shards")
+    assert not zone_fill._run_recorded(provenance_cell)
+    session = global_store.open_global_repo(cell.store).writable_session("main")
+    zarr.open_group(session.store, mode="a")[ZONE].attrs["years_complete"] = [2025]
+    session.commit("filled")
+    target = UpdateTarget("u", "shards", "keep", "global", None, "h")
+    record = update_record(target, run_id="u-run", written=["chunk_0_0"], kept=[], optical_min_obs=None)
+    commit_update_record(global_store.open_global_repo(cell.store), ZONE, 2025, record=record)
+    assert zone_fill._run_recorded(provenance_cell)
+
+
+def test_mosaics_are_not_deleted_while_a_run_of_the_zone_year_is_marked(cell):
+    make_mosaic(cell.tmp_path)
+    cell.marker.parent.mkdir(parents=True)
+    cell.marker.write_text("{}")
+    zone_fill.delete_mosaics_unless_pending(str(cell.mosaics), str(cell.staging), log=log)
+    assert cell.mosaics.exists()
+    cell.marker.unlink()
+    zone_fill.delete_mosaics_unless_pending(str(cell.mosaics), str(cell.staging), log=log)
+    assert not cell.mosaics.exists()

@@ -856,7 +856,7 @@ class TestRunForkedCatchUp:
             _await_forks([outstanding], 0.01, abort=abort)
 
     def test_a_callers_abort_ends_the_fork_phase_and_merges_nothing(self, tmp_path):
-        """The zone fill sets it when the provenance copy beside the write fails."""
+        """The provenance copy passes the event its caller stops it with."""
         _, repo = _seed(tmp_path)
         session, abort = repo.writable_session("main"), threading.Event()
         abort.set()

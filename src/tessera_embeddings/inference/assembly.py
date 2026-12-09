@@ -42,7 +42,6 @@ import datetime
 import itertools
 import json
 import logging
-import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -2558,8 +2557,6 @@ class ZarrWriter:
         commit_attrs: Callable[[icechunk.Repository, str, int, Mapping[str, str]], str] | None = None,
         update_name: str | None = None,
         time_index: int | None = None,
-        before_merge: Callable[[], None] | None = None,
-        abort: threading.Event | None = None,
     ) -> str:
         """Assemble a run's staged tiles into one (zone, year) of the global store.
 
@@ -2647,9 +2644,6 @@ class ZarrWriter:
             time_index: The time step to write, in place of ``year``'s calendar slot: an update of a
                 single-area store, whose arrays sit at its root (``zone=""``) on a time axis of
                 window ends.
-            before_merge: Called once the shards are written and before they are merged; raising
-                commits nothing (:func:`~tessera_embeddings.storage.shard_writer.write_year_shards`).
-            abort: Set to end the shard write early; ``before_merge`` should watch it too.
 
         Returns:
             The commit snapshot id.
@@ -2810,8 +2804,6 @@ class ZarrWriter:
             fault=fault,
             input_coverage=input_coverage,
             commit_attrs=commit_attrs,
-            before_merge=before_merge,
-            abort=abort,
         )
         # THE CELL IS COMMITTED. Only now may the registry say so: nothing reconciles it against
         # the store, and consumers are told they need not open the store, so a run file written any
