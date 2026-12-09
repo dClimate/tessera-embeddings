@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
+import re
 import shutil
 import threading
+import time
 from pathlib import Path
 
 import dask.array as da
@@ -315,9 +318,9 @@ def test_every_file_written_after_the_shard_copy_asks_for_credentials_again(tmp_
     assert "credentials" in events[len(events) - events[::-1].index("copy") :], "shard_dates reused an old token"
 
 
-def test_a_transient_failure_is_retried_for_its_shard_alone(published, monkeypatch) -> None:
-    tmp_path, pins, _ = published
-    before, copies = _shard_dates(tmp_path), []
+def _flaky_copy(monkeypatch, fails: int) -> list[str]:
+    """Make ``_copy_shard`` fail its first ``fails`` calls per shard, with no wait between attempts."""
+    copies: list[str] = []
     real_copy, real_retrying = provenance_publish._copy_shard, provenance_publish.store_write_retrying
     monkeypatch.setattr(
         provenance_publish, "store_write_retrying", lambda log: real_retrying(log).copy(wait=wait_none())
@@ -325,17 +328,62 @@ def test_a_transient_failure_is_retried_for_its_shard_alone(published, monkeypat
 
     def flaky(copy, label, *staged):
         copies.append(label)
-        if copies.count(label) == 1 and label == "chunk_0_0":
+        if label == "chunk_0_0" and copies.count(label) <= fails:
             raise OSError("a transient read failure")
         return real_copy(copy, label, *staged)
 
     monkeypatch.setattr(provenance_publish, "_copy_shard", flaky)
+    return copies
+
+
+def test_a_transient_failure_is_retried_for_its_shard_alone(published, monkeypatch) -> None:
+    tmp_path, pins, _ = published
+    before, copies = _shard_dates(tmp_path), _flaky_copy(monkeypatch, fails=1)
     _publish(tmp_path, pins, ["chunk_0_0", "chunk_0_1", "chunk_1_0"], ["chunk_1_1"], publish={"copy_workers": 2})
     assert sorted(copies) == ["chunk_0_0", "chunk_0_0", "chunk_0_1", "chunk_1_0", "chunk_1_1"]
     assert _shard_dates(tmp_path).equals(before)
 
 
-def test_a_stopped_copy_copies_no_further_shard_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:
+def test_a_shard_that_fails_every_attempt_fails_the_publication_without_retrying_it(tmp_path, monkeypatch) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    embedded, refused = _stage(tmp_path / "staging", pins)
+    copies, publications = _flaky_copy(monkeypatch, fails=99), []
+    with pytest.raises(provenance_publish.ProvenanceCopyFailedError, match="chunk_0_0"):
+        for attempt in provenance_publish.provenance_retrying(provenance_publish.logger):
+            with attempt:
+                publications.append(1)
+                _publish(tmp_path, pins, embedded, refused, publish={"copy_workers": 1})
+    assert len(publications) == 1, "a shard's spent retries were retried again"
+    assert copies.count("chunk_0_0") > 1, "the shard was not retried on its own"
+
+
+def test_the_copy_runs_on_as_many_processes_as_asked(tmp_path, monkeypatch) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    widths, real = [], provenance_publish.run_forked
+    monkeypatch.setattr(
+        provenance_publish, "run_forked", lambda s, f, p, **k: widths.append(len(p)) or real(s, f, p, **k)
+    )
+    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 2})
+    assert widths == [2]
+
+
+def test_the_shard_copy_logs_its_start_and_periodic_progress(tmp_path: Path, monkeypatch, caplog) -> None:
+    """The copy is the long part of publication, so it states its size and then its progress."""
+    real_copy = provenance_publish._copy_shard
+    monkeypatch.setattr(provenance_publish, "PROGRESS_INTERVAL_S", 0.01)
+    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: time.sleep(0.05) or real_copy(*a))
+    pins = _mosaics(tmp_path / "mosaics")
+    with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
+        _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1})
+    lines = caplog.messages
+    assert f"Publishing provenance {ZONE}/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in lines
+    progress = [m for m in lines if m.startswith(f"Provenance progress [{ZONE}/{YEAR}]: ")]
+    assert progress and all(
+        re.search(r": (\d/4 shards written \(\d+%\), )?1/1 shard partitions outstanding", m) for m in progress
+    )
+
+
+def test_a_stopped_copy_copies_nothing_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:
     pins = _mosaics(tmp_path / "mosaics")
     embedded, refused = _stage(tmp_path / "staging", pins)
     stop, copies = threading.Event(), []

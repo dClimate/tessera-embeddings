@@ -66,7 +66,14 @@ from tessera_embeddings.storage.provenance import (
     update_pixels_uri,
     write_table,
 )
-from tessera_embeddings.storage.shard_writer import commit_with_rebase
+from tessera_embeddings.storage.session_catch_up import CatchUpAbortedTheWaitError
+from tessera_embeddings.storage.shard_writer import (
+    PROGRESS_INTERVAL_S,
+    commit_with_rebase,
+    partition_round_robin,
+    report_shard_progress,
+    run_forked,
+)
 from tessera_embeddings.storage.time_axis import TIME_ENCODING
 from tessera_embeddings.storage.zarr_store import (
     CONCURRENT_WRITER_ERRORS,
@@ -84,9 +91,9 @@ _STORES = {"reflectance": "s2", "sar_ascending": "s1_asc", "sar_descending": "s1
 #: Staged dates read and checked per batch when moving a shard's planes into the run's group.
 _COPY_BATCH = 16
 
-#: Shards copied at once when the caller does not say. The writes go to one session, which takes
-#: concurrent chunk writes. Each copy is CPU-bound, so a caller on a larger host passes more.
-_COPY_WORKERS = 8
+#: Processes copying shards when the caller does not say. Each holds a shard's whole year of planes
+#: per sensor in memory, so a caller on a larger host passes more.
+_COPY_WORKERS = 4
 
 _Creds = Callable[[], icechunk.S3StaticCredentials] | None
 
@@ -99,10 +106,16 @@ class ProvenanceCopyStoppedError(RuntimeError):
     """The caller asked the copy to stop, because the write it runs beside has already failed."""
 
 
+class ProvenanceCopyFailedError(RuntimeError):
+    """A shard's copy failed on every attempt its own retries allowed; retrying the publication would repeat them."""
+
+
 def provenance_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Logger]) -> Retrying:
-    """The store-write retry policy, minus what a retry would only repeat: a failed check, a stop."""
+    """The store-write retry policy, minus what a retry would only repeat: a failed check, a stop, a spent shard."""
     return store_write_retrying(log).copy(
-        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyStoppedError))
+        retry=retry_if_not_exception_type(
+            (*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyStoppedError, ProvenanceCopyFailedError)
+        )
     )
 
 
@@ -159,13 +172,15 @@ def publish_provenance(
 ) -> dict[str, Any] | None:
     """Publish ``run``'s record; ``None`` when its mosaics carry none.
 
-    ``copy_workers`` threads open the staged shards and copy their planes, each shard's copy retried
-    on its own so a transient error costs one shard, not the whole copy. Setting ``stop`` makes
-    every shard not yet started raise :class:`ProvenanceCopyStoppedError` instead.
+    ``copy_workers`` threads open the staged shards and as many spawned processes copy their planes
+    into forks of one session (:func:`~tessera_embeddings.storage.shard_writer.run_forked`), each
+    shard's copy retried on its own so a transient error costs one shard, not the whole copy. Setting
+    ``stop`` ends the copy at the next progress check.
 
     Raises:
         ProvenanceCheckError: the record fails a publication check, or the mosaics disagree about whether
             they carry one.
+        ProvenanceCopyFailedError: a shard's copy failed on each of its attempts.
         ProvenanceCopyStoppedError: ``stop`` was set before the copy finished.
     """
     access = access or ProvenanceAccess()
@@ -259,20 +274,40 @@ def publish_provenance(
         date[:] = read_array(mosaics[sensor], "time").astype("datetime64[ns]").astype("int64")
         date.attrs.update(TIME_ENCODING)
 
-    target = _Copy(run, run_group, axes, counts, pins)
-
-    def _copy(label: str) -> list[dict[str, Any]]:
-        if (staged := shards[label]) is None:
-            return []
-        for attempt in provenance_retrying(log):
-            with attempt:
-                if stop is not None and stop.is_set():
-                    raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before {label}")
-                return _copy_shard(target, label, *staged)
-        raise AssertionError("unreachable: the retry policy re-raises its last failure")
-
-    with ThreadPoolExecutor(max_workers=copy_workers) as pool:
-        rows = [row for shard_rows in pool.map(_copy, sorted(shards)) for row in shard_rows]
+    base, embedded = f"{run.staging_base.rstrip('/')}/{run_id}", set(run.embedded)
+    tiles = [
+        (label, f"{base}/{label}{'.zarr' if label in embedded else _COVERAGE_SUFFIX}", staged[1])
+        for label, staged in sorted(shards.items())
+        if staged is not None
+    ]
+    workers = max(1, min(copy_workers, len(tiles)))
+    log.info(
+        "Publishing provenance %s/%d run %s: copying %d shard(s) on %d processes",
+        *(zone, year, run_id, len(tiles), workers),
+    )
+    if stop is not None and stop.is_set():
+        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it started")
+    common = {"run": run, "path": run_group.path, "axes": axes, "counts": counts, "pins": pins}
+    try:
+        copied = (
+            run_forked(
+                session,
+                _copy_shards_worker,
+                [{**common, "tiles": part} for part in partition_round_robin(tiles, workers)],
+                progress_interval_s=PROGRESS_INTERVAL_S,
+                unit="shard partitions",
+                label=f"{zone}/{year}",
+                what="Provenance",
+                log=log,
+                abort=stop,
+            )
+            if tiles
+            else {"workers": []}
+        )
+    except CatchUpAbortedTheWaitError:
+        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it finished") from None
+    # By shard, as the shards were listed; each shard's own rows keep their order.
+    rows = sorted((row for worker in copied["workers"] for row in worker["rows"]), key=lambda row: row["tile"])
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")
 
     shard_dates = write_table(
@@ -418,6 +453,32 @@ def _staged_shards(
     wanted = [(label, ".zarr") for label in embedded] + [(label, _COVERAGE_SUFFIX) for label in refused]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return dict(zip((label for label, _ in wanted), pool.map(lambda w: _one(*w), wanted), strict=True))
+
+
+def _copy_shards_worker(payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Copy one partition of shards into the payload's fork; return the fork and the shards' rows (``run_forked``)."""
+    fork, index, tiles = payload["fork"], payload["worker_index"], payload["tiles"]
+    group = zarr.open_group(fork.store, path=payload["path"], mode="r+")
+    target = _Copy(payload["run"], group, payload["axes"], payload["counts"], payload["pins"])
+    rows: list[dict[str, Any]] = []
+    report_shard_progress(index, 0, len(tiles))
+    for done, (label, path, embedded_px) in enumerate(tiles, 1):
+        rows += _copy_one(target, label, path, embedded_px)
+        report_shard_progress(index, done, len(tiles))
+    return fork, {"rows": rows}
+
+
+def _copy_one(target: _Copy, label: str, path: str, embedded_px: int) -> list[dict[str, Any]]:
+    """Copy one shard, retrying a transient failure; a failed check is final, and so is the last attempt."""
+    try:
+        for attempt in provenance_retrying(logger):
+            with attempt:
+                return _copy_shard(target, label, _open_staged_tile(path, use_consolidated=False), embedded_px)
+    except ProvenanceCheckError:
+        raise
+    except Exception as exc:
+        raise ProvenanceCopyFailedError(f"{label}: copy failed on every attempt: {exc!r}") from exc
+    raise AssertionError("unreachable: the retry policy re-raises its last failure")
 
 
 def _copy_shard(copy: _Copy, label: str, group: zarr.Group, embedded_px: int) -> list[dict[str, Any]]:
