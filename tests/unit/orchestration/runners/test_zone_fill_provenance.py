@@ -13,7 +13,11 @@ import pytest
 import zarr
 
 from tessera_embeddings.inference.assembly import ZarrWriter
-from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceCopyStoppedError
+from tessera_embeddings.inference.provenance_publish import (
+    ProvenanceAccess,
+    ProvenanceCheckError,
+    ProvenanceCopyStoppedError,
+)
 from tessera_embeddings.orchestration.runners import zone_fill
 from tessera_embeddings.storage import global_store, shard_writer
 from tessera_embeddings.storage.provenance import shard_dates_uri
@@ -275,6 +279,20 @@ def test_a_fill_run_another_run_superseded_is_cleaned_up_with_no_record_and_an_u
     [swept] = cell.sweep().values()
     assert swept.startswith(outcome) and cell.kept() == (kept, kept, kept)
     assert cell.published == [] and not cell.record.exists()
+
+
+def test_the_sweep_settles_each_run_with_its_callers_credentials_region_and_width(cell, monkeypatch):
+    cell.fail_in_its_fill()
+    seen: list = []
+
+    def settle(run, _marker, _log, **width):
+        seen.append((run.get_credentials, run.s3_region, width))
+        return zone_fill.Settlement("settled")
+
+    monkeypatch.setattr(zone_fill, "_settle_run", settle)
+    access = ProvenanceAccess(credentials := lambda: None, s3_region="us-west-2")
+    zone_fill.settle_provenance([str(cell.staging)], access, log=log, copy_workers=24)
+    assert seen == [(credentials, "us-west-2", {"copy_workers": 24})]
 
 
 def test_a_staging_prefix_that_cannot_be_listed_is_reported_not_passed_over(cell, monkeypatch):
