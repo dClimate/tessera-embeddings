@@ -318,6 +318,16 @@ class TestPerCellValidation:
         assert (call["zone"], call["year"]) == ("33N", 2025)
         assert call["target"].paths == _PATHS
 
+    def test_the_provenance_copy_width_reaches_the_assembly(self, wired, monkeypatch):
+        seen: dict = {}
+        monkeypatch.setattr(mod, "assemble_zone_year", lambda handoff, **k: seen.update(k) or {"zone": "33N"})
+        _run(zones=["33N"], provenance_copy_workers=24)
+        wired["seq_kwargs"]["assemble"](
+            SimpleNamespace(zone="33N", year=2025),
+            SimpleNamespace(staging_base="s3://out/staging", input_coverage=None),
+        )
+        assert seen["provenance_copy_workers"] == 24
+
     def test_the_cell_is_identified_by_the_handoff_not_the_summary(self, wired, monkeypatch):
         """A summary missing its coordinates must not raise inside the assembly thread."""
         handoff = self._landed(monkeypatch, {"tag": "zone-33N-2025"})

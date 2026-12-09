@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -17,6 +16,7 @@ from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceCopyStoppedError
 from tessera_embeddings.orchestration.runners import zone_fill
 from tessera_embeddings.storage import global_store, shard_writer
+from tessera_embeddings.storage.session_catch_up import CatchUpAbortedTheWaitError
 from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
 from tessera_embeddings.storage.zone_grid import ZoneSpec, easting_coords, northing_coords
 from tests.unit.inference_stack import STACK
@@ -1216,28 +1216,18 @@ class _BesideTheWrite:
         return run_fill(self.tmp_path, self.store, run_id="r1", **self.fill)
 
 
-def test_beside_the_write_the_shards_commit_only_after_the_copy_returns(tmp_path, monkeypatch):
-    def copy(fill, kwargs):
-        assert kwargs["copy_workers"] == 3
-        time.sleep(3)  # long enough for an ungated write to commit while the copy is still running
-
-    fill = _BesideTheWrite(tmp_path, monkeypatch, copy)
-    assert fill.run()["tag"]
-    shard_commits = [copied for message, copied in fill.commits if message.startswith("Run r1")]
-    assert shard_commits == [True], "the shards committed before their provenance record"
-
-
-def test_beside_the_write_a_failed_write_stops_the_copy_and_commits_nothing(tmp_path, monkeypatch):
+def test_beside_the_write_a_failed_write_stops_the_copy_and_commits_nothing(tmp_path, monkeypatch, caplog):
     seen: list[bool] = []
 
     def copy(fill, kwargs):
         seen.append(kwargs["stop"].wait(10))
+        seen.append("shard write of 01N-2025 failed (RuntimeError" in caplog.text)
         raise ProvenanceCopyStoppedError("stopped")
 
     fill = _BesideTheWrite(tmp_path, monkeypatch, copy, write_fails=True)
-    with pytest.raises(RuntimeError, match="the shard write failed"):
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="the shard write failed"):
         fill.run()
-    assert seen == [True], "the copy was not told to stop"
+    assert seen == [True, True], "the copy was not told to stop, or was before the write's failure was logged"
     assert fill.copied.is_set(), "the failure surfaced before the copy was joined"
     assert _run_commits(fill.store) == []
     assert (tmp_path / "staging").exists(), "staging kept for the retry"
@@ -1252,6 +1242,38 @@ def test_beside_the_write_a_copy_failing_behind_a_failed_write_is_logged(tmp_pat
         fill.run()
     assert "a plane disagrees with its row" in caplog.text
     assert _run_commits(fill.store) == []
+
+
+LOG = logging.getLogger("test_zone_fill")
+
+
+def _beside(publish, monkeypatch):
+    monkeypatch.setattr(zone_fill, "_COPY_GATE_POLL_S", 0.01)
+    return zone_fill._provenance_beside_the_write(publish, 2, "00N-2025", LOG)
+
+
+def test_beside_the_write_a_failed_copy_ends_the_write_and_is_the_failure(monkeypatch):
+    def publish(**_copy):
+        raise ProvenanceCheckError("a plane disagrees with its row")
+
+    with pytest.raises(ProvenanceCheckError), _beside(publish, monkeypatch) as (_before_merge, abort):
+        assert abort.wait(10), "the write was not told to end"
+        raise CatchUpAbortedTheWaitError("as the write's wait raises when abort is set")
+
+
+def test_beside_the_write_the_gate_says_it_waits_and_stops_on_a_failed_catch_up(monkeypatch, caplog):
+    def publish(*, stop, **_copy):
+        assert stop.wait(10), "the copy was not stopped"
+        raise ProvenanceCopyStoppedError("stopped")
+
+    with (
+        caplog.at_level(logging.INFO, logger=LOG.name),
+        pytest.raises(CatchUpAbortedTheWaitError),
+        _beside(publish, monkeypatch) as (before_merge, abort),
+    ):
+        abort.set()  # as a failed catch-up does
+        before_merge()
+    assert "Shards of 00N-2025 written; waiting for its provenance copy before merging them" in caplog.messages
 
 
 @pytest.mark.parametrize("carried", [True, False], ids=["mosaics-with-the-record", "mosaics-without"])

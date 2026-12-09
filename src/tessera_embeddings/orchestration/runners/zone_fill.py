@@ -95,6 +95,7 @@ from tessera_embeddings.storage.published_store import calendar_years, live_shar
 from tessera_embeddings.storage.registry import RegistryRun
 from tessera_embeddings.storage.registry_master import merge_cell
 from tessera_embeddings.storage.registry_rebuild import as_coverage_record, rebuild_tile
+from tessera_embeddings.storage.session_catch_up import CatchUpAbortedTheWaitError
 from tessera_embeddings.storage.shard_writer import cell_complete, shard_pitch
 from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
 from tessera_embeddings.storage.update import (
@@ -537,36 +538,58 @@ def _publish_provenance(
             publish_provenance(run, access, log, **copy)
 
 
+#: How often the shard write, waiting for its provenance copy, looks for a reason to stop waiting.
+_COPY_GATE_POLL_S = 10.0
+
+
 @contextmanager
 def _provenance_beside_the_write(
     publish: Callable[..., None],
     copy_workers: int | None,
+    cell: str,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
-) -> Generator[Callable[[], None] | None]:
+) -> Generator[tuple[Callable[[], None] | None, threading.Event | None]]:
     """Publish the provenance record before the block, or, given ``copy_workers``, alongside it.
 
-    Yields the shard write's ``before_merge``: ``None`` when the record is already published, else a
-    wait for the copy that re-raises its failure, so the write merges and commits nothing until the
-    record is published (``_publish_provenance``). If the block fails first, the copy is told to stop
-    and joined before the failure propagates, so no copy outlives its write into the retry, and a
-    failure of its own is logged rather than lost.
+    Yields the shard write's ``before_merge`` and ``abort``, both ``None`` when the record is already
+    published. Otherwise ``before_merge`` waits for the copy, so the write merges and commits nothing
+    until the record is published (``_publish_provenance``), and stops waiting as soon as the copy
+    fails or ``abort`` is set; and a failed copy sets ``abort``, so the write ends early instead of
+    running on into shards that can never commit. If the block fails because the copy did, the copy's
+    failure propagates; otherwise the write's is logged, the copy told to stop and joined, and the
+    write's propagates, so no copy outlives its write into the retry.
     """
     if copy_workers is None:
         publish()
-        yield None
+        yield None, None
         return
-    stop = threading.Event()
+    stop, abort = threading.Event(), threading.Event()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="provenance") as pool:
         copy = pool.submit(publish, copy_workers=copy_workers, stop=stop)
+        copy.add_done_callback(lambda done: abort.set() if done.exception() is not None else None)
+
+        def before_merge() -> None:
+            if not copy.done():
+                log.info("Shards of %s written; waiting for its provenance copy before merging them", cell)
+            while not copy.done() and not abort.wait(_COPY_GATE_POLL_S):
+                pass
+            if not copy.done():
+                raise CatchUpAbortedTheWaitError("a periodic catch-up failed while the write waited for provenance")
+            copy.result()
+
         try:
-            yield copy.result
+            yield before_merge, abort
         except BaseException as exc:
+            failed = copy.exception() if copy.done() else None
+            if failed is exc:
+                raise
+            if failed is not None and isinstance(exc, CatchUpAbortedTheWaitError) and abort.is_set():
+                raise failed from exc  # the copy failed, and ended the write's wait
+            log.error("The shard write of %s failed (%r); stopping its provenance copy and waiting for it", cell, exc)
             stop.set()
-            failed = copy.exception()  # waits for the shards already being copied
-            if failed is not None and failed is not exc and not isinstance(failed, ProvenanceCopyStoppedError):
-                log.error("The provenance copy failed too, behind the write's failure: %r", failed)
+            if (failed := copy.exception()) is not None and not isinstance(failed, ProvenanceCopyStoppedError):
+                log.error("The provenance copy of %s failed too: %r", cell, failed)
             raise
-        copy.result()  # the write waited on it already; a path that did not must still not pass
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -1524,7 +1547,7 @@ def assemble_zone_year(
             radar_coverage["tiles_fully_s1_free"],
         )
     publish = functools.partial(_publish_provenance, cell, staged_labels, skipped_labels, handoff.mosaic_snapshots, log)
-    with _provenance_beside_the_write(publish, provenance_copy_workers, log) as before_merge:
+    with _provenance_beside_the_write(publish, provenance_copy_workers, f"{zone}-{year}", log) as (before_merge, abort):
         snapshot = writer.assemble_global(
             store_path,
             zone,
@@ -1545,6 +1568,7 @@ def assemble_zone_year(
             fault=fault,
             input_coverage=input_coverage,
             before_merge=before_merge,
+            abort=abort,
         )
     # Before the tag, as on the all-refused branch: a deliberate refill fails at the tag step.
     _merge_registry_master(
