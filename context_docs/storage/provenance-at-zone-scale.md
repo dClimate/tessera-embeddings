@@ -103,7 +103,7 @@ void: its stand-in never started.)
 | p24 + 26 | 40.3 | 15.7 | 16.2 | 58.0 GiB |
 | p32 + 26 | 46.6 | 18.4 | 13.4 | 70.4 GiB |
 
-- **The box is shared, not added to:** copy and stand-in together keep 31.9–32 cores busy in every
+- **The box is shared, not added to:** copy and stand-in together keep 31.8–31.9 cores busy in every
   arm. More copy processes take more of it from the write, so the width moves cores between the two
   and leaves the pair's total time unchanged.
 - **The write slows while both run,** from 26 cores to 13–19, and catches up once the copy is done.
