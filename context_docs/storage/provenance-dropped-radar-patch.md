@@ -33,7 +33,9 @@ without sorting runs by date.
 
 ## Exactly which values change
 
-For each run group `<zone>/<year>/<run_id>` and each captured tile, orbit and slot, a value is
+A cell is named by its fill zone and year, as the capture names it (`utm37n/2020`); a v2 half
+publishes into its column's registry group (`utm37`). For each run group
+`<group>/<year>/<run_id>` and each captured tile, orbit and slot, a value is
 rewritten only if all of the following hold:
 
 1. it is currently 0;
@@ -93,7 +95,7 @@ Patch a zone-year only after its assembly has finished. A retried publication of
 **Before writing.** Run a dry run (the default) over the cells. It prints the number of values it
 would change for each run, tile, orbit and slot, and a total for each cell. A mismatch refusal or a
 snapshot skip is visible here, before anything is written. If the capture records which dates were
-dropped, compare that list with the printed slots. For a zone-year from #292 (37N/2020, tile
+dropped, compare that list with the printed slots. For a zone-year from #292 (utm37n/2020, tile
 `chunk_224_10`, descending), the counts should be of the same order as the 3.6 M strip-shaped zeros
 that issue measured on slot 241.
 
@@ -101,7 +103,7 @@ that issue measured on slot 241.
 1. Run the dry run again. It must report 0 values. That proves no captured pixel is still 0 where
    the capture names a granule.
 2. Run `repo.diff(from_tag="pre-radar-drop-patch-<zone>-<year>", to_snapshot_id=<the patch
-   commit>)`. Under `/<zone>/<year>/` it must list only `s1_asc` and `s1_desc` chunks of the
+   commit>)`. Under `/<group>/<year>/` it must list only `s1_asc` and `s1_desc` chunks of the
    captured tiles. Other zone-years' commits that landed in between also appear in the diff, under
    their own paths.
 3. Read one patched tile at the tag and at `main`. Every pixel that differs must have been 0 and
@@ -144,9 +146,9 @@ time: the capture is held compressed and each tile's index arrays are decoded on
 script reaches that tile, so a host with 8 GiB is enough.
 
 Time scales with the number of captured tile-orbits, which only the capture's manifest will show.
-It is not yet measured. A tile-orbit costs one object read, decoding, re-encoding and one write,
-which should take seconds. At that rate, a zone-year with a thousand affected tile-orbits would
-take under an hour. The dev rehearsal below measures the real figure.
+A tile-orbit costs one object read, decoding, re-encoding and one write. In the dev rehearsal, a
+cell with one affected tile-orbit took 36 s as a whole task, start-up included, so most of that
+is fixed cost. A zone-year with a thousand affected tile-orbits should take well under an hour.
 
 ## Zone-years with no capture
 
@@ -157,19 +159,42 @@ the script fails when it reads the capture, and changes nothing. List these zone
 `docs/ingest/provenance.md`: there, a radar 0 at a dropped date stays 0, so the record
 under-reports rejected radar, as it did before this patch.
 
-## Dev rehearsal (optional; not yet run)
+## Dev rehearsal, 2026-12-09
 
-The rehearsal is cheap and touches only `global-tessera-dev`:
+The patch was rehearsed on `global-tessera-dev` against an independent oracle: the same cell
+filled with #294's code. It passed.
 
-1. Choose a dev zone-year whose provenance was published from mosaics that still exist. One way to
-   get one is to fill a small `prov-test`-style mask over water, such as a coastal shard, with code
-   from before #294.
-2. Run the capture over it, writing to a scratch prefix.
-3. Dry-run the patch and check the counts against strips found by hand.
-4. Apply it, verify as above, roll it back, check the planes against the tag, and apply it again.
-5. Re-fill the same cell with #294's code into a second scratch registry, and compare its planes
-   with the patched ones. They must be equal. This is the independent check that the patch writes
-   exactly what #294 would have written.
+**Setup.** A land mask of three 0.1° cells lit two tiles of utm37n for 2020: `chunk_224_10`, open
+Black Sea, and `chunk_377_2`, in Sudan. These are the two tiles #292 found flooring heavily in
+production. Each arm ran `run-global-campaign` from its own yield-embeddings dev branch:
 
-The rehearsal takes one small fill, a few minutes of capture, and seconds of patching. Ask before
-running it.
+- **Arm A**, the code before #294 (tessera-embeddings `main` at `8d3a749`), from
+  `dev/global-tessera-prov-main`. It ingested the mosaics, kept them, and filled the cell, run
+  `v2-utm37n-2020-d7fcc4ca`, in 56 minutes.
+- **Arm B**, the same code plus #294 (`4c0b9df`), from `dev/global-tessera-prov294`. It filled the
+  same tiles from arm A's mosaics, without ingesting, run `v2-utm37n-2020-365d2e97`, in 24 minutes.
+
+Each arm had its own store and registry. Everything lived under `_prov-patch-rehearsal/` and has
+since been deleted.
+
+**Result.** Every step ran in-region, as a Fargate task on arm A's flow runner.
+
+| step | result |
+|---|---|
+| capture (`chore/radar-dropped-capture`'s `capture.py`, its two bucket constants pointed at dev) | about 1 min an orbit; descending 680 tile-slots checked and 10 records, ascending 484 and 2 |
+| compare before the patch | 3,637,248 values differ, all in `chunk_224_10`, descending, slot 126 (30 August), every one 0 in A and negative in B. That date's `shard_dates` row lists granules `[2, 4]` in A and `[0, 2, 4]` in B. Optical, ascending and the Sudan tile are identical |
+| dry run | 3,637,248 values would change, on that tile, orbit and slot |
+| apply | one commit; 36 s for the task, start-up included |
+| compare | **equal**: every plane of all three sensors, and every `shard_dates` row |
+| re-run | 0 values changed |
+| rollback, then compare | 3,637,248 values restored; the difference from B is back exactly as before, rows included |
+| apply again, then compare | equal |
+
+The rehearsal found one defect, which is fixed. A v2 half such as `utm37n` publishes into its
+column's registry group, `utm37`. The patch now takes the cell's fill zone, which names the
+capture, and reads the registry group from the zone grid.
+
+**Cost.** The two GPU clusters, each an m5.2xlarge head and g6e.xlarge workers, cost about $0.68
+for arm A and $0.58 for arm B at list prices. The ingest's Fargate workers were not measured,
+because ECS had stopped listing those tasks by the time this was written. The capture, patch and
+comparison tasks ran for a minute or less each.

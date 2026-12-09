@@ -24,7 +24,7 @@ decision is read from the store, not remembered. Dry run unless ``--apply``. Run
 root, in us-west-2::
 
     uv run python scripts/maintenance/patch_provenance_dropped_radar.py --registry s3://... --capture s3://... \
-        --cells 37N/2020 48N/2020 [--apply | --rollback --apply]
+        --cells utm37n/2020 utm48n/2020 [--apply | --rollback --apply]
 """
 
 from __future__ import annotations
@@ -272,7 +272,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--registry", required=True)
     parser.add_argument("--capture", required=True, help="the capture's root, holding <zone>/<year>/")
-    parser.add_argument("--cells", nargs="+", required=True, help="zone/year, e.g. 37N/2020")
+    parser.add_argument(
+        "--cells", nargs="+", required=True, help="fill zone/year as the capture names it, e.g. utm37n/2020"
+    )
     parser.add_argument("--region", default="us-west-2")
     parser.add_argument("--apply", action="store_true", help="write; without it this is a dry run")
     parser.add_argument("--rollback", action="store_true", help="restore the values tagged before the patch")
