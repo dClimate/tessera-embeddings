@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import dask.array as da
@@ -25,6 +26,7 @@ import xarray as xr
 import zarr
 from affine import Affine
 from odc.geo.geobox import GeoBox
+from tenacity import wait_none
 
 from tessera_embeddings.config.inference import ZoneLayout
 from tessera_embeddings.config.ingest import PROVENANCE_VERSION, SOURCE_INDEX_VAR
@@ -197,8 +199,10 @@ def _stage(
     return embedded, [refused.label]
 
 
-def _publish(tmp_path: Path, pins: dict[str, str], embedded: list[str], refused: list[str], **run) -> dict | None:
-    """Publish one run's record; ``run`` overrides the fill's ``run_id`` or ``mode``."""
+def _publish(
+    tmp_path: Path, pins: dict[str, str], embedded: list[str], refused: list[str], publish: dict | None = None, **run
+) -> dict | None:
+    """Publish one run's record; ``run`` overrides the fill's ``run_id`` or ``mode``, ``publish`` the call's options."""
     run = {"run_id": RUN, "mode": "fill"} | run
     return publish_provenance(
         ProvenanceRun(
@@ -212,7 +216,8 @@ def _publish(tmp_path: Path, pins: dict[str, str], embedded: list[str], refused:
             grid_shape=(SIZE, SIZE),
             shard_px=SHARD,
             **run,
-        )
+        ),
+        **(publish or {}),
     )
 
 
@@ -308,6 +313,37 @@ def test_every_file_written_after_the_shard_copy_asks_for_credentials_again(tmp_
     pins = _mosaics(tmp_path / "mosaics")
     _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins))
     assert "credentials" in events[len(events) - events[::-1].index("copy") :], "shard_dates reused an old token"
+
+
+def test_a_transient_failure_is_retried_for_its_shard_alone(published, monkeypatch) -> None:
+    tmp_path, pins, _ = published
+    before, copies = _shard_dates(tmp_path), []
+    real_copy, real_retrying = provenance_publish._copy_shard, provenance_publish.store_write_retrying
+    monkeypatch.setattr(
+        provenance_publish, "store_write_retrying", lambda log: real_retrying(log).copy(wait=wait_none())
+    )
+
+    def flaky(copy, label, *staged):
+        copies.append(label)
+        if copies.count(label) == 1 and label == "chunk_0_0":
+            raise OSError("a transient read failure")
+        return real_copy(copy, label, *staged)
+
+    monkeypatch.setattr(provenance_publish, "_copy_shard", flaky)
+    _publish(tmp_path, pins, ["chunk_0_0", "chunk_0_1", "chunk_1_0"], ["chunk_1_1"], publish={"copy_workers": 2})
+    assert sorted(copies) == ["chunk_0_0", "chunk_0_0", "chunk_0_1", "chunk_1_0", "chunk_1_1"]
+    assert _shard_dates(tmp_path).equals(before)
+
+
+def test_a_stopped_copy_copies_no_further_shard_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    embedded, refused = _stage(tmp_path / "staging", pins)
+    stop, copies = threading.Event(), []
+    stop.set()
+    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: copies.append(a[1]) or [])
+    with pytest.raises(provenance_publish.ProvenanceCopyStoppedError):
+        _publish(tmp_path, pins, embedded, refused, publish={"stop": stop})
+    assert copies == []
 
 
 def test_publishing_again_rewrites_the_same_record(published) -> None:

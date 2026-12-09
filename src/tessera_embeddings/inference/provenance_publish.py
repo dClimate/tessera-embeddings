@@ -26,6 +26,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 from fsspec import AbstractFileSystem
+from tenacity import Retrying, retry_if_not_exception_type
 
 from tessera_embeddings.config.ingest import FUSED, GRANULES_ARRAY, SKIPPED_DAYS_ARRAY, SKIPPED_GRANULES_ARRAY
 from tessera_embeddings.config.store_layout import SENSORS
@@ -67,9 +69,11 @@ from tessera_embeddings.storage.provenance import (
 from tessera_embeddings.storage.shard_writer import commit_with_rebase
 from tessera_embeddings.storage.time_axis import TIME_ENCODING
 from tessera_embeddings.storage.zarr_store import (
+    CONCURRENT_WRITER_ERRORS,
     open_or_create_repo,
     open_store_as_zarr_group,
     plain_zarr_storage_options,
+    store_write_retrying,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,7 +84,8 @@ _STORES = {"reflectance": "s2", "sar_ascending": "s1_asc", "sar_descending": "s1
 #: Staged dates read and checked per batch when moving a shard's planes into the run's group.
 _COPY_BATCH = 16
 
-#: Shards copied at once. The writes go to one session, which takes concurrent chunk writes.
+#: Shards copied at once when the caller does not say. The writes go to one session, which takes
+#: concurrent chunk writes. Each copy is CPU-bound, so a caller on a larger host passes more.
 _COPY_WORKERS = 8
 
 _Creds = Callable[[], icechunk.S3StaticCredentials] | None
@@ -88,6 +93,17 @@ _Creds = Callable[[], icechunk.S3StaticCredentials] | None
 
 class ProvenanceCheckError(RuntimeError):
     """The record disagrees with itself or with the mosaics; the zone-year must not be tagged."""
+
+
+class ProvenanceCopyStoppedError(RuntimeError):
+    """The caller asked the copy to stop, because the write it runs beside has already failed."""
+
+
+def provenance_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Logger]) -> Retrying:
+    """The store-write retry policy, minus what a retry would only repeat: a failed check, a stop."""
+    return store_write_retrying(log).copy(
+        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyStoppedError))
+    )
 
 
 @dataclass(frozen=True)
@@ -137,12 +153,20 @@ def publish_provenance(
     run: ProvenanceRun,
     access: ProvenanceAccess | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] = logger,
+    *,
+    copy_workers: int = _COPY_WORKERS,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Publish ``run``'s record; ``None`` when its mosaics carry none.
+
+    ``copy_workers`` threads open the staged shards and copy their planes, each shard's copy retried
+    on its own so a transient error costs one shard, not the whole copy. Setting ``stop`` makes
+    every shard not yet started raise :class:`ProvenanceCopyStoppedError` instead.
 
     Raises:
         ProvenanceCheckError: the record fails a publication check, or the mosaics disagree about whether
             they carry one.
+        ProvenanceCopyStoppedError: ``stop`` was set before the copy finished.
     """
     access = access or ProvenanceAccess()
     zone, year, run_id, registry_root = run.zone, run.year, run.run_id, run.registry_root
@@ -164,7 +188,7 @@ def publish_provenance(
         fs.makedirs(uri.rsplit("/", 1)[0], exist_ok=True)
         return fs.open(uri, "wb")
 
-    shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused)
+    shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused, copy_workers)
     unrecorded = sorted(label for label, staged in shards.items() if staged is None)
     if missing := sorted(set(unrecorded) & set(run.embedded)):
         raise ProvenanceCheckError(f"{zone}/{year} run {run_id}: embedded shard(s) staged no provenance: {missing}")
@@ -238,10 +262,16 @@ def publish_provenance(
     target = _Copy(run, run_group, axes, counts, pins)
 
     def _copy(label: str) -> list[dict[str, Any]]:
-        staged = shards[label]
-        return [] if staged is None else _copy_shard(target, label, *staged)
+        if (staged := shards[label]) is None:
+            return []
+        for attempt in provenance_retrying(log):
+            with attempt:
+                if stop is not None and stop.is_set():
+                    raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before {label}")
+                return _copy_shard(target, label, *staged)
+        raise AssertionError("unreachable: the retry policy re-raises its last failure")
 
-    with ThreadPoolExecutor(max_workers=_COPY_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=copy_workers) as pool:
         rows = [row for shard_rows in pool.map(_copy, sorted(shards)) for row in shard_rows]
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")
 
@@ -364,7 +394,7 @@ def _json_list(raw: str) -> list[Any]:
 
 
 def _staged_shards(
-    staging_base: str, run_id: str, embedded: Sequence[str], refused: Sequence[str]
+    staging_base: str, run_id: str, embedded: Sequence[str], refused: Sequence[str], workers: int
 ) -> dict[str, tuple[zarr.Group, int] | None]:
     """Each shard's staged tile and embedded-pixel count, or ``None`` where it staged no record.
 
@@ -384,9 +414,10 @@ def _staged_shards(
         coverage = group.attrs.get("coverage")
         return group, int(cast(int, coverage.get("embedded_px", 0))) if isinstance(coverage, dict) else 0
 
-    return {label: _one(label, ".zarr") for label in embedded} | {
-        label: _one(label, _COVERAGE_SUFFIX) for label in refused
-    }
+    # Opened on ``workers`` threads: one at a time, opening a dense zone-year was a long serial phase of its own.
+    wanted = [(label, ".zarr") for label in embedded] + [(label, _COVERAGE_SUFFIX) for label in refused]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(zip((label for label, _ in wanted), pool.map(lambda w: _one(*w), wanted), strict=True))
 
 
 def _copy_shard(copy: _Copy, label: str, group: zarr.Group, embedded_px: int) -> list[dict[str, Any]]:
