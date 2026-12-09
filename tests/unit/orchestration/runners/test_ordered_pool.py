@@ -87,3 +87,15 @@ def test_submit_after_close_raises() -> None:
     pool.close()
     with pytest.raises(RuntimeError, match="closed"):
         pool.submit(lambda: None)
+
+
+def test_workers_are_not_daemon_threads() -> None:
+    """Exit must wait for a running item. Admitted here by the (daemon) poll thread, whose flag a
+    worker would otherwise inherit.
+    """
+    width = [0]
+    pool = OrderedPool(lambda: width[0], poll_s=0.01)
+    fut = pool.submit(lambda: threading.current_thread().daemon)
+    width[0] = 1
+    assert fut.result(timeout=5.0) is False
+    pool.close()

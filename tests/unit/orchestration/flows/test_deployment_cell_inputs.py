@@ -435,6 +435,13 @@ def _settled(exc: BaseException | None):
     return fut
 
 
+def _admitted() -> Future:
+    """A ``Future`` the pool has admitted and that is still running (a queued one is pending)."""
+    fut: Future = Future()
+    fut.set_running_or_notify_cancel()
+    return fut
+
+
 def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
     """A fast failure must not be mistaken for a mosaic and boot a GPU fleet.
 
@@ -445,7 +452,7 @@ def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
     """
     adapter = _adapter()
     try:
-        pending: Future = Future()
+        pending = _admitted()
         adapter._futures = {("01N", 2024): _settled(RuntimeError("bad credentials")), ("02N", 2024): pending}
         threading.Timer(0.05, lambda: pending.set_result(None)).start()
 
@@ -540,7 +547,7 @@ def test_the_priming_abort_quorum_is_the_first_wave():
 
     # (b) a second-wave failure must NOT complete the quorum while 02N can still land.
     adapter = _adapter(width=lambda: 2)
-    slow_but_good: Future = Future()
+    slow_but_good = _admitted()
     try:
         adapter._futures = {
             ("01N", 2024): _settled(RuntimeError("fast failure, first wave")),
@@ -555,37 +562,62 @@ def test_the_priming_abort_quorum_is_the_first_wave():
         adapter.shutdown()
 
 
-def test_the_priming_abort_quorum_follows_the_live_width():
-    """The first wave is the cells the pool starts, which is the LIVE width, grown as it rises.
+def test_the_priming_abort_quorum_is_what_the_pool_admitted_not_a_width():
+    """The width moves both ways during priming; the quorum must follow what actually STARTED.
 
-    (a) at width 1 the head alone is the wave, so its failure aborts with a sibling still queued;
-    (b) a width raised during the wait must grow the wave, or the head failing alone aborts the
-    fill — and shutdown then cancels siblings that were healthy and running.
+    Two width-derived quorums each aborted a fill on its head cell while admitted siblings were
+    still running — and shutdown then cancelled those healthy ingests.
     """
-    head, sibling = ("01N", 2024), ("02N", 2024)
-    adapter = _adapter(width=lambda: 1)
-    try:
-        adapter._futures = {head: _settled(RuntimeError("bad")), sibling: Future()}
-        with pytest.raises(RuntimeError, match="none landing"):
-            adapter.wait_first([head, sibling], timeout=2.0)
-    finally:
-        adapter.shutdown()
+    head, second, third = ("01N", 2024), ("02N", 2024), ("03N", 2024)
 
-    width = [1]
-    adapter = _adapter(width=lambda: width[0])
-    head_fut, sibling_fut = Future(), Future()
+    def wait(futures: dict, timeline) -> tuple | None:
+        width = [len(futures)]
+        adapter = _adapter(width=lambda: width[0])
+        adapter._futures = futures
+        threading.Timer(0.05, timeline, args=(width,)).start()
+        try:
+            return adapter.wait_first(list(futures), timeout=5.0)
+        finally:
+            adapter.shutdown()
 
-    def raise_the_limit_then_fail_the_head():
-        width[0] = 2
-        head_fut.set_exception(RuntimeError("head failed"))
-        threading.Timer(0.2, lambda: sibling_fut.set_result(None)).start()
+    # A head failure with only queued siblings is a whole admitted wave failing: abort.
+    with pytest.raises(RuntimeError, match="none landing"):
+        wait({head: _settled(RuntimeError("bad")), second: Future()}, lambda w: None)
 
-    try:
-        adapter._futures = {head: head_fut, sibling: sibling_fut}
-        threading.Timer(0.1, raise_the_limit_then_fail_the_head).start()
-        assert adapter.wait_first([head, sibling], timeout=5.0) == sibling
-    finally:
-        adapter.shutdown()
+    # LOWERED mid-priming (or zeroed to pause) with three running: the head failing alone is
+    # not a wave failing.
+    futs = {head: _admitted(), second: _admitted(), third: _admitted()}
+
+    def lower_then_fail_the_head(width):
+        width[0] = 1
+        futs[head].set_exception(RuntimeError("head failed"))
+        threading.Timer(0.2, lambda: futs[third].set_result(None)).start()
+
+    assert wait(futs, lower_then_fail_the_head) == third
+
+    # RAISED after a first failure: the cell it admits joins the wave, so the remaining
+    # original failing does not abort while it runs.
+    futs = {head: _admitted(), second: _admitted(), third: Future()}
+
+    def fail_raise_fail(width):
+        futs[head].set_exception(RuntimeError("head failed"))
+        width[0] = 3
+        futs[third].set_running_or_notify_cancel()  # the pool admitting it
+        time.sleep(0.05)
+        futs[second].set_exception(RuntimeError("second failed"))
+        threading.Timer(0.2, lambda: futs[third].set_result(None)).start()
+
+    assert wait(futs, fail_raise_fail) == third
+
+    # RAISED before anything settles: the admitted sibling is in the wave.
+    futs = {head: _admitted(), second: Future()}
+
+    def raise_then_fail_the_head(width):
+        futs[second].set_running_or_notify_cancel()
+        futs[head].set_exception(RuntimeError("head failed"))
+        threading.Timer(0.2, lambda: futs[second].set_result(None)).start()
+
+    assert wait(futs, raise_then_fail_the_head) == second
 
 
 def test_shutdown_cancels_the_ingests_still_queued_in_the_pool():
@@ -662,7 +694,7 @@ def test_the_all_failed_report_names_cells_that_failed_in_earlier_waits():
     """
     adapter = _adapter()
     try:
-        late: Future = Future()
+        late = _admitted()
         adapter._futures = {
             ("01N", 2024): _settled(RuntimeError("bad credentials")),  # settles in wait #1
             ("02N", 2024): late,  # settles in wait #2

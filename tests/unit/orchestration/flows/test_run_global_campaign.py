@@ -619,10 +619,9 @@ def test_chained_fill_dispatches_one_run_per_year(wired):
 
 
 class TestIngestBoundAcrossClusters:
-    """A cluster's ingest concurrency is ``1 + look_ahead``, because ``look_ahead``
-    counts the cells kept in flight BEYOND the current one — that is the contract
-    ``fill_zones_sequential`` states and sizes its driver by (``max_parallel=1 +
-    look_ahead``). So the fleet-wide figure is ``(1 + look_ahead) * clusters``.
+    """A cluster's ingest width before its first limit reading is ``1 + look_ahead``, because
+    ``look_ahead`` counts the cells kept in flight BEYOND the current one; after it, the fill runs
+    its slot's exact share of the live limit.
 
     These assert the WIDTH rather than the raw parameter: pinning the parameter is
     what let the two ends of this contract disagree, with the campaign handing over a
@@ -656,15 +655,15 @@ class TestIngestBoundAcrossClusters:
         ("ingest_cap", "width"),
         [
             (8, 2),
-            # Flooring would hand a cluster less ingest width than was asked for, with nothing in
-            # the logs saying so. The global gate is the hard ceiling, so rounding up overshoots
-            # the intent and never the actual cap.
-            (6, 2),
+            # Rounded DOWN: this is only the width before a fill's first limit reading, and a fill
+            # whose read fails must not run more than its smallest exact share (the remainder is
+            # dealt live, by slot).
+            (6, 1),
             # A cluster with a window of zero could never start a zone, so the floor is one per
             # cluster however low the cap is set; the gate still holds the fleet to the cap.
             (1, 1),
         ],
-        ids=["exact-division", "remainder-rounds-up", "floor-of-one"],
+        ids=["exact-division", "remainder-rounds-down", "floor-of-one"],
     )
     def test_four_clusters_get_the_width_the_cap_divides_to(self, wired, monkeypatch, ingest_cap, width):
         assert self._look_ahead(wired, monkeypatch, zones=4, clusters=4, ingest_cap=ingest_cap) == width

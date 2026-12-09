@@ -343,7 +343,7 @@ def fair_share_width(
     :func:`pause_signal` fails open: a read must not stop work.
     """
     reader = read_limit if read_limit is not None else _read_limit_via_prefect
-    state: dict[str, Any] = {"width": initial, "checked_at": None}
+    state: dict[str, Any] = {"width": initial, "checked_at": None, "limit": None}
     lock = threading.Lock()
 
     def width() -> int:
@@ -360,17 +360,27 @@ def fair_share_width(
             return int(state["width"])
         if reading is None:
             return int(state["width"])
+        limit = reading[0]
         with lock:
-            old = int(state["width"])
-            new = max(1, reading[0] // share_of + (slot < reading[0] % share_of))
-            state["width"] = new
+            old, old_limit = int(state["width"]), state["limit"]
+            new = max(1, limit // share_of + (slot < limit % share_of))
+            state["width"], state["limit"] = new, limit
+        if log is not None and limit != old_limit and 0 < limit < share_of:
+            log.warning(
+                "Ingest gate %r at %d is below one cell per fill (%d fills): every fill still runs one "
+                "and the gate shares them without fairness. Set it to 0 to pause, otherwise to at least %d.",
+                name,
+                limit,
+                share_of,
+                share_of,
+            )
         if new != old and log is not None:
             log.info(
                 "Ingest width %d -> %d: gate %r at %d, shared by %d fill(s) (this is slot %d)",
                 old,
                 new,
                 name,
-                reading[0],
+                limit,
                 share_of,
                 slot,
             )

@@ -1365,23 +1365,22 @@ async def run_global_campaign(
                 # as `ingest_share_of` / `ingest_share_slot` (see `_fleet_gate.fair_share_width`),
                 # so the shares sum to the limit and an operator moving it moves every fill.
                 # `look_ahead` is only the width before a fill's first reading (and the width of
-                # a fill run without a share), so it is the cap over the clusters rounded up.
+                # a fill run without a share), so it is the cap over the clusters rounded DOWN:
+                # a fill whose first read fails must not run more than its smallest share.
                 #
                 # MINUS ONE, because `look_ahead` counts cells BEYOND the current one — the
                 # fill runs `1 + look_ahead` ingests. Floored at 0 so a one-cell-at-a-time
                 # cluster can still start its current cell.
-                share = -(-max_parallel_ingest // len(clusters)) if clusters else 1
-                look_ahead = max(0, share - 1)
+                look_ahead = max(0, max_parallel_ingest // len(clusters) - 1) if clusters else 0
                 if ingest:
                     log.info(
-                        "chained-clusters: %d cluster(s) x %d zone(s) at a time = %d simultaneous ingest(s), "
-                        "hard-capped fleet-wide at max_parallel_ingest=%d by %r; each fill follows that "
-                        "limit's live value from here",
+                        "chained-clusters: %d cluster(s) share %d simultaneous ingest(s) (max_parallel_ingest, "
+                        "gate %r), %d or %d each; every fill follows the gate's live value from here",
                         len(clusters),
-                        1 + look_ahead,
-                        (1 + look_ahead) * len(clusters),
                         max_parallel_ingest,
                         ingest_limit_name,
+                        max_parallel_ingest // max(1, len(clusters)),
+                        -(-max_parallel_ingest // max(1, len(clusters))),
                     )
 
                 # `status` is re-read between retry rounds, so it is bound as a default rather

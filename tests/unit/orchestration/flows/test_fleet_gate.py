@@ -379,6 +379,8 @@ def test_the_width_follows_the_live_limit_up_and_down(monkeypatch, caplog) -> No
     assert seen == [2, 4, 4, 1, 1]
     assert "Ingest width 2 -> 4: gate 'g' at 30, shared by 8 fill(s) (this is slot 0)" in caplog.text
     assert caplog.text.count("Ingest width") == 2, "a change is logged once; an unchanged width is not"
+    # 4 over 8 fills is the oversubscribed band (0 is the pause, and is not): warned once.
+    assert caplog.text.count("below one cell per fill") == 1
 
 
 def _api_down(name: str):

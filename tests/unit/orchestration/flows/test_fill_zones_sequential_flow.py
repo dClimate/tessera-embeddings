@@ -768,7 +768,7 @@ def test_the_ingest_adapter_can_run_every_cell_the_flow_primes(wired):
     """
     _run(zones=["01N", "02N", "03N"], look_ahead=2)
     inputs = wired["seq_kwargs"]["inputs"]
-    assert inputs._width() == 3
+    assert inputs._pool._width() == 3
     assert wired["seq_kwargs"]["look_ahead"] == 2
 
 
@@ -797,7 +797,7 @@ def test_a_gated_fill_ingests_its_share_of_the_live_limit(wired, monkeypatch, sh
     monkeypatch.setattr(_fleet_gate, "_read_limit_via_prefect", reader)
     monkeypatch.setattr(mod, "FleetGate", lambda *a, **k: nullcontext())
     _run(zones=["01N", "02N", "03N"], look_ahead=1, ingest_limit_name="g", **share)
-    assert wired["seq_kwargs"]["inputs"]._width() == width
+    assert wired["seq_kwargs"]["inputs"]._pool._width() == width
 
 
 def test_a_share_slot_outside_the_share_is_rejected(wired):

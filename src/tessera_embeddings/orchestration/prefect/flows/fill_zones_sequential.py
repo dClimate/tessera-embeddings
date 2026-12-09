@@ -181,9 +181,6 @@ class _DeploymentCellInputs:
         # by tag, since the in-process shutdown() never runs when Prefect kills the flow
         # process. Mirrors the Ray terminate-instances-by-tag pattern.
         self._child_tag = child_tag
-        # Kept, not just handed to the pool: it also sizes the failure quorum ``wait_first``
-        # aborts on — see there for why that must not be the whole list.
-        self._width = width
         self._pool = OrderedPool(width, name="cell-ingest")
         self._futures: dict[tuple[str, int], Future[None]] = {}
         self._lock = threading.Lock()
@@ -338,21 +335,22 @@ class _DeploymentCellInputs:
         mosaic that does not exist. Whichever sibling lands first is real, and the failure
         still surfaces when the runner reaches that cell.
 
-        Once every cell of the FIRST WAVE — the first ``width()`` of ``cells``, the ones
-        the pool starts, widening if the width rises during the wait — has failed, this
-        RAISES rather than blocking on the rest or nominating one of the failures: reporting
+        Once every cell the pool has ADMITTED has failed — none is still running — this
+        RAISES rather than blocking on the queued rest or nominating one of the failures: reporting
         a failed cell as landed sends the caller straight into ``ray up``, five to ten
         minutes of billed GPU bringup for a mosaic that does not exist. Nothing is lost —
         the underlying ingest error is chained as the cause, and the priming this call
         belongs to runs inside the flow's shutdown guard, so the started children are still
         cancelled on the way out.
 
-        The quorum is that named wave, NOT the whole list (which would hold a systematic
-        failure through wave after wave before surfacing it) and NOT a running failure count.
-        The count is the subtler trap: the executor starts a queued cell as soon as a worker
-        frees, so fast failures accumulate across waves while a slow first-wave cell is still
-        running and about to succeed — aborting there cancels the very ingest that was going
-        to land.
+        The quorum is what the pool actually admitted, read from the futures themselves (an
+        admitted cell's future is running or settled; a queued one is pending). It is NOT a
+        width reading — the width moves both ways during priming, and either direction moved
+        a width-derived wave the wrong way — and NOT a running failure count, which aborts
+        while a slow admitted cell is still running and about to land. The pool admits a
+        successor as each failure frees its slot, and a successor is admitted like any other
+        cell, so a systematic failure can take more than one wave to surface, never more
+        than the list.
 
         ``None`` therefore means one thing only: the wait timed out (or no cell of ``cells``
         was ever started).
@@ -362,11 +360,6 @@ class _DeploymentCellInputs:
             return None
         deadline = None if timeout is None else time.monotonic() + timeout
         pending = set(futs)
-        # The abort quorum is the fully-failed FIRST WAVE — the cells the pool starts first, so
-        # "all failed" cannot be true while any might still succeed. See the docstring for why
-        # neither the whole list nor a running failure total works.
-        ordered = [self._futures[c] for c in cells if c in self._futures]
-        first_wave: set[Future[None]] = set()
         failed: set[Future[None]] = set()
         while pending:
             budget = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -382,12 +375,9 @@ class _DeploymentCellInputs:
                 except CancelledError:
                     pass
                 failed.add(fut)
-            # Re-read after every settlement and only ever GROWN: the pool admits in this order,
-            # so a prefix is started before what follows it, and a width raised mid-wait must not
-            # leave the quorum at the narrower wave — that aborts on the head cell while siblings
-            # still run.
-            first_wave.update(ordered[: max(1, self._width())])
-            if first_wave <= failed:
+            # No admitted cell still running = every admitted cell failed (a landing returned
+            # above). See the docstring for why this, and not a width, is the quorum.
+            if not any(f.running() for f in futs):
                 # EVERY failure, not this iteration's `done`: the loop drains `pending` over
                 # several waits, so `done` holds only whatever settled last, and reporting that
                 # makes a whole pool's failure read as one cell — hiding the extent and, when
