@@ -232,7 +232,9 @@ update tessera-global-ingests --limit N` widens or narrows the whole fleet
 mid-campaign, until the next campaign start rewrites it. A raise takes effect
 within about a minute (a 30 s cached reading behind a 30 s poll); a lowering takes
 effect as running cells finish, since nothing running is interrupted. 0 still
-pauses ingest: each fill keeps one cell at the gate, which holds and says so.
+pauses ingest: each fill keeps one cell at the gate, which holds and says so. That
+floor of one cell per fill also means a limit below the cluster count (but above 0)
+is shared unfairly by the gate, so keep it at or above the cluster count.
 
 The share divides by the clusters DISPATCHED in the round, not those still
 ingesting, so as fills finish their ingests the fleet runs below the limit; raise

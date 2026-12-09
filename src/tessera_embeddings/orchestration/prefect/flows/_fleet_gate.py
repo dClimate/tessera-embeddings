@@ -336,8 +336,11 @@ def fair_share_width(
     so the limit is the one concurrency control and an operator can move it either way mid-campaign.
 
     Floored at 1: at limit 0 one cell still reaches the :class:`FleetGate`, which HOLDS and says so,
-    keeping the pause lever and its log line. A failed read or an absent gate keeps the last width
-    (``initial`` before any reading), as :func:`pause_signal` fails open: a read must not stop work.
+    keeping the pause lever and its log line. The same floor means a limit between 1 and
+    ``share_of - 1`` is oversubscribed — every fill runs one cell and the gate decides the order,
+    without fairness — so keep the limit at or above the fill count except to pause. A failed read
+    or an absent gate keeps the last width (``initial`` before any reading), as
+    :func:`pause_signal` fails open: a read must not stop work.
     """
     reader = read_limit if read_limit is not None else _read_limit_via_prefect
     state: dict[str, Any] = {"width": initial, "checked_at": None}
