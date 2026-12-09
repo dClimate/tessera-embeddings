@@ -38,6 +38,17 @@ the state was not what the evidence was gathered against, and be able to undo it
 | `rebuild_registry_measurements.py` | Repairs the registry's `master/`, which every fill otherwise keeps current itself. `repair` rebuilds cells (all, or `--zones`) from their run files, their existing master rows and a fresh re-derivation, from the store's observation-count arrays, of every row their fills left null, writing each cell conditionally through the fill's own `merge_cell`; a cell whose re-derivation or store check is blocked is left untouched. It visits every cell with a run file, a master file or a tagged shard commit, so a master file whose last run file was deleted is emptied. `gate` re-checks the identity the re-derivation rests on over every measured row, then reproduces measured rows from the store, and `repair` self-checks each cell the same way. `verify` audits `master/` cell by cell against `runs/`, and `runs/` against the store's record of who wrote each year, including a shard commit whose cell has no run file at all (`--runs-only` skips the store; `--zones` narrows it). `runs/` is never touched. Dry run unless `--write`; `--anonymous` plus a local `--registry` rehearses everything without credentials. It repaired v1.1's 1,519,045 unmeasured rows (47%), in 3.4 h and about $7 on one 32-vCPU host in us-west-2. See [registry-master.md](../context_docs/storage/registry-master.md) and [registry-backfill.md](../context_docs/storage/registry-backfill.md). |
 | `rename_registry_parts_to_runs.py` | Moves a registry written before [ADR 036](../context_docs/decisions/036-the-registry-folder-is-runs.md) from `parts/` to `runs/`, the folder the code reads and writes, leaving `master/` and `provenance/` alone. It copies server-side on S3 and checks every copy against its source (size, then ETag, otherwise the bytes) before deleting a single source; a destination that already exists and differs is refused by name before anything is written, a rerun after a crash finishes the move, and a registry already moved says so. The registry has no lock, so no fill or update may run against it meanwhile. The published registry is written through `PUBLISHED_STORE_WRITER_ROLE_ARN`, as a fill writes it. Dry run unless `--apply`; `--rollback` moves it back. It prints the `verify` to run next. |
 
+## `radar_dropped_capture/` — kept-for-reference instrument, one campaign
+
+Captured, from the v2 campaign's radar mosaics before their deletion, what is needed to repair
+radar provenance staged before PR #294: the source index of every radar date the loader dropped
+from a strip. `capture.py` reads one mosaic read-only and writes to
+`s3://global-tessera-embeddings/_radar-dropped-capture/`. `verify.py` checks a capture against
+#294's loader on real tiles. `launch.sh` runs either one as a Fargate task. `poll_deferred.py`
+captures cells once their ingest completes. `manifest.py` writes the per-cell status. What was
+captured and how to use it is in
+[radar-dropped-dates-capture.md](../context_docs/storage/radar-dropped-dates-capture.md).
+
 ## `update/` — supported tooling for targeted updates
 
 Plans re-runs of chosen shards in zone-years the campaign has already filled
