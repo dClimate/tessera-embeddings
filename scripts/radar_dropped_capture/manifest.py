@@ -2,7 +2,8 @@
 
 Usage: manifest.py <out.csv> [zone/year ...]
 
-Status is ``done`` when every part file of the capture's partition is present, ``partial`` when some
+Status is ``done`` when every part file of the capture's partition is present and every indexed shard
+has its file (``incomplete`` when the shards fall short), ``partial`` when some part files
 are, ``pending`` when none are but the mosaic exists,
 ``pending: ingesting`` while its ingest runs, and ``mosaics gone`` when neither exists.
 Cells are those under the capture prefix plus those named, so a cell lost before capture is listed.

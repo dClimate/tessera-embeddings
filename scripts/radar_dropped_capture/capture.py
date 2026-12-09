@@ -28,6 +28,7 @@ completed, or an output prefix holding another snapshot's capture, is refused.
 import asyncio
 import json
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -139,12 +140,14 @@ def main(zone: str, year: str, orbit: str, part: int, nparts: int, out_root: str
     with fs.open(f"{out}/meta.json", "w") as f:
         json.dump(meta, f)
     done = set(fs.ls(out, detail=False)) if fs.exists(out) else set()
+    lock = threading.Lock()
     stats = dict(shards=0, skipped=0, checked=0, records=0, bytes=0)
 
     def run(key: tuple[int, int]) -> None:
         path = f"{out}/shard_{key[0]}_{key[1]}.npz"
         if path.removeprefix("s3://") in done:
-            stats["skipped"] += 1
+            with lock:
+                stats["skipped"] += 1
             return
         for attempt in range(6):  # S3 SlowDown under campaign load: back off rather than fail the part
             try:
@@ -157,10 +160,11 @@ def main(zone: str, year: str, orbit: str, part: int, nparts: int, out_root: str
                 time.sleep(2**attempt * 5)
         with fs.open(path, "wb") as f:
             np.savez(f, **res)
-        stats["shards"] += 1
-        stats["checked"] += len(res["checked"])
-        stats["records"] += len(res["slot"])
-        stats["bytes"] += res["si_blob"].nbytes
+        with lock:
+            stats["shards"] += 1
+            stats["checked"] += len(res["checked"])
+            stats["records"] += len(res["slot"])
+            stats["bytes"] += res["si_blob"].nbytes
         if stats["shards"] % 20 == 0:
             print(f"{stats} {time.time() - t0:.0f}s", flush=True)
 
