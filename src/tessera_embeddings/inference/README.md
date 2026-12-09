@@ -920,15 +920,40 @@ publishes the record before the cell's shards commit (`provenance_publish.py`,
 plan sampled, so the record describes what the model read.
 
 Publication opens the staged tiles, writes the granule tables, then copies each tile's planes into
-the run's group on a pool of threads, one sharded object per tile per sensor, retrying a tile on
-its own after a transient error. By default it finishes before the shard write starts. A caller that
-passes `provenance_copy_workers` to `assemble_zone_year` (the campaign's chained fill, on the large
-runner) runs the copy on that many threads beside the shard write instead: the write's forks
-finish, wait for the copy, and only then merge and commit, so a committed run still always has its
-record. If the write fails first, the copy is told to stop and is joined before the failure
-propagates; if the copy fails, nothing merges or commits. Either way staging and mosaics are kept
-for the retry, as for any failed assembly. Timings and the sizing are in
+the run's group, one sharded object per tile per sensor, on spawned processes that each write into a
+fork of one session (`run_forked`, as the shard write does), retrying a tile on its own after a
+transient error. By default it finishes before the shard write starts. A caller that passes
+`provenance_copy_workers` to `assemble_zone_year` (the campaign's chained fill, on the large runner)
+runs the copy on that many processes BESIDE the shard write instead: the write's forks finish, wait
+for the copy, and only then merge and commit, so a committed run still always has its record.
+
+- **The copy fails:** the write is told to end at its next progress check, nothing merges or
+  commits, and the copy's failure is the fill's.
+- **The write fails:** its failure is logged, the copy is told to stop at its next progress check
+  and is waited for, and the write's failure is the fill's; a copy failure behind it is logged.
+- **A catch-up fails while the write waits for the copy:** the wait ends at once, as the write's.
+
+Either way staging and mosaics are kept for the retry, as for any failed assembly. Timings and the
+sizing are in
 [`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
+
+In a chained fill (`sequential_fill.py`) a cell first waits its turn on the one trailing-assembly
+thread. The log lines from the end of its inference to its commit, through the caller's logger so
+they reach the orchestrator too unless noted, in order when the copy runs first. Beside the write,
+the write's lines start just after `Radar coverage …` and interleave with publication's:
+
+| Line | Means |
+|---|---|
+| `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` | a chained fill's cell finished inference; N counts the one assembling too |
+| `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it` | its turn came; N is the backlog behind it |
+| `Radar coverage <zone>-<year>: …` | the radar summary, just before publication starts |
+| `COMMIT …: provenance: create <group>/<year>` | the record's group exists (process log only) |
+| `Publishing provenance <group>/<year> run <id>: copying N shard(s) on K processes` | the copy starts |
+| `Provenance progress [<group>/<year>]: x/N shards written (p%), …` | every `PROGRESS_INTERVAL_S` while the copy runs |
+| `Assembling N staged tiles …`, `Assembly progress [<group>]: …` | the shard write: after the copy by default, beside it in a chained fill |
+| `Shards of <zone>-<year> written; waiting for its provenance copy before merging them` | beside the write only: the write is done and the copy is not |
+| `Provenance <group>/<year> run <id>: …` | the record is committed |
+| `COMMIT …: Run <id>: fill …`, `ASSEMBLY_SUMMARY: {…}` | the shards are committed (the COMMIT line in the process log only) |
 
 ### 2. Assembling the staged tiles into the store
 
