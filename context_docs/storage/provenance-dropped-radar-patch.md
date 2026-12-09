@@ -2,9 +2,14 @@
 
 A one-off correction to the `pixel_sources` planes that runs staged before
 [#294](https://github.com/dClimate/tessera-embeddings/pull/294) published. The tool is
-`scripts/maintenance/patch_provenance_dropped_radar.py`. Its input is the capture described in
-[radar-dropped-dates-capture.md](radar-dropped-dates-capture.md), which saves the mosaics' radar
-source index before the campaign deletes the mosaics.
+`scripts/maintenance/patch_provenance_dropped_radar.py`. Its input is a capture of the mosaics'
+radar source index, saved before the campaign deletes the mosaics. The capture's spec,
+`context_docs/storage/radar-dropped-dates-capture.md`, is being written on the branch
+`chore/radar-dropped-capture` and has not landed yet.
+
+**Not yet runnable.** The function that reads the capture, `read_capture`, waits on that spec, so
+the command line fails on every cell until it lands. Everything else (the rewrite rule, the commit,
+rollback, the `shard_dates` rows) is written and tested against a local store.
 
 ## What is wrong
 
@@ -130,7 +135,8 @@ For each captured tile and orbit, the script reads that run's plane shard once a
 A radar plane shard holds every slot of the year for one 2048 × 2048 tile: 0.07–4.6 MB compressed
 for each orbit ([provenance-dev-verification.md](provenance-dev-verification.md)). Decompressed,
 it is about 8 MiB per slot, so 0.5–1 GiB for a year of 60–120 slots. One tile is in memory at a
-time, so a host with 8 GiB is enough.
+time: the script loads each tile's captured index arrays only when it reaches that tile, so a host
+with 8 GiB is enough.
 
 Time scales with the number of captured tile-orbits, which only the capture's manifest will show.
 It is not yet measured. A tile-orbit costs one object read, decoding, re-encoding and one write,

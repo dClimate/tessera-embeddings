@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -66,8 +66,9 @@ class Capture:
     """One zone-year's capture: each orbit's mosaic snapshot, and the index per tile, sensor and slot."""
 
     snapshots: dict[str, str]
-    #: ``{(tile, sensor): {slot: uint16 index on the tile grid}}``, zero where the capture names nothing.
-    indices: dict[tuple[str, str], dict[int, np.ndarray]] = field(default_factory=dict)
+    #: ``{(tile, sensor): {slot: loader of the uint16 index on the tile grid}}``, zero where the capture
+    #: names nothing. Loaded one tile at a time, so a zone-year's capture never sits in memory whole.
+    indices: dict[tuple[str, str], dict[int, Callable[[], np.ndarray]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -82,8 +83,12 @@ class _Run:
 
 
 def read_capture(capture_root: str, zone: str, year: int) -> Capture:
-    """The capture of ``zone``/``year`` under ``capture_root``, in the layout its spec defines."""
-    raise NotImplementedError("conform to context_docs/storage/radar-dropped-dates-capture.md")
+    """The capture of ``zone``/``year`` under ``capture_root``, in the layout its spec defines.
+
+    Not written yet: it waits on the capture's spec, ``context_docs/storage/radar-dropped-dates-capture.md``
+    on the branch ``chore/radar-dropped-capture``, so the command line cannot run until that lands.
+    """
+    raise NotImplementedError("waits on the capture spec, context_docs/storage/radar-dropped-dates-capture.md")
 
 
 def _options(uri: str, region: str | None) -> dict | None:
@@ -171,9 +176,10 @@ def patch_cell(
         except FileNotFoundError:
             continue  # a run published after the tag: the patch never touched it
         rows_moved = False
-        for (tile, sensor), slots in sorted(capture.indices.items()):
+        for (tile, sensor), loaders in sorted(capture.indices.items()):
             if (tile, sensor) not in staged:
                 continue
+            slots = {slot: load() for slot, load in loaders.items()}
             arr = cast(zarr.Array, run.group[sensor])
             window = _window(tile, next(iter(slots.values())).shape, px)
             block = np.asarray(arr[(slice(None), *window)])

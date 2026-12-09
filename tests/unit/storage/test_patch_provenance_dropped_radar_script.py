@@ -92,7 +92,9 @@ def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
 
 
 def _capture(script: Any, index: int = 2) -> Any:
-    full = np.full((PX, PX), index, dtype=np.uint16)
+    def full() -> np.ndarray:
+        return np.full((PX, PX), index, dtype=np.uint16)
+
     return script.Capture(
         {"s1_asc": SNAP}, {("chunk_0_0", "s1_asc"): {0: full, 1: full}, ("chunk_0_1", "s1_asc"): {0: full}}
     )
