@@ -264,6 +264,7 @@ def _await_forks(
     *,
     unit: str = "partitions",
     label: str | None = None,
+    what: str = "Assembly",
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     slots: ctypes.Array[ctypes.c_long] | None = None,
     abort: threading.Event | None = None,
@@ -286,7 +287,7 @@ def _await_forks(
     another), so a fixed noun would misdescribe the work for all callers but one.
     ``label`` names WHAT is being assembled — the zone group for a global fill, the
     tile for a single-area one. Campaign logs interleave cells, so a progress line
-    that names no cell cannot be attributed to one.
+    that names no cell cannot be attributed to one. ``what`` names the work the line opens with.
     ``log`` is where the lines go: the module logger reaches only the process's own
     log stream, so a caller inside a flow passes its run logger to make the wait
     visible to the orchestrator as well.
@@ -332,7 +333,8 @@ def _await_forks(
                     want = sum(totals)
                     shards = f"{got}/{want} shards written ({100.0 * got / want:.0f}%), "
             logger.info(
-                "Assembly progress%s: %s%d/%d %s outstanding after %.0f min",
+                "%s progress%s: %s%d/%d %s outstanding after %.0f min",
+                what,
                 where,
                 shards,
                 len(pending),
@@ -446,9 +448,11 @@ def run_forked(
     fork_stall_timeout_s: float = FORK_STALL_TIMEOUT_S,
     unit: str = "partitions",
     label: str | None = None,
+    what: str = "Assembly",
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     catch_up: Callable[[], str] | None = None,
     before_merge: Callable[[], None] | None = None,
+    abort: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Fork ``session``, run ``worker_fn`` over ``payloads``, merge the forks back.
 
@@ -473,7 +477,7 @@ def run_forked(
     per completion: waiting on completions alone says nothing until the first band
     lands, which on a dense zone is the bulk of the write. ``progress_interval_s``
     is the reporting period, and ``unit``, ``label`` and ``log`` are the coordinator
-    lines' payload noun, subject and destination (see :func:`_await_forks`).
+    lines' payload noun, subject, opening word and destination (see :func:`_await_forks`).
 
     Returns the write's telemetry rather than nothing, because this is the only
     scope that sees all three of the fork, the workers, and the merge:
@@ -501,6 +505,9 @@ def run_forked(
     raising from it merges nothing. It runs inside the catch-up timer, because the session still
     holds no changes of its own and stays cheap to keep current however long it waits. It is outside
     the stall watchdog, which watches workers that have all finished by then.
+
+    ``abort``, when given, is the caller's: setting it ends the fork phase early, as a failed catch-up
+    does, and a ``before_merge`` that waits should watch it too.
     """
     t0 = time.monotonic()
     fork = session.fork()
@@ -520,7 +527,7 @@ def run_forked(
             catch_ups[outcome] += 1
 
     # ONE timer around the whole fork phase, so BOTH paths get the periodic catch-up.
-    abort = threading.Event()
+    abort = abort if abort is not None else threading.Event()
     with ticking(CATCH_UP_INTERVAL_S, _tick if catch_up is not None else None, abort=abort):
         # ONE payload goes through the pool like any other: `compute_n_workers` returns 1 for a
         # small cell, so the old in-process shortcut left every shard of that cell unwatched.
@@ -545,6 +552,7 @@ def run_forked(
                     progress_interval_s,
                     unit=unit,
                     label=label,
+                    what=what,
                     log=log,
                     slots=slots,
                     abort=abort,
@@ -971,6 +979,7 @@ def write_year_shards(
     fault: ArmedFault | None = None,
     commit_attrs: Callable[[icechunk.Repository, str, int, Mapping[str, str]], str] | None = None,
     before_merge: Callable[[], None] | None = None,
+    abort: threading.Event | None = None,
 ) -> str:
     """Fill one (zone, year) with whole shards from ``source``, then mark it complete in a second commit.
 
@@ -1037,7 +1046,8 @@ def write_year_shards(
 
     ``before_merge`` gates both commits: :func:`run_forked` calls it after the shards are written and
     before they are merged, and an exception from it commits nothing. The zone fill waits there for
-    the provenance record it publishes beside this write.
+    the provenance record it publishes beside this write, and sets ``abort`` (:func:`run_forked`) to
+    end the write early when that publication fails.
 
     Returns the ATTR commit's snapshot id — a tag must point at a state where the
     year is both written and marked.
@@ -1070,6 +1080,7 @@ def write_year_shards(
             repo, session, group, shards={(year_index, sy, sx) for sy, sx in shards}, log=log
         ),
         before_merge=before_merge,
+        abort=abort,
     )
 
     year_label = _year_label(_group_node(session.store, group), year_index)

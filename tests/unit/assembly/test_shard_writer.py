@@ -855,6 +855,14 @@ class TestRunForkedCatchUp:
         with pytest.raises(session_catch_up.CatchUpAbortedTheWaitError, match="no longer commit"):
             _await_forks([outstanding], 0.01, abort=abort)
 
+    def test_a_callers_abort_ends_the_fork_phase_and_merges_nothing(self, tmp_path):
+        """The zone fill sets it when the provenance copy beside the write fails."""
+        _, repo = _seed(tmp_path)
+        session, abort = repo.writable_session("main"), threading.Event()
+        abort.set()
+        with pytest.raises(session_catch_up.CatchUpAbortedTheWaitError):
+            run_forked(session, self._slow_worker, [{"tag": "only"}], progress_interval_s=0.01, abort=abort)
+
     def test_the_wait_is_unaffected_when_nothing_aborted(self):
         outstanding: Future = Future()
         threading.Timer(0.05, lambda: outstanding.set_result("done")).start()
