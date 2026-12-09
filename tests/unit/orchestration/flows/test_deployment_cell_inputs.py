@@ -520,7 +520,7 @@ def test_cancel_unstarted_can_be_restricted_to_named_cells():
 
 
 def test_the_priming_abort_quorum_is_the_first_wave():
-    """Abort once every cell the pool had admitted has failed, and not before."""
+    """Abort once every cell the pool had admitted has failed, naming only those cells."""
     adapter = _adapter(width=lambda: 2)
     try:
         adapter._futures = {
@@ -590,6 +590,26 @@ def test_the_priming_wave_is_what_was_admitted_at_the_first_failure(raised):
     threading.Timer(0.05, timeline).start()
     try:
         assert adapter.wait_first(list(futs), timeout=5.0) == lands
+    finally:
+        adapter.shutdown()
+
+
+def test_the_priming_abort_is_the_wave_failing_not_a_failure_count():
+    """A later cell failing while a first-wave cell still ingests must not abort the fill."""
+    head, slow, later = ("01N", 2024), ("02N", 2024), ("03N", 2024)
+    futs = {head: _admitted(), slow: _admitted(), later: Future()}
+
+    def later_fails() -> None:
+        futs[later].set_running_or_notify_cancel()
+        futs[later].set_exception(RuntimeError("later failed"))
+        threading.Timer(0.2, lambda: futs[slow].set_result(None)).start()
+
+    adapter = _adapter(width=lambda: 2)
+    adapter._futures = futs
+    threading.Timer(0.05, lambda: futs[head].set_exception(RuntimeError("head failed"))).start()
+    threading.Timer(0.2, later_fails).start()
+    try:
+        assert adapter.wait_first(list(futs), timeout=5.0) == slow
     finally:
         adapter.shutdown()
 
