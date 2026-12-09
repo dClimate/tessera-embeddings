@@ -1,0 +1,66 @@
+"""OrderedPool: a thread pool whose width is re-read as it runs, admitting in submission order.
+
+It replaced a fixed-width executor so that a concurrency limit raised or lowered mid-campaign moves
+the ingest fleet, while keeping the densest-first cell order and executor-style cancellation.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+
+from tessera_embeddings.orchestration.runners.ordered_pool import OrderedPool
+
+
+def _settles(predicate: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 5.0
+    while not predicate():
+        assert time.monotonic() < deadline, f"never happened: {what}"
+        time.sleep(0.01)
+
+
+def _blocked_pool(width: list[int], n: int):
+    """``n`` items submitted to a pool of live width ``width[0]``; each blocks until released."""
+    started: list[int] = []
+    release = [threading.Event() for _ in range(n)]
+    pool = OrderedPool(lambda: width[0], poll_s=0.01)
+
+    def item(i: int) -> int:
+        started.append(i)
+        release[i].wait(5.0)
+        return i
+
+    return pool, [pool.submit(item, i) for i in range(n)], started, release
+
+
+def test_the_width_follows_a_change_up_and_down_in_submission_order() -> None:
+    width = [2]
+    pool, futs, started, release = _blocked_pool(width, 8)
+    try:
+        _settles(lambda: len(started) == 2, "the first two admitted")
+        width[0] = 5  # raised while nothing finishes: the poll alone must widen it
+        _settles(lambda: len(started) == 5, "widened to 5")
+        width[0] = 1  # lowered: nothing running is interrupted, nothing new admitted until below it
+        for i in range(4):
+            release[i].set()
+        _settles(lambda: all(f.done() for f in futs[:4]), "four released items finished")
+        time.sleep(0.1)
+        assert len(started) == 5, "one item is still running at width 1, so nothing new may start"
+        release[4].set()
+        _settles(lambda: len(started) == 6, "the next admitted once below the width")
+        assert started == list(range(6)), "admitted out of submission order"
+        assert futs[0].result() == 0
+    finally:
+        pool.close()
+        for r in release:
+            r.set()
+
+
+def test_close_cancels_the_queue_and_lets_running_items_finish() -> None:
+    pool, futs, started, release = _blocked_pool([1], 3)
+    _settles(lambda: started == [0], "the first admitted")
+    pool.close()
+    release[0].set()
+    assert futs[0].result(timeout=5.0) == 0
+    assert all(f.cancelled() for f in futs[1:])
