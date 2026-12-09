@@ -87,7 +87,7 @@ publish, per-step publish timeout, partition re-run, salvage-finished-forks.
    unwind a coordinator parked inside icechunk; the dump still fires.
 3. **The bounded assembly backlog drain** (`sequential_fill.drain_trailing_assemblies`, 12 h
    per assembly, resetting on each completion; 6 h until 2026-12, raised when a dense zone-year's
-   provenance copy alone took about nine hours, `../storage/provenance-at-zone-scale.md`). `finalizer.shutdown(wait=True)` had no bound, which
+   provenance publication alone took 7.8 hours, `../storage/provenance-at-zone-scale.md`). `finalizer.shutdown(wait=True)` had no bound, which
    is what parked vociferous-earthworm behind one wedged cell after its inference finished. The
    watchdog covers the fork phase only. Same ordering rule as the watchdog, in the shape the
    drain's position forces: the watchdog signals through a flag another thread reads, so it can
