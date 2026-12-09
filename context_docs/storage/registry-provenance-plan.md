@@ -381,7 +381,7 @@ radar graph, none on a plain one. Measurements: [`provenance-dev-verification.md
 
 **Publication** took 16 seconds for two shards and 31 seconds for twelve, including the registry
 run file. That rate, about an hour and a half for a zone-year of about 3,000 shards, did not hold at
-zone scale: the first dense v2 zone-year, 9,057 shards on a 366-slot time axis, took about nine
+zone scale: the first dense v2 zone-year, 9,057 shards on a 366-slot time axis, took 7.8
 hours on eight threads, because each shard's copy writes every slot of the axis. Publication now
 runs on forked processes beside the shard write in the campaign's chained fill; measurements and the
 sizing are in [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md).
@@ -441,7 +441,7 @@ The last column is the first draft's choice, where reviews of the plan or the bu
 ## 10. Open questions
 
 1. **Publication time at zone scale.** Examined in
-   [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md): about nine hours for a dense
+   [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md): 7.8 hours for a dense
    zone-year as first shipped, now on forked processes beside the shard write.
 2. **Radar file URLs need Earthdata credentials to fetch.** Is it enough to record them, or should
    the record also point to a public mirror where one exists?
