@@ -1379,8 +1379,8 @@ async def run_global_campaign(
                         len(clusters),
                         max_parallel_ingest,
                         ingest_limit_name,
-                        max_parallel_ingest // max(1, len(clusters)),
-                        -(-max_parallel_ingest // max(1, len(clusters))),
+                        max(1, max_parallel_ingest // max(1, len(clusters))),  # each fill runs at least one
+                        max(1, -(-max_parallel_ingest // max(1, len(clusters)))),
                     )
 
                 # `status` is re-read between retry rounds, so it is bound as a default rather
