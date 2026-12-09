@@ -27,7 +27,9 @@ provenance beyond its registry, and none can be reconstructed.
    `uint16`, the same zone-wide fusion position.** A value k means `fusion_order = |k| - 1`:
    positive when the model used the observation, negative when its validity test rejected it, a
    cloud for instance, and 0 when no granule had data. A reader can therefore tell "no image" from
-   "image rejected", and see which granule was cloudy. The run's group names each sensor's mosaic
+   "image rejected", and see which granule was cloudy. On radar a rejection is a dark surface, not a
+   footprint edge: the dB transform stores backscatter below about −25 dB as 0, the nodata code,
+   so a granule that had data there is recorded negative (`docs/ingest/provenance.md`, #292). The run's group names each sensor's mosaic
    snapshot in its attributes, and the run's `mode` (`fill`, `shards` or `holes`), which tells a
    reader whether the run claims every pixel of its shards or only its `update_pixels`, so a plane value and its date are a full `granules` key: a pixel
    query joins the plane to `granules` and nothing else, and the plane does not depend on a second,

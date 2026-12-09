@@ -151,6 +151,18 @@ class TestLoadSarOrbit:
         np.testing.assert_array_equal(bands[:, :, :, 0], root["0_VV"][:])
         np.testing.assert_array_equal(bands[:, :, :, 1], root["0_VH"][:])
 
+    def test_a_date_with_no_vv_still_records_its_granules(self):
+        """A date floored to VV 0 across the strip is dropped from the input; the record keeps it, negative."""
+        root = make_sar_group(4, _CHUNK.height, _CHUNK.width, source_index=True)
+        root["0_VV"][1] = 0
+        with patch.object(_dl_mod, "open_store_as_zarr_group", return_value=root):
+            bands, _, _, pieces = _load_sar_orbit("s3://b/m", _CHUNK, "ascending", _TIME_WINDOW)
+        assert len(bands) == 3
+        planes = SourcePlanes(_CHUNK.height, _CHUNK.width)
+        planes.add("s1_asc", pieces)
+        floored = next(d for d in planes.dates("s1_asc") if d.time == 1)
+        np.testing.assert_array_equal(floored.plane < 0, root[SOURCE_INDEX_VAR][1] > 0)
+
 
 class TestCoverageFromValidity:
     """The count and the month mask are two views of one validity decision."""

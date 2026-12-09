@@ -323,10 +323,12 @@ that rate a zone-year of about 3,000 shards takes about an hour and a half.
    the ingest docs state the seven-pair result.
 2. **The `granules` table is larger than planned.** A land-dense zone-year is about 160 MB, not
    under 100 MB; the campaign total stays in the order of 100 GB.
-3. **A radar index can name a granule where VV is stored as zero.** The dB transform stores an
-   amplitude too faint for its scale as zero, the store's nodata, while the index follows the
-   granule's own data. The model's validity test drops such a pixel unless VH has data, so the
-   published record is unaffected. Documented in `docs/ingest/provenance.md`.
+3. **A radar index can name a granule where VV is stored as zero.** The dB transform stores
+   backscatter too faint for its scale as zero, the store's nodata, while the index follows the
+   granule's own data. The model's validity test drops such a pixel unless VH has data. This said
+   the published record was unaffected; it is not: the record names that granule as rejected, and
+   over open water that is common, since the floor sits at about −25 dB of true backscatter
+   (OPERA values are power, not amplitude; #292). Documented in `docs/ingest/provenance.md`.
 4. **A refusal said `None` for a switch that was off.** Now `'<not set, i.e. off>'`, as the other
    direction already read.
 5. **A fill's planes describe every pixel it was asked to embed, refused ones included.** At a line

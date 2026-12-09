@@ -847,9 +847,10 @@ def _load_sar_orbit(
     x_slice = slice(chunk.x_start, chunk.x_stop)
     bands, kept = _load_sar_bands_from_zarr(root, window_indices, y_slice, x_slice)
     rows = y_sub if y_sub is not None else slice(0, chunk.height)
-    pieces = read_source_pieces(
-        root, window_indices[kept], (y_slice, x_slice), np.any(bands != 0, axis=-1), (rows, slice(0, chunk.width))
-    )
+    # Over every date, not just the kept: a dropped date's granules are recorded as rejected, as a floored pixel's are.
+    valid = np.zeros((len(window_indices), *bands.shape[1:3]), dtype=bool)
+    valid[kept] = np.any(bands != 0, axis=-1)
+    pieces = read_source_pieces(root, window_indices, (y_slice, x_slice), valid, (rows, slice(0, chunk.width)))
     return bands, doys_full[kept], months_full[kept], pieces
 
 
