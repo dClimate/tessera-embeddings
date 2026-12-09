@@ -28,7 +28,8 @@ questions in §10. The appendices are reference material and can be skipped.
 - **Cost.** About 6.7–7 TB of storage over the campaign, a third of a percent of the store. Its
   ingest time cost is inside run-to-run variation, measured over seven paired runs of a dense zone
   (§6); what it certainly adds is one more chunk write per date for the Dask scheduler.
-  Correctness checks run at publication and fail the zone-year if the record is wrong.
+  Correctness checks run at publication. A record that fails them is not published, and its run
+  stays marked as owing one (§4, rule 3).
 - **Scope.** Only the public global store needs it. Internal and dev stores leave it off and are
   unchanged.
 
@@ -203,11 +204,11 @@ The pipeline already has three stages; each gains one job.
   INGEST, per zone-year                 MODEL, per shard                 ASSEMBLY, per zone-year
   ─────────────────────                 ────────────────                 ───────────────────────
   for each day and sensor:              read the mosaics, run the       + NEW: publish the record,
-   fuse the granules into the mosaic     model, stage the shard            check it, and fail the
-   + NEW: write the day's granule list   + NEW: stage, per date, the       run if it is wrong
-   + NEW: write a source_index band        index, negated where the      commit the shards to the store
-     (which granule supplied each          observation was not valid     publish the registry rows
-     pixel), in the same commit            for the model, with counts    then tag, delete staging and mosaics
+   fuse the granules into the mosaic     model, stage the shard            checked, beside the write
+   + NEW: write the day's granule list   + NEW: stage, per date, the     commit the shards to the store
+   + NEW: write a source_index band        index, negated where the      publish the registry rows, tag
+     (which granule supplied each          observation was not valid     delete staging and mosaics once
+     pixel), in the same commit            for the model, with counts      the record exists
 ```
 
 **How the ingest knows which granule supplied a pixel.** The mosaic builder, odc's fuser, takes
@@ -259,10 +260,24 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    snapshot when it plans and every later read uses it, so a change to a mosaic during a fill
    changes neither the embeddings nor the record, which names those snapshots. Each staged shard
    names the snapshots it was read from, and publication refuses one that names others.
-3. *The record is published before the run's shards commit.* A committed run therefore always has
-   its record, and a failed publication fails the run with nothing committed, its staging kept
-   for the retry, which publishes again. A record whose run never commits is never read: a reader
-   reaches a run only through `source_runs`, which the store's own commits derive.
+3. *A committed run is owed its record, and what the record is copied from is kept until it has
+   it.* The record is published beside the run's shard write, and the write commits and tags
+   without waiting for it. Before either starts, the run writes a pending marker,
+   `provenance_pending.json`, in its staging prefix. The marker is removed, and the run's staging and
+   the zone-year's mosaics deleted, only once the store records the run and the record's last
+   table, `shard_dates`, exists. A publication that fails is logged and leaves the marker: the run
+   is committed without a record until the `sweep-pending-provenance` flow publishes it from the
+   staging and mosaics that were kept, and the campaign's health check alerts on a marker older
+   than 12 hours. Until the record lands, a reader who follows `source_runs` to the run finds no
+   record for it. A record whose run never commits is never read: a reader reaches a run only
+   through `source_runs`, which the store's own commits derive.
+
+   **This replaced an earlier rule on 2026-12-09.** The rule was *the record is published before
+   the run's shards commit*: a committed run always had its record, and a failed publication
+   failed the run with nothing committed. At zone scale provenance takes hours
+   ([`provenance-at-zone-scale.md`](provenance-at-zone-scale.md)), so that rule kept finished
+   shards uncommitted for as long, and let failed provenance fail a fill whose embeddings were good.
+   What the old rule guaranteed at every moment the new one guarantees once the marker is gone.
 
 **The switch.** One setting, `provenance`, is set in the ingest. It was off by default until
 2026-12-02, when it was turned on by default in the global store's flows (`IngestSettings`) ahead
@@ -404,7 +419,7 @@ The last column is the first draft's choice, where reviews of the plan or the bu
 | a fill or shards update records refused pixels too | only embedded pixels | a refused shard still says what imagery it had; the store says what was embedded | |
 | `source_runs` on the master only, recomputed at every merge and rebuild from the store's shard commits in the order they landed | also on run file rows, derived from the zone group's `runs` and `updates` records | the records keep a refill's earlier updates and name whichever refill recorded itself last, so they do not say which runs' shards a tile holds; a run file's copy would be a second account, and every merge rewrites the master's anyway | the master only |
 | a separate Icechunk store for the planes | arrays inside the published store | each run has its own dates; the published store and its conventions stay untouched | |
-| failure to publish fails the zone-year | publish best-effort and log | a zone-year can never be published without its record, and the retry repairs it | best-effort, then a gate |
+| a failed publication leaves the run committed and marked as owing its record, with its staging and mosaics kept (until 2026-12-09 it failed the zone-year) | fail the zone-year; publish best-effort and log | the embeddings do not wait hours for provenance or fail with it, and nothing the record is copied from is deleted before it exists, so a sweep can always repair it | best-effort, then a gate |
 | one switch, recorded in the mosaic, mismatches refused (off by default until 2026-12-02; now on in the global store's flows) | always on | internal and dev stores neither need it nor pay its ingest cost, and dev stores from before the change stay usable | always on, no ingest cost expected |
 
 ## 9. Left out
@@ -498,10 +513,11 @@ holds.
 `ingest/provenance.py`, the per-source reader hook in `stac.py`, and the marks on dropped copies in
 `s2_roi.py`. The actor's planes:
 `inference/provenance.py`. Publication and its checks: `inference/provenance_publish.py`, called
-from `runners/zone_fill.py` on the fill and update paths, before each shard commit. Tables and layout: `storage/provenance.py`. `source_runs`: `published_store.source_runs`,
+from `runners/zone_fill.py` on the fill and update paths, beside each shard write; the same module
+holds the pending marker and `settle_provenance`, which the `sweep-pending-provenance` flow runs. Tables and layout: `storage/provenance.py`. `source_runs`: `published_store.source_runs`,
 applied to the master by every registry merge and rebuild. The reader helpers: `storage/provenance_reader.py`.
 
-**Checks at publication**, each failing the run before it commits: every mosaic slot has a granule list; the
+**Checks at publication**, each failing the publication and so leaving the run marked: every mosaic slot has a granule list; the
 three mosaics agree on the switch; every embedded shard staged a record; every staged shard was
 read from the snapshots the run publishes; each plane's positive count equals its row's `valid_px`
 and its distinct absolute values, less one, are its `sources`;

@@ -4,7 +4,10 @@
 provenance record at full size (48N-2020, run `v2-utm48n-2020-6475fba4`, and 37N-2020, run
 `v2-utm37n-2020-75222f28`), and a benchmark on the campaign's own runner shape reading 48N-2020's
 staged tiles. The change it motivated, copying on forked processes beside the shard write and raising
-the trailing-assembly ceiling, is in the PR that adds this document.
+the trailing-assembly ceiling, is in the PR that adds this document
+([#293](https://github.com/dClimate/tessera-embeddings/pull/293)). **Amended the same day:** #293
+made the write's merge and commits wait for provenance; the PR stacked on it removes that wait, and
+the sections below describe the code as it now stands, naming what changed.
 
 ## Summary
 
@@ -21,9 +24,10 @@ the trailing-assembly ceiling, is in the PR that adds this document.
   the shard's own date count, which is why the dev rate (about 120 slots) did not carry over.
 - **The old 6-hour trailing-assembly ceiling could not hold a dense cell:** in a final backlog drain
   the cell would be abandoned, re-dispatched, restart its copy from nothing and be abandoned again.
-- **The change:** the campaign's chained fill copies on 24 processes beside the shard write, the
-  write's merge and commits wait for the record, and the ceiling is 12 hours. Estimated dense cell:
-  about 6–7.5 hours.
+- **The change:** the campaign's chained fill copies on 24 processes beside the shard write, and
+  the ceiling is 12 hours. The write commits without waiting for provenance; a run's staging and
+  mosaics are kept until its record exists. Estimated dense cell, write and provenance both done: about
+  6–7.5 hours.
 
 ## What was measured in the campaign
 
@@ -125,7 +129,7 @@ about 26 cores for its W hours. Sharing 32 cores, the pair needs about (70 + 26 
 |---|---|---|
 | as first shipped: 8 threads, then the write | 0.25 + 8.9 + W = 13–15 h | |
 | 24 processes, then the write | 0.25 + 2.5 + W = 6.8–8.8 h | this change, without the overlap |
-| 24 processes beside the write | (70 + 26 W) / 30 = 5.8–7.5 h | this change |
+| 24 processes beside the write | (70 + 26 W) / 30 = 5.8–7.5 h until both are done; the commit lands when the write does | this change |
 | the copy on its own task | about max(W, 2.5 h) | a second 32 vCPU task per dense cell and a cross-task wait for the record: yield-embeddings infrastructure and dispatch code |
 | a larger runner | | nothing larger on Fargate (32 vCPU / 244 GiB is its largest task, and the cluster has only Fargate capacity), so EC2 capacity in yield-embeddings infrastructure |
 
@@ -144,40 +148,52 @@ cell's whole assembly would re-dispatch that cell forever.
 - **The copy runs on processes.** `publish_provenance(copy_workers=…)` copies on that many spawned
   processes through `run_forked`, each writing a round-robin share of the shards into a fork of the
   run's session, merged before the commit; the staged tiles are opened on that many threads first.
-  The copy logs `Publishing provenance … copying N shard(s) on K processes` and then
-  `Provenance progress [<group>/<year>]: …` every `PROGRESS_INTERVAL_S`, and the fork-stall watchdog
-  covers it as it covers the shard write.
+  Provenance logs `Publishing provenance <zone>/<year> run <id>: copying N shard(s) on K processes` and
+  then `Provenance progress [<zone>/<year> run <id>]: …` every `PROGRESS_INTERVAL_S`, naming the fill
+  zone and the run because provenance can outlast its cell's turn in the fill's log. The fork-stall
+  watchdog covers it as it covers the shard write.
 - **Retries do not multiply.** Each shard's copy is retried on its own under the store-write policy;
   when its attempts run out it raises `ProvenanceCopyFailedError`, which the publication-level retry
   does not retry.
-- **Beside the write.** `assemble_zone_year(provenance_copy_workers=…)`, set to 24 by the campaign's
-  chained fill, starts the copy on a thread beside `assemble_global`. The write's `before_merge`
-  waits for it after the forks finish and before the merge, inside the catch-up timer, logging
-  `Shards of <zone>-<year> written; waiting for its provenance copy before merging them`. The wait
-  polls: it ends at once if the copy fails or a catch-up fails. A failed copy also sets the write's
-  `abort`, so the write ends at its next progress check instead of running on. Unset, the record is
-  published before the write, as before.
-- **Failures.** A failed copy fails the fill with its own error, and nothing merges or commits. A
-  failed write is logged, then the copy is told to stop at its next progress check and is waited
-  for, with no timeout; the write's error fails the fill, and a copy failure behind it is logged.
-  Staging and mosaics are kept, as for any failed assembly. The store root's inference-stack stamp
-  (`claim_root_stack`) can land before the copy has finished; it is not a shard commit, so no reader
-  reaches the run through it.
+- **Beside the write, without holding its commit.** `assemble_zone_year(provenance_copy_workers=…)`,
+  set to 24 by the campaign's chained fill, starts provenance on a thread beside `assemble_global`,
+  and the write merges, commits and tags without waiting for it. *As #293 first had it,* the
+  write's forks waited for provenance before merging (a `before_merge` hook, and an `abort` that
+  failed provenance set), so a committed run always had its record; that wait made every commit as
+  late as its provenance and failed provenance fail the fill, and it is removed.
+- **What provenance reads is kept until the record exists.** The run writes a pending marker,
+  `provenance_pending.json`, in its staging prefix before provenance and the write start. Its staging
+  and the zone-year's mosaics are deleted only by `settle_provenance`, once the store records the
+  run and the record's last table exists; provenance's thread calls it when provenance and the write
+  have both ended cleanly. Every other delete of mosaics skips a zone-year with a marker.
+- **One provenance run at a time in a process.** The trailing-assembly thread moves to the next cell's write
+  while provenance is still running, and that cell's provenance waits for the one before it. The box still
+  holds one provenance run beside one write, which is what the sizing above assumes. Provenance runs that take longer
+  than their writes queue, and the fill waits for them at its end, each for at most the ceiling.
+- **Failures.** Failed provenance logs `Provenance FAILED for zone=… year=… run_id=…` and leaves
+  the run committed, with its marker, staging and mosaics. A failed write is logged, then provenance
+  is told to stop at its next progress check and is waited for, with no timeout, and nothing is
+  deleted. A marker that outlives its fill is finished by the `sweep-pending-provenance` flow, run
+  by hand when yield-embeddings' health check alerts on a marker older than 12 hours; the flow
+  leaves younger markers alone, since their fill may still be running provenance for them.
 - **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
   `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
 - `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
 
-ADR 035 decision 6 and the plan's rule 3 require the record to be published before the run's shards
-commit, not before they are written; the gate keeps exactly that.
+ADR 035 decision 6 and the plan's rule 3 were amended with this: they required the record to be
+published before the run's shards commit, and now require that a committed run's staging and
+mosaics outlive it until its record exists.
 
 ## Still to measure
 
 - The v2 shard write's own time, CPU and memory, from 48N-2020's `ASSEMBLY_SUMMARY`: W above.
 - The copy's rate beside a real write, from the first dense cell published after deploy.
+- Whether provenance runs queue behind one another across a dense cluster's cells, now that a write does not
+  wait for its provenance, and how long the fill's closing wait for them is.
 
 ## Follow-ups
 
-- A re-dispatched cell still restarts its copy from nothing; resuming it would need the uncommitted
-  session, which dies with the process.
+- Provenance that is run again, by a retry or by the sweep, still starts from nothing; resuming it would
+  need the uncommitted session, which dies with the process.
 - Radar planes record "index names a granule, no data" as rejected in some strips and absent in
   others; tracked in its own issue.

@@ -915,45 +915,78 @@ observation, negative where it rejected it, zero where no granule had data. It i
 `pixel_sources_<sensor>`, with the summary (each date's `sources` and valid-pixel count) as the
 tile's `provenance` attribute. A holes update cuts its planes to the pixels it embedded and stages
 that mask beside them, which becomes its `update_pixels`. Assembly then
-publishes the record before the cell's shards commit (`provenance_publish.py`,
+publishes the record beside the cell's shard write (`provenance_publish.py`,
 [`docs/registry.md`](../../../docs/registry.md)). Every mosaic read is pinned to the snapshot the
 plan sampled, so the record describes what the model read.
 
 Publication opens the staged tiles, writes the granule tables, then copies each tile's planes into
 the run's group, one sharded object per tile per sensor, on spawned processes that each write into a
 fork of one session (`run_forked`, as the shard write does), retrying a tile on its own after a
-transient error. By default it finishes before the shard write starts. A caller that passes
-`provenance_copy_workers` to `assemble_zone_year` (the campaign's chained fill, on the large runner)
-runs the copy on that many processes BESIDE the shard write instead: the write's forks finish, wait
-for the copy, and only then merge and commit, so a committed run still always has its record.
+transient error. Its last write is the run's `shard_dates` table, so that table existing is what
+says a record is complete (`provenance_published`).
 
-- **The copy fails:** the write is told to end at its next progress check, nothing merges or
-  commits, and the copy's failure is the fill's.
-- **The write fails:** its failure is logged, the copy is told to stop at its next progress check
-  and is waited for, and the write's failure is the fill's; a copy failure behind it is logged.
-- **A catch-up fails while the write waits for the copy:** the wait ends at once, as the write's.
+**Provenance runs beside the shard write and does not hold its commit.** `assemble_zone_year` starts
+it on a thread of its own, on `provenance_copy_workers` processes (the campaign's chained fill sets
+the width for its large runner), and the write merges, commits and tags without waiting. One provenance
+run is active at a time in a process, so a cell's provenance waits its turn when the previous cell's is still
+running. A committed run can therefore be without its record for a while, and what the record is
+copied from has to outlive the cell:
 
-Either way staging and mosaics are kept for the retry, as for any failed assembly. Timings and the
-sizing are in
+- **The pending marker.** Before provenance and the write start, the run writes
+  `{staging_base}/{run_id}/provenance_pending.json`: the zone, year, run id and mode, the embedded
+  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are, and
+  `created_at`. It is everything a later publication needs without the fill, and it holds no
+  credentials. It is written once per run and never rewritten: the campaign health check in
+  yield-embeddings lists these markers and ages each by when its object was written.
+- **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
+  and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
+  campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`.
+- **Settling.** `settle_provenance` is the one place a marked run's staging and mosaics are deleted,
+  and it decides from storage. A run the store does not record is left to its fill's retry. A
+  recorded run with no record has it published first. A recorded run with its record loses its
+  marker, then its staging, then its zone-year's mosaics once no run of the zone-year is marked.
+  Provenance's thread settles its own run once provenance and the write have both ended cleanly,
+  whichever is second, and a chained fill waits for those threads before it returns, each for at
+  most the trailing-assembly ceiling.
+
+What can go wrong, and what is left behind:
+
+- **Provenance fails:** it logs `Provenance FAILED for zone=… year=… run_id=…` at ERROR. The run
+  commits and tags all the same, and its marker, staging and mosaics stay.
+- **The write fails,** before its commit or after it: provenance is told to stop at its next progress
+  check and is waited for, and nothing is deleted, even if the record was already published. The
+  retry resumes from the staging, finds the record and does not run provenance again.
+- **The fill ends first,** at the ceiling (`PROVENANCE ABANDONED: …`) or because its process
+  died: the marker stays.
+
+**The sweep.** A marker that outlives its fill is finished by the `sweep-pending-provenance` flow
+(`orchestration/prefect/flows/sweep_pending_provenance.py`), run by hand when the health check
+alerts; nothing schedules it. It applies `settle_provenance` to every staged zone-year in scope
+(`zones`, `years`, or an `update`'s own staging) and leaves alone any marker written less than
+`min_age_hours` ago, which defaults to the fill's ceiling: a younger marker may belong to provenance
+still running, and a run's provenance must never run twice at once. Running it again does nothing more.
+Timings and the sizing are in
 [`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
 
 In a chained fill (`sequential_fill.py`) a cell first waits its turn on the one trailing-assembly
-thread. The log lines from the end of its inference to its commit, through the caller's logger so
-they reach the orchestrator too unless noted, in order when the copy runs first. Beside the write,
-the write's lines start just after `Radar coverage …` and interleave with publication's:
+thread. The log lines from the end of its inference to its record, through the caller's logger so
+they reach the orchestrator too unless noted. Provenance's lines interleave with the write's, and can
+run on after the fill has moved to its next cell, so each names its fill zone (a column half such as
+`utm48n`, not the group both halves share) and its run:
 
 | Line | Means |
 |---|---|
 | `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` | a chained fill's cell finished inference; N counts the one assembling too |
 | `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it` | its turn came; N is the backlog behind it |
-| `Radar coverage <zone>-<year>: …` | the radar summary, just before publication starts |
+| `Radar coverage <zone>-<year>: …` | the radar summary, just before provenance and the write start |
+| `Assembling N staged tiles …`, `Assembly progress [<group>]: …` | the shard write |
 | `COMMIT …: provenance: create <group>/<year>` | the record's group exists (process log only) |
-| `Publishing provenance <group>/<year> run <id>: copying N shard(s) on K processes` | the copy starts |
-| `Provenance progress [<group>/<year>]: x/N shards written (p%), …` | every `PROGRESS_INTERVAL_S` while the copy runs |
-| `Assembling N staged tiles …`, `Assembly progress [<group>]: …` | the shard write: after the copy by default, beside it in a chained fill |
-| `Shards of <zone>-<year> written; waiting for its provenance copy before merging them` | beside the write only: the write is done and the copy is not |
-| `Provenance <group>/<year> run <id>: …` | the record is committed |
-| `COMMIT …: Run <id>: fill …`, `ASSEMBLY_SUMMARY: {…}` | the shards are committed (the COMMIT line in the process log only) |
+| `Publishing provenance <zone>/<year> run <id>: copying N shard(s) on K processes` | provenance starts |
+| `Provenance progress [<zone>/<year> run <id>]: x/N shards written (p%), …` | every `PROGRESS_INTERVAL_S` while provenance runs |
+| `COMMIT …: Run <id>: fill …`, `ASSEMBLY_SUMMARY: {…}` | the shards are committed (the COMMIT line in the process log only), whether or not provenance has finished |
+| `Provenance <zone>/<year> run <id>: …` | the record is committed |
+| `Cleaning up staging: <staging_base>/<run_id>` | the run is committed and has its record; its marker is gone |
+| `Mosaics <prefix> kept: a run under <staging_base> still owes its provenance record` | a mosaic delete skipped a marked zone-year |
 
 ### 2. Assembling the staged tiles into the store
 
@@ -1313,7 +1346,7 @@ New code (not ported):
 | `quantization.py` | Int8 quantization with per-pixel scale factors and dequantization |
 | `assembly.py` | Staged Zarr writes + raw-zarr fork/merge assembly into Icechunk (single-ROI + global modes) |
 | `provenance.py` | The actor's half of the provenance record: source-index pieces read beside the masks, stitched per shard-date and staged |
-| `provenance_publish.py` | Publishing a run's provenance record beside the registry, and its checks, before the cell is tagged |
+| `provenance_publish.py` | Publishing a run's provenance record beside the registry, and its checks, beside the cell's shard write |
 | `actors.py` | Ray actor wrapping the full per-chunk pipeline |
 | `scheduling.py` | Work-stealing scheduler (`_process_chunks_work_stealing`) and `ActorPool` — manages dispatch, actor replacement, idle retirement, and tracker polling |
 | `progress.py` | Lightweight Ray actor (`num_cpus=0`) polled by the flow runner every 60s for batch-level progress and 5-minute stall detection |

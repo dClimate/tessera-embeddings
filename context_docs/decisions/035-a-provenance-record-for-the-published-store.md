@@ -53,11 +53,18 @@ provenance beyond its registry, and none can be reconstructed.
    listed too, off the time axis in two arrays of the mosaic committed when it is skipped, every
    copy under the day's reason: `low_coverage`, `producer_conflict`, `unreadable` or
    `missing_bands`.
-6. **The record is published before the run's shards commit.** A committed run always has its
-   record; a failed publication fails the run with nothing committed and its staging kept, and the
-   retry publishes again, every write keyed by run id. A record whose run never commits is never
-   read, since readers reach runs only through the store-derived `source_runs`. No marker, gate,
-   held state or republish path.
+6. **A committed run is owed its record, and its staging and mosaics are kept until it has it**
+   (amended 2026-12-09). The record is published beside the shard write, which commits without
+   waiting for it. The run writes a pending marker in its staging prefix first, and the marker, the
+   staging and the zone-year's mosaics are deleted only once the store records the run and the
+   record exists. A failed publication leaves the run committed and marked, for the
+   `sweep-pending-provenance` flow to publish again, every write keyed by run id. A record whose run
+   never commits is never read, since readers reach runs only through the store-derived
+   `source_runs`. *As first decided:* the record was published before the run's shards commit and a
+   failed publication failed the run, with "no marker, gate, held state or republish path". 
+   Provenance takes hours at zone scale
+   ([`storage/provenance-at-zone-scale.md`](../storage/provenance-at-zone-scale.md)), which that
+   rule charged to every commit.
 7. **The actors and the export read the mosaics at the snapshots the plan sampled.** A commit to a
    mosaic mid-fill can change neither what the model read nor what the record says. Each staged
    shard names the snapshots it was read from, and publication refuses a shard that names others.
