@@ -53,13 +53,14 @@ def _before() -> np.ndarray:
 
 
 def _rows(plane: np.ndarray) -> list[dict[str, Any]]:
-    tile = plane[:, :, :PX]
+    tile = plane[:, :, :PX]  # plus the optical row every real run stages beside its radar rows
     return [
         {"run_id": RUN, "tile": "chunk_0_0", "sensor": "s1_asc", "snapshot_id": SNAP, "solar_day": DAYS[t],
          "valid_px": int((tile[t] > 0).sum()), "embedded_px": 16,
          "sources": sorted(int(v) - 1 for v in np.unique(np.abs(tile[t][tile[t] != 0])))}
         for t in range(3) if tile[t].any()
-    ]  # fmt: skip
+    ] + [{"run_id": RUN, "tile": "chunk_0_0", "sensor": "s2", "snapshot_id": "SNAPS2", "solar_day": DAYS[0],
+          "valid_px": 16, "embedded_px": 16, "sources": [0]}]  # fmt: skip
 
 
 def _publish(repo: Any, registry: str, run: str, mode: str = "fill") -> None:

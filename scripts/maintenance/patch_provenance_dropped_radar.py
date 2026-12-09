@@ -219,7 +219,7 @@ def patch_cell(
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
         if not {t for t, _ in staged} & {t for t, _ in capture.indices}:
             continue  # the other half's run, or one the capture names nothing in
-        if missing := sorted({s for _, s in staged} - set(capture.snapshots)):
+        if missing := sorted({s for _, s in staged if s in ("s1_asc", "s1_desc")} - set(capture.snapshots)):
             raise CaptureIncompleteError(f"{run.run_id} staged {missing} but the capture has no such orbit")
         snaps = capture.snapshots
         if other := [s for s in snaps if run.group.attrs.get(f"snapshot_{s}") not in (None, snaps[s])]:
