@@ -67,11 +67,15 @@ class OrderedPool:
             return
         width = self._width()  # outside the lock: a slow read must not block submit/finish
         with self._lock:
-            while self._queue and self._running < width and not self._closed.is_set():
+            while self._queue and self._running < width:  # close() empties the queue under this lock
                 fut, fn, args = self._queue.popleft()
                 if fut.set_running_or_notify_cancel():  # False: cancelled while queued
                     self._running += 1
-                    threading.Thread(target=self._work, args=(fut, fn, args), name=f"{self._name}-worker").start()
+                    # Not daemon (it would inherit the tick thread's flag): exit must wait for a
+                    # running item, or a held concurrency slot is left to expire on its lease.
+                    threading.Thread(
+                        target=self._work, args=(fut, fn, args), name=f"{self._name}-worker", daemon=False
+                    ).start()
 
     def _work(self, fut: Future[Any], fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
         try:

@@ -10,6 +10,8 @@ import threading
 import time
 from collections.abc import Callable
 
+import pytest
+
 from tessera_embeddings.orchestration.runners.ordered_pool import OrderedPool
 
 
@@ -64,3 +66,24 @@ def test_close_cancels_the_queue_and_lets_running_items_finish() -> None:
     release[0].set()
     assert futs[0].result(timeout=5.0) == 0
     assert all(f.cancelled() for f in futs[1:])
+
+
+def test_a_failing_item_frees_its_slot() -> None:
+    """A leaked slot would wedge the pool after ``width`` failures."""
+    pool = OrderedPool(lambda: 1, poll_s=60.0)
+
+    def fail() -> None:
+        raise RuntimeError("ingest failed")
+
+    failed = pool.submit(fail)
+    after = pool.submit(lambda: "ran")
+    assert after.result(timeout=5.0) == "ran"
+    assert isinstance(failed.exception(), RuntimeError)
+    pool.close()
+
+
+def test_submit_after_close_raises() -> None:
+    pool = OrderedPool(lambda: 1)
+    pool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.submit(lambda: None)
