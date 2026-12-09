@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -1291,6 +1292,13 @@ def test_beside_the_write_the_gate_says_it_waits_and_stops_on_a_failed_catch_up(
         abort.set()  # as a failed catch-up does
         before_merge()
     assert "Shards of 00N-2025 written; waiting for its provenance copy before merging them" in caplog.messages
+
+
+def test_beside_the_write_a_failed_catch_up_blocks_the_merge_after_the_copy_succeeds(monkeypatch):
+    with pytest.raises(CatchUpAbortedTheWaitError), _beside(lambda **_copy: None, monkeypatch) as (before_merge, abort):
+        abort.set()  # as a failed catch-up does, just before the copy returns
+        time.sleep(0.05)
+        before_merge()
 
 
 @pytest.mark.parametrize("carried", [True, False], ids=["mosaics-with-the-record", "mosaics-without"])

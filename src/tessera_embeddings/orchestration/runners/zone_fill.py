@@ -573,9 +573,10 @@ def _provenance_beside_the_write(
                 log.info("Shards of %s written; waiting for its provenance copy before merging them", cell)
             while not copy.done() and not abort.wait(_COPY_GATE_POLL_S):
                 pass
-            if not copy.done():
+            if copy.done():
+                copy.result()  # a failed copy raises its own failure
+            if abort.is_set():  # a catch-up failed, even if the copy has since succeeded
                 raise CatchUpAbortedTheWaitError("a periodic catch-up failed while the write waited for provenance")
-            copy.result()
 
         try:
             yield before_merge, abort
