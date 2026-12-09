@@ -44,7 +44,7 @@ The opening phase was a serial loop over the staged tiles, about 0.2 vCPU: laten
 rate read in the copy's first two hours; the whole copy averaged 20.1 and took 7.52 h.
 
 **The shard write.** Its 32 workers used 87,137 CPU-seconds over 4,665 s, 18.7 cores on average
-(0.59 per worker); the runner family's per-minute maximum during it had a median of 20.3 vCPU, a
+(0.58 per worker); the runner family's per-minute maximum during it had a median of 20.3 vCPU, a
 peak of 24.1, and a memory peak of 79 GiB.
 
 **The runner during the copy.** Container Insights for the `yield-tessera-assembly-large-flow-runner-prod`
