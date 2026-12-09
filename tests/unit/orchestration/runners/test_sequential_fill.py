@@ -625,6 +625,30 @@ def test_inference_does_not_wait_for_assembly():
     assert len(assembled) == n, f"every cell must assemble once the hold lifts, got {assembled}"
 
 
+def test_the_trailing_assembly_backlog_is_logged_as_it_grows_and_drains(caplog):
+    """Each queued cell and each assembly start states the backlog, so a monitor can read it off the log."""
+    all_queued = threading.Event()
+
+    def held_assemble(handoff, prep):
+        all_queued.wait(timeout=5.0)
+        return {"zone": handoff.zone, "empty": False, "succeeded": len(handoff.results)}
+
+    def session(more_work, on_item_done):
+        results = _sync_session()(more_work, on_item_done)
+        all_queued.set()
+        return results
+
+    with caplog.at_level(logging.INFO, logger=LOG.name):
+        _run(_cells(3), session=session, assemble=held_assemble)
+    queued = [m for m in caplog.messages if "queued for trailing assembly" in m]
+    assert queued == [f"Cell 0{i}N-2025 queued for trailing assembly: {i} cell(s) pending" for i in (1, 2, 3)]
+    started = [m for m in caplog.messages if m.startswith("Trailing assembly of ")]
+    assert started[1:] == [
+        "Trailing assembly of 02N-2025 starting: 1 cell(s) waiting behind it",
+        "Trailing assembly of 03N-2025 starting: 0 cell(s) waiting behind it",
+    ]
+
+
 def test_sporadic_failures_below_cap_do_not_stop_the_run():
     """A couple of failures under the cap must NOT halt the feeder — every cell
     is still attempted (only a systematic failure trips the early stop).

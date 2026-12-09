@@ -303,7 +303,7 @@ _FEEDER_WAIT_S = 5.0
 #: sit above a dense cell's whole assembly or that cell would be re-dispatched forever.
 #: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``,
 #: ``context_docs/storage/provenance-at-zone-scale.md``.
-TRAILING_ASSEMBLY_CEILING_S = 8 * 3600.0
+TRAILING_ASSEMBLY_CEILING_S = 12 * 3600.0
 
 
 class TrailingAssemblyWedgedError(RuntimeError):
@@ -719,7 +719,11 @@ def fill_zones_sequential(
         failures itself. A zone that fails to ASSEMBLE keeps its mosaic: the retry re-derives
         its fingerprinted run_id from the mosaic's ingest marker and resumes its staged tiles.
         """
+        nonlocal assembly_pending
         cell, prep = tally.cell, tally.prep
+        with lock:
+            waiting = assembly_pending - 1
+        log.info("Trailing assembly of %s-%d starting: %d cell(s) waiting behind it", cell.zone, cell.year, waiting)
         try:
             handoff = complete_zone_inference(tally.plan, results=tally.results)
             _record_outcome(assemble(handoff, prep))
@@ -740,7 +744,6 @@ def fill_zones_sequential(
                 mosaic_cleaner.submit(_delete_mosaic, cell)
         finally:
             with lock:
-                nonlocal assembly_pending
                 assembly_pending -= 1
 
     def _delete_mosaic(cell: SequentialCell) -> None:
@@ -805,6 +808,13 @@ def fill_zones_sequential(
         with lock:
             assembly_pending += 1
             assembly_futures.append(finalizer.submit(_finalize, tally))
+            # Under the lock, so it precedes the finalizer's own "starting" line for this cell.
+            log.info(
+                "Cell %s-%d queued for trailing assembly: %d cell(s) pending",
+                tally.cell.zone,
+                tally.cell.year,
+                assembly_pending,
+            )
 
     def _settle(cell: SequentialCell, *, requeue: tuple[SequentialCell, int] | None = None) -> None:
         """One taken cell's inference outcome is decided — landed, failed, or re-queued. The ONLY
