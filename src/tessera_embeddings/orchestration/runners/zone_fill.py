@@ -522,7 +522,8 @@ def _mark_provenance_pending(
     (``cleanup_staging``, taken as yes when absent, and ``cleanup_mosaics``, taken as no). Credentials
     are not in it; whoever publishes derives them afresh. Written ONCE per run: a retry finds it and
     returns it as it is, because the health check ages a marker by when its object was last
-    written, and a rewrite would hide provenance that keeps failing.
+    written, and a rewrite would hide provenance that keeps failing. The first fill's ``cleanup``
+    therefore stands for the run, whatever a retry is told.
     """
     if not cell.registry_root or not cell.staging_base or not mosaic_snapshots:
         return None

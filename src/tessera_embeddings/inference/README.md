@@ -937,8 +937,10 @@ copied from has to outlive the cell:
   and refused tiles, the mosaic snapshots, where the store, the registry and the staging are,
   what its fill may delete once the record exists (`cleanup_staging`, and `cleanup_mosaics`: only
   a fill that ingested the mosaics may delete them), and `created_at`. It is everything a later
-  publication and cleanup need without the fill, and it holds no credentials. It is written once per run and never rewritten: the campaign health check in
-  yield-embeddings lists these markers and ages each by when its object was written.
+  publication and cleanup need without the fill, and it holds no credentials. It is written once
+  per run and never rewritten: the campaign health check in yield-embeddings lists these markers
+  and ages each by when its object was written. A retry of the run therefore deletes what its
+  first fill was allowed to, whatever the retry is told.
 - **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
   and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
   campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`.
