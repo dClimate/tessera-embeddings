@@ -407,8 +407,6 @@ def fill_zone_year_flow(
         "log": log,
         "run_id": run_id,
         "cleanup_staging": cleanup_staging,
-        # Recorded in the run's provenance marker, so a sweep can tell this fill has ended.
-        "owner_flow_run_id": str(flow_run_ctx.id) if flow_run_ctx.id else None,
         "n_assembly_workers": n_assembly_workers,
         "get_credentials": iam_icechunk_credentials,
         "s3_region": s3_region,

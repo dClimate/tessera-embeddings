@@ -514,15 +514,13 @@ def _mark_provenance_pending(
     refused: Collection[str],
     mosaic_snapshots: Mapping[str, str] | None,
     *,
-    owner_flow_run_id: str | None = None,
     cleanup_mosaics: bool = False,
 ) -> dict[str, Any] | None:
     """Write the run's pending marker and return it; ``None``, and nothing written, when no record is owed.
 
     The marker holds what :func:`settle_provenance` needs to publish the record without the fill
-    that wrote it: the run, the flow run that owns it (a sweep acts only once that has ended) and
-    whether the fill may delete the zone-year's mosaics. Credentials are not in it; whoever
-    publishes derives them afresh. Written ONCE
+    that wrote it: the run, and whether the fill may delete the zone-year's mosaics. Credentials are
+    not in it; whoever publishes derives them afresh. Written ONCE
     per run: a retry finds it and returns it as it is, because the health check ages a marker by
     when its object was last written, and a rewrite would hide provenance that keeps failing.
     """
@@ -544,7 +542,6 @@ def _mark_provenance_pending(
         "store_path": cell.store_path,
         "registry_root": cell.registry_root,
         "staging_base": cell.staging_base,
-        "owner_flow_run_id": owner_flow_run_id,
         "cleanup_mosaics": cleanup_mosaics,
         "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
@@ -658,13 +655,15 @@ def _published(
 
 
 def _run_recorded(cell: _ProvenanceCell) -> bool:
-    """Whether the store records ``cell``'s run: as the year's run, one a refill replaced, or an update.
+    """Whether the store records ``cell``'s zone-year complete, with its run in it.
 
-    The record lands in the commit after the shards', so a run that died between the two is not
-    recorded, and its retry still needs its staging.
+    As the year's run, one a refill replaced, or an update. A complete zone-year is never filled
+    again (:func:`plan_zone_inference` returns before any inference), so a run recorded in one will
+    never be resumed from its staging. The run record lands in the commit after the shards', so a
+    run that died between the two is not recorded, and its retry still needs its staging.
     """
     node = _open_zone(cell.store_path, cell.zone, get_credentials=cell.get_credentials, s3_region=cell.s3_region)[2]
-    if node is None:
+    if node is None or not cell_complete(node, cell.year, group_and_half(cell.zone)[1]):
         return False
     heads = year_runs(node.attrs.get("runs"), cell.year)
     updates = cast(dict, node.attrs.get(UPDATES_ATTR) or {}).get(str(cell.year), [])
@@ -681,19 +680,20 @@ def settle_provenance(
     copy_workers: int | None = None,
     cleanup_staging: bool = True,
     cleanup_mosaics: bool = False,
-    owner_ended: Callable[[str], bool] | None = None,
+    busy: Callable[[str, int], str | None] | None = None,
     run_id: str | None = None,
 ) -> dict[str, str]:
     """Finish what each pending marker under these zone-years' staging prefixes still owes. Never raises.
 
     The one place a marked run's staging and mosaics are deleted, and only on what storage says:
 
-    - **The flow run that owns the marker has not ended** (``owner_ended``, given the marker's
-      ``owner_flow_run_id``, is false or raises, or the marker names no owner): left alone. Its fill
-      may still be running its provenance, and a run's provenance must never run twice at once. A
-      marker's age cannot say this: a long fill outlives any threshold.
-    - **The store does not record the run:** left alone. Its fill's retry owns it and resumes from
-      its staging, whether or not its record is already published.
+    - **``busy(zone, year)`` gives a reason:** left alone, for that reason. A sweep passes it to
+      say a fill still running may be running this zone-year's provenance, which must never run
+      twice at once. Asked before the store is read, so a fill that completes the zone-year later
+      was already seen.
+    - **The store does not record the zone-year complete with this run in it**
+      (:func:`_run_recorded`): left alone. A re-run would resume from its staging, whether or not
+      its record is already published.
     - **Recorded, no record yet:** the record is published first (:func:`_publish_provenance`).
     - **Recorded, with its record:** the marker goes, then the run's staging (``cleanup_staging``),
       then the zone-year's mosaics once no run of it is marked, when ``cleanup_mosaics`` is set
@@ -701,8 +701,9 @@ def settle_provenance(
 
     A failure is logged and leaves that run as it was, so running this again is how it is retried,
     and running it again after it succeeded does nothing. ``run_id`` narrows it to that run's
-    marker, which is how a fill settles its own run as it lands, with no ``owner_ended``
-    (:func:`_provenance_beside_the_write`). Returns what happened to each marker, by its path.
+    marker, which is how a fill settles its own run as it lands
+    (:func:`_provenance_beside_the_write`). Returns what happened to each marker, by its path
+    (a staging prefix that could not be listed, by its own): ``"settled"``, or why it was not.
     """
     outcomes: dict[str, str] = {}
     for staging_base in staging_bases:
@@ -710,25 +711,25 @@ def settle_provenance(
             fs, markers = _pending_markers(staging_base)
         except Exception:
             log.exception("Could not list pending provenance under %s", staging_base)
+            outcomes[staging_base] = "failed: its markers could not be listed"
             continue
         for path in markers:
             if run_id is not None and path.rsplit("/", 2)[-2] != run_id:
                 continue
-            outcomes[path] = "failed, and kept as it was"
+            outcomes[path] = "failed (see the log), and kept as it was"
             try:
                 with fs.open(path) as f:
                     marker = json.load(f)
-                owner = marker.get("owner_flow_run_id")
-                if owner_ended is not None and not (owner and owner_ended(owner)):
-                    outcomes[path] = f"left alone: its owning flow run ({owner or 'not recorded'}) has not ended"
-                    continue
                 cell = _ProvenanceCell(
                     *(marker["store_path"], marker["staging_base"], marker["registry_root"]),
                     *(marker["zone"], int(marker["year"]), marker["run_id"]),
                     *(get_credentials, s3_region, marker["mode"]),
                 )
+                if busy is not None and (reason := busy(cell.zone, cell.year)):
+                    outcomes[path] = f"left alone: {reason}"
+                    continue
                 if not _run_recorded(cell):
-                    outcomes[path] = "left alone: the store does not record the run, so its fill's retry owns it"
+                    outcomes[path] = "left alone: the store does not record its zone-year complete with this run in it"
                     continue
                 if not _published(cell, marker, log, copy_workers=copy_workers):
                     continue
@@ -755,7 +756,6 @@ def _provenance_beside_the_write(
     *,
     defer: Callable[[threading.Thread], object] | None = None,
     copy_workers: int | None = None,
-    owner_flow_run_id: str | None = None,
     cleanup_staging: bool = True,
     cleanup_mosaics: bool = False,
 ) -> Generator[bool]:
@@ -776,9 +776,7 @@ def _provenance_beside_the_write(
     After a clean block the thread is handed to ``defer``, whose caller must join it before the
     process ends, or joined here when there is none.
     """
-    marker = _mark_provenance_pending(
-        cell, embedded, refused, mosaic_snapshots, owner_flow_run_id=owner_flow_run_id, cleanup_mosaics=cleanup_mosaics
-    )
+    marker = _mark_provenance_pending(cell, embedded, refused, mosaic_snapshots, cleanup_mosaics=cleanup_mosaics)
     if marker is None:
         yield False
         return
@@ -849,7 +847,6 @@ def fill_zone_year(
     fault: ArmedFault | None = None,
     input_coverage: dict | None = None,
     update: UpdateTarget | None = None,
-    owner_flow_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Fill one (zone, year): mask → inference → shard assembly → tag.
 
@@ -893,8 +890,6 @@ def fill_zone_year(
             (:mod:`tessera_embeddings.config.fault_injection`).
         update: Run a targeted update of this already-filled cell instead of filling it
             (:func:`plan_zone_inference`, :func:`assemble_zone_year`).
-        owner_flow_run_id: The Prefect flow run this fill is, for the run's provenance marker
-            (:func:`assemble_zone_year`).
 
     Returns:
         Summary dict: zone, year, run_id, snapshot_id, tag, tile counts,
@@ -930,7 +925,6 @@ def fill_zone_year(
         n_assembly_workers=n_assembly_workers,
         provenance_copy_workers=provenance_copy_workers,
         cleanup_staging=cleanup_staging,
-        owner_flow_run_id=owner_flow_run_id,
         get_credentials=get_credentials,
         s3_region=s3_region,
         fault=fault,
@@ -1587,9 +1581,6 @@ def assemble_zone_year(
     # Delete the zone-year's mosaics too once its provenance record is published. For a caller whose
     # own mosaic delete skips a zone-year with a pending marker (`delete_mosaics_unless_pending`).
     cleanup_mosaics: bool = False,
-    # The Prefect flow run this fill is, recorded in the run's provenance marker: a sweep leaves a
-    # marker alone until that flow run has ended. None, and no sweep will ever act on the marker.
-    owner_flow_run_id: str | None = None,
     # How to run the staging delete. None runs it INLINE, which on the trailing-assembly thread
     # makes the next cell's assembly wait out a multi-terabyte delete — measured at ~2 h per
     # cell in production. A caller with a pool passes its `submit` here and gets its assembly
@@ -1637,7 +1628,6 @@ def assemble_zone_year(
         log=log,
         defer=defer_provenance,
         copy_workers=provenance_copy_workers,
-        owner_flow_run_id=owner_flow_run_id,
         cleanup_staging=cleanup_staging,
         cleanup_mosaics=cleanup_mosaics,
     )

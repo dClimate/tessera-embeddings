@@ -1131,8 +1131,6 @@ def fill_zones_sequential_flow(
     # Prefect context, so reading the runtime id inside `_validate` would yield None for every
     # cell this cluster fills, and the validations would be untraceable back to the fill.
     validation_tag = validation_run_tag(flow_run_ctx.id)
-    # Likewise: recorded in each run's provenance marker, so a sweep can tell this fill has ended.
-    owner_flow_run_id = str(flow_run_ctx.id) if flow_run_ctx.id else None
     validation_target = ValidationTarget(paths, store_name, mask_name, s3_region)
 
     def _validate(zone: str, year: int, summary: dict[str, Any]) -> dict[str, Any]:
@@ -1184,7 +1182,6 @@ def fill_zones_sequential_flow(
                 s3_region=s3_region,
                 # A retagged cell's master is caught up in planning, in case its fill died before that.
                 registry_root=paths.optical_registry(store_path),
-                owner_flow_run_id=owner_flow_run_id,
             ),
         )
 
@@ -1208,7 +1205,6 @@ def fill_zones_sequential_flow(
             s3_region=s3_region,
             update=plan.target(zone, year, root=cast(str, update_root)),
             registry_root=paths.optical_registry(store_path),
-            owner_flow_run_id=owner_flow_run_id,
         )
 
     for zone, year in cells:
@@ -1552,7 +1548,6 @@ def fill_zones_sequential_flow(
                 # staging and mosaics itself once its record exists.
                 defer_provenance=provenance_threads.append,
                 cleanup_mosaics=delete_mosaics,
-                owner_flow_run_id=owner_flow_run_id,
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
             ),

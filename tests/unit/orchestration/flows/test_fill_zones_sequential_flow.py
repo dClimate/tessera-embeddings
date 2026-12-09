@@ -336,9 +336,7 @@ class TestPerCellValidation:
 
         monkeypatch.setattr(mod, "assemble_zone_year", assemble)
         monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
-        monkeypatch.setattr(mod.flow_run_ctx, "id", "fr-9", raising=False)
         _run(zones=["33N"], provenance_copy_workers=24)
-        assert seen["owner_flow_run_id"] == "fr-9", "no sweep could tell this fill had ended"
         assert seen.get("copied"), "the fill returned with its provenance copy still running"
         # The copy deletes the cell's mosaics itself, since the adapter's delete skips a cell with a marker.
         assert (seen["provenance_copy_workers"], seen["cleanup_mosaics"]) == (24, True)

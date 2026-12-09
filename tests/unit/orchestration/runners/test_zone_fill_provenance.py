@@ -74,7 +74,7 @@ class _Cell:
         )
 
     def assemble(self, handoff, **overrides):
-        kwargs = {"cleanup_mosaics": True, "owner_flow_run_id": "fr-1"} | overrides
+        kwargs = {"cleanup_mosaics": True} | overrides
         return zone_fill.assemble_zone_year(
             handoff,
             store_path=self.store,
@@ -91,9 +91,15 @@ class _Cell:
         self.copy = lambda **_kwargs: None
         self.copies.clear()
 
-    def sweep(self, owner_ended=lambda _owner: True):
-        """The sweep flow's call, with the owning flow run ended unless a test says otherwise."""
-        return zone_fill.settle_provenance([str(self.staging)], log=log, cleanup_mosaics=True, owner_ended=owner_ended)
+    def sweep(self, busy=None):
+        """The sweep flow's call, with no fill running unless a test says otherwise."""
+        return zone_fill.settle_provenance([str(self.staging)], log=log, cleanup_mosaics=True, busy=busy)
+
+    def mark_complete(self, complete: bool) -> None:
+        """Set or clear the zone-year's completeness mark in the store, as nothing but a fill's landing does."""
+        session = global_store.open_global_repo(self.store).writable_session("main")
+        zarr.open_group(session.store, mode="a")[ZONE].attrs["years_complete"] = [2025] if complete else []
+        session.commit("test: completeness")
 
     def kept(self) -> tuple[bool, bool, bool]:
         """Whether the run's marker, its staging and its mosaics are still there."""
@@ -145,7 +151,7 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
     )
     snapshots = {str(cell.mosaics / "reflectance.zarr"): "SNAP"}
     first = zone_fill._mark_provenance_pending(
-        provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots, owner_flow_run_id="fr-1", cleanup_mosaics=True
+        provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots, cleanup_mosaics=True
     )
     assert json.loads(cell.marker.read_text()) == first
     assert {k: v for k, v in first.items() if k != "created_at"} == {
@@ -159,7 +165,6 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
         "store_path": cell.store,
         "registry_root": cell.registry,
         "staging_base": str(cell.staging),
-        "owner_flow_run_id": "fr-1",
         "cleanup_mosaics": True,
     }
     assert datetime.datetime.fromisoformat(first["created_at"]).utcoffset() == datetime.timedelta(0)
@@ -181,7 +186,7 @@ def test_a_failed_copy_leaves_the_run_committed_and_what_it_reads_in_place(cell,
     assert f"Provenance FAILED for zone={ZONE} year=2025 run_id=r1: " in caplog.text
     assert "sweep-pending-provenance" in caplog.text
     # A sweep whose copy fails too deletes nothing either.
-    assert list(cell.sweep().values()) == ["failed, and kept as it was"]
+    assert list(cell.sweep().values()) == ["failed (see the log), and kept as it was"]
     assert cell.kept() == (True, True, True) and len(cell.copies) == 2
 
 
@@ -223,26 +228,26 @@ def test_a_fill_that_fails_after_its_commit_deletes_nothing_and_the_sweep_settle
     assert cell.kept() == (False, False, False) and len(cell.copies) == 1
 
 
-def _unreachable(_owner):
-    raise RuntimeError("the Prefect API did not answer")
-
-
-@pytest.mark.parametrize(
-    ("owner", "owner_ended", "outcome"),
-    [
-        ("fr-1", lambda owner: owner != "fr-1", "left alone: its owning flow run (fr-1) has not ended"),
-        ("fr-1", _unreachable, "failed, and kept as it was"),
-        (None, lambda _owner: True, "left alone: its owning flow run (not recorded) has not ended"),
-    ],
-    ids=["still running", "lookup failed", "no owner recorded"],
-)
-def test_the_sweep_acts_only_once_the_flow_run_that_owns_the_marker_has_ended(cell, owner, owner_ended, outcome):
-    """That fill may still be running the run's provenance, however old the marker is."""
-    cell.fail_in_its_fill(owner_flow_run_id=owner)
-    assert list(cell.sweep(owner_ended).values()) == [outcome]
+def test_the_sweep_leaves_a_zone_year_a_live_fill_lists_or_the_store_does_not_record_complete(cell):
+    """A fill may still be running its provenance, and a re-run of an incomplete zone-year needs its staging."""
+    cell.fail_in_its_fill()
+    asked: list = []
+    listed = cell.sweep(lambda zone, year: asked.append((zone, year)) or "a fill lists it")
+    assert list(listed.values()) == ["left alone: a fill lists it"] and asked == [(ZONE, 2025)]
+    cell.mark_complete(False)
+    [outcome] = cell.sweep().values()
+    assert outcome.startswith("left alone: the store does not record its zone-year complete")
     assert cell.kept() == (True, True, True) and cell.copies == []
-    if owner:
-        assert list(cell.sweep().values()) == ["settled"] and cell.kept() == (False, False, False)
+    cell.mark_complete(True)
+    assert list(cell.sweep(lambda *_cell: None).values()) == ["settled"] and cell.kept() == (False, False, False)
+
+
+def test_a_staging_prefix_that_cannot_be_listed_is_reported_not_passed_over(cell, monkeypatch):
+    def unlistable(_base):
+        raise PermissionError("AccessDenied")
+
+    monkeypatch.setattr(zone_fill, "_pending_markers", unlistable)
+    assert cell.sweep() == {str(cell.staging): "failed: its markers could not be listed"}
 
 
 def test_the_sweep_keeps_mosaics_the_fill_was_not_allowed_to_delete(cell):
@@ -290,9 +295,7 @@ def test_the_sweep_settles_only_a_committed_run_and_copies_only_a_missing_record
         provenance_cell = zone_fill._ProvenanceCell(
             cell.store, str(cell.staging), cell.registry, ZONE, 2025, cell.RUN, None, None
         )
-        zone_fill._mark_provenance_pending(
-            provenance_cell, ["chunk_0_0", "chunk_1_1"], [], handoff.mosaic_snapshots, owner_flow_run_id="fr-1"
-        )
+        zone_fill._mark_provenance_pending(provenance_cell, ["chunk_0_0", "chunk_1_1"], [], handoff.mosaic_snapshots)
     if recorded:
         cell.record.parent.mkdir(parents=True, exist_ok=True)
         cell.record.touch()

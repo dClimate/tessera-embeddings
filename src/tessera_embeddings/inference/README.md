@@ -934,17 +934,17 @@ copied from has to outlive the cell:
 
 - **The pending marker.** Before provenance and the write start, the run writes
   `{staging_base}/{run_id}/provenance_pending.json`: the zone, year, run id and mode, the embedded
-  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are, the
-  Prefect flow run that owns it (`owner_flow_run_id`), whether its fill may delete the zone-year's
-  mosaics (`cleanup_mosaics`: only a fill that ingested them may), and `created_at`. It is
-  everything a later publication needs without the fill, and it holds no credentials. It is written once per run and never rewritten: the campaign health check in
+  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are,
+  whether its fill may delete the zone-year's mosaics (`cleanup_mosaics`: only a fill that ingested
+  them may), and `created_at`. It is everything a later publication needs without the fill, and it
+  holds no credentials. It is written once per run and never rewritten: the campaign health check in
   yield-embeddings lists these markers and ages each by when its object was written.
 - **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
   and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
   campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`.
 - **Settling.** `settle_provenance` is the one place a marked run's staging and mosaics are deleted,
-  and it decides from storage. A run the store does not record is left to its fill's retry. A
-  recorded run with no record has it published first. A recorded run with its record loses its
+  and it decides from storage. A run is left to its fill's retry unless the store records its
+  zone-year complete with the run in it. A recorded run with no record has it published first. A recorded run with its record loses its
   marker, then its staging, then its zone-year's mosaics once no run of the zone-year is marked.
   Provenance's thread settles its own run once provenance and the write have both ended cleanly,
   whichever is second, and a chained fill waits for those threads before it returns, each for at
@@ -963,12 +963,21 @@ What can go wrong, and what is left behind:
 **The sweep.** A marker that outlives its fill is finished by the `sweep-pending-provenance` flow
 (`orchestration/prefect/flows/sweep_pending_provenance.py`), run by hand when the health check
 alerts; nothing schedules it. It applies `settle_provenance` to every staged zone-year in scope
-(`zones`, `years`, or an `update`'s own staging), but only to a marker whose owning flow run has
-reached a terminal state, which it asks Prefect. A fill that is still running may be running that
-run's provenance, and a run's provenance must never run twice at once; a marker's age cannot say
-so, since a long fill outlives any threshold. A marker with no owner, or whose owner cannot be
-looked up, is left alone and reported. The sweep deletes a zone-year's mosaics only where the
-marker says its fill was allowed to. Running it again does nothing more.
+(`zones`, `years`, or an `update`'s own staging). It can run while a campaign does, because it
+acts on a marker only when both of these hold:
+
+1. The store records the marker's zone-year complete, with the marker's run in it. A complete
+   zone-year is never filled again, so nothing will resume from that run's staging. A run that
+   committed its shards but died before the zone-year was marked complete is left alone.
+2. No fill flow run that has not ended lists the zone-year in its parameters, which it asks Prefect.
+   Such a fill may still be running that run's provenance, and a run's provenance must never run
+   twice at once.
+
+Every other marker is left alone and logged with its reason, and the flow run then ends FAILED with
+`ProvenanceSweepIncompleteError` naming each one, so that what was left is followed up; a sweep
+that settled everything ends COMPLETED. It refuses to start while another sweep has not ended. It
+deletes a zone-year's mosaics only where the marker says its fill was allowed to. Running it again
+does nothing more.
 Timings and the sizing are in
 [`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
 
