@@ -78,6 +78,7 @@ from tessera_embeddings.orchestration.prefect.flows._child_runs import (
 from tessera_embeddings.orchestration.prefect.flows._overrides import set_overrides
 from tessera_embeddings.orchestration.prefect.flows.ingest_zone_year import IngestDeployments
 from tessera_embeddings.orchestration.runners.zone_fill import (
+    delete_mosaics_unless_pending,
     zone_has_live_tiles,
     zone_live_tile_count,
     zone_work_weight,
@@ -91,7 +92,6 @@ from tessera_embeddings.storage.campaign import (
     zone_year_tag,
 )
 from tessera_embeddings.storage.global_store import open_global_repo, set_saved_manifest_preload, store_model_version
-from tessera_embeddings.storage.object_store import delete_prefix
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS
 from tessera_embeddings.storage.update import (
     UpdatePlan,
@@ -1144,6 +1144,12 @@ async def run_global_campaign(
             # start that has work, so a campaign never inherits a pause left behind.
             _upsert_limit(inference_pause_gate, 1, what="inference pause (1 = running)", log=log)
 
+    # Where this campaign's fills stage, the campaign's root or the update's own: a run still owing
+    # its provenance record leaves a marker there, and its mosaics are not an orphan's to reclaim.
+    staging_root = (
+        paths.update_staging(plan.name, store_path) if plan is not None else f"{paths.outputs.rstrip('/')}/staging"
+    )
+
     # Orphan-mosaic recovery: a per-cell cleanup that failed after tagging leaves the mosaic
     # behind, and that cell has left `work`, so it is never retried. Best-effort sweep of
     # complete-and-tagged cells in scope, or of an update's finished cells under its own root.
@@ -1165,14 +1171,10 @@ async def run_global_campaign(
                 if (z, y) not in work_set and status.has(z, y) and zone_year_tag(z, y) in existing_tags
             ]
         for z, y in finished:
-            delete_prefix(
-                f"{mosaic_root.rstrip('/')}/mosaics/{z}/{y}",
-                log=log,
-                # Campaign buckets have versioning OFF (measured; the CDK creates them
-                # that way, Icechunk carrying its own history), so all-versions buys
-                # nothing here and costs a heavier request pattern and a wider
-                # permission. Asserted at the call site rather than assumed by default.
-                all_versions=False,
+            # Not a cell with a run still owing its provenance record, which is copied from these
+            # mosaics; whatever publishes the record deletes them then.
+            delete_mosaics_unless_pending(
+                f"{mosaic_root.rstrip('/')}/mosaics/{z}/{y}", f"{staging_root}/{z}/{y}", log=log
             )
         log.info("Orphan-mosaic sweep: reclaimed %d completed-cell mosaic prefix(es)", len(finished))
 

@@ -298,9 +298,10 @@ _FEEDER_WAIT_S = 5.0
 
 #: The most wall-clock ONE trailing assembly may take before the backlog drain gives up on it.
 #: One-sided: the fork watchdog already fails a stalled WRITE in thirty minutes, so only a hang it
-#: cannot unwind reaches this. It covers the whole cell, provenance copy included. A healthy cell
-#: that reaches it is abandoned and re-dispatched, and its copy starts again from nothing, so it must
-#: sit above a dense cell's whole assembly or that cell would be re-dispatched forever.
+#: cannot unwind reaches this. A healthy cell that reaches it is abandoned and re-dispatched, so it
+#: must sit above a dense cell's whole assembly, which shares its host with the cell's provenance,
+#: or that cell would be re-dispatched forever. Also the longest a fill waits for one cell's
+#: provenance before it returns (:func:`join_provenance`).
 #: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``,
 #: ``context_docs/storage/provenance-at-zone-scale.md``.
 TRAILING_ASSEMBLY_CEILING_S = 12 * 3600.0
@@ -390,6 +391,31 @@ def drain_trailing_assemblies(
             _diagnose_wedge_off_thread(log, ceiling_s, n)
             raise TrailingAssemblyWedgedError(n)
         pending = [f for f in pending if not f.done()]
+
+
+def join_provenance(
+    threads: Iterable[threading.Thread],
+    *,
+    ceiling_s: float | None = None,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+) -> None:
+    """Wait for a fill's provenance threads before it returns, each for at most ``ceiling_s``.
+
+    ``None`` reads :data:`TRAILING_ASSEMBLY_CEILING_S` at call time. One still running then is
+    left behind with the rest: each is a daemon thread and ends with the process, its run keeps its
+    marker, staging and mosaics until the ``sweep-pending-provenance`` flow runs it again.
+    """
+    ceiling_s = TRAILING_ASSEMBLY_CEILING_S if ceiling_s is None else ceiling_s
+    for thread in threads:
+        thread.join(ceiling_s)
+        if thread.is_alive():
+            log.error(
+                "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill ends without it and "
+                "any behind it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
+                thread.name,
+                ceiling_s / 3600.0,
+            )
+            return
 
 
 def fill_zones_sequential(

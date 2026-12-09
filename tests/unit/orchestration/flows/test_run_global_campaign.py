@@ -122,7 +122,12 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(mod, "arun_deployment", fake_arun)
 
-    monkeypatch.setattr(mod, "delete_prefix", lambda uri, **k: rec["deletes"].append(uri))
+    # Each mosaic delete, and the staging prefix whose pending-provenance markers it is conditional on.
+    monkeypatch.setattr(
+        mod,
+        "delete_mosaics_unless_pending",
+        lambda uri, staging, **k: (rec["deletes"].append(uri), rec.setdefault("guards", []).append(staging)),
+    )
     # The fleet-wide caps are real Prefect API writes; record them instead.
     monkeypatch.setattr(
         mod, "_upsert_limit", lambda name, limit, **k: rec.setdefault("limits", []).append((name, limit))
@@ -719,6 +724,8 @@ class TestAnUpdateAcrossClusters:
             mod.run_global_campaign.fn(paths=_PATHS, **_AMI, update="u1", sweep_orphan_mosaics=True, allow_s2_only=True)
         )
         assert "s3://in/updates/u1/mosaics/01N/2025" in update_wired["deletes"]
+        # Conditional on the update's own staging: a run there still owing its provenance keeps its mosaics.
+        assert all(g.startswith("s3://out/staging/updates/u1/") for g in update_wired["guards"]), update_wired["guards"]
         assert all(d.startswith("s3://in/updates/u1/") for d in update_wired["deletes"]), update_wired["deletes"]
         # 03N/2024 is out of the work list too, but the campaign has yet to fill it, so its mosaic may yet be used.
         assert "s3://in/updates/u1/mosaics/03N/2024" not in update_wired["deletes"]

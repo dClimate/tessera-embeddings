@@ -34,12 +34,26 @@ def _adapter(**over):
         deployment="ingest-zone-year/ingest-zone-year",
         params_for=lambda z, y: {"zone": z, "year": y},
         inputs_bucket="s3://in",
+        staging_root="s3://out/staging",
         cleanup_mosaics=True,
         width=lambda: 2,
         log=logging.getLogger("test-adapter"),
     )
     kwargs.update(over)
     return mod._DeploymentCellInputs(**kwargs)
+
+
+def test_cleanup_deletes_a_cells_mosaics_unless_a_run_of_it_still_owes_its_provenance(monkeypatch):
+    """The check is `delete_mosaics_unless_pending`'s, against the cell's own staging prefix."""
+    seen: list = []
+    monkeypatch.setattr(
+        mod, "delete_mosaics_unless_pending", lambda mosaics, staging, **k: seen.append((mosaics, staging, k["strict"]))
+    )
+    adapter = _adapter()
+    adapter._futures[("33N", 2025)] = Future()
+    adapter.cleanup("33N", 2025)
+    adapter.cleanup("34N", 2025)  # never ingested here, so not this adapter's to delete
+    assert seen == [("s3://in/mosaics/33N/2025", "s3://out/staging/33N/2025", True)]
 
 
 class _FakeClient:

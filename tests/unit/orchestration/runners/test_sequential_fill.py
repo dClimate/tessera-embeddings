@@ -649,6 +649,23 @@ def test_the_trailing_assembly_backlog_is_logged_as_it_grows_and_drains(caplog):
     ]
 
 
+def test_a_fill_stops_waiting_for_a_provenance_copy_at_the_ceiling(caplog):
+    """A finished copy costs nothing; one still running at the ceiling is named and left to the sweep."""
+    release = threading.Event()
+    finished = threading.Thread(target=lambda: None)
+    wedged = threading.Thread(target=release.wait, name="provenance-01N-2025", daemon=True)
+    finished.start()
+    wedged.start()
+    try:
+        with caplog.at_level(logging.ERROR, logger=LOG.name):
+            run_under_deadline(10, lambda: mod.join_provenance([finished], ceiling_s=0.05, log=LOG))
+            assert caplog.messages == []
+            run_under_deadline(10, lambda: mod.join_provenance([finished, wedged], ceiling_s=0.05, log=LOG))
+        assert "PROVENANCE ABANDONED: provenance-01N-2025 is still running" in caplog.text
+    finally:
+        release.set()
+
+
 def test_sporadic_failures_below_cap_do_not_stop_the_run():
     """A couple of failures under the cap must NOT halt the feeder — every cell
     is still attempted (only a systematic failure trips the early stop).
