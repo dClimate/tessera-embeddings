@@ -934,9 +934,10 @@ copied from has to outlive the cell:
 
 - **The pending marker.** Before provenance and the write start, the run writes
   `{staging_base}/{run_id}/provenance_pending.json`: the zone, year, run id and mode, the embedded
-  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are, and
-  `created_at`. It is everything a later publication needs without the fill, and it holds no
-  credentials. It is written once per run and never rewritten: the campaign health check in
+  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are, the
+  Prefect flow run that owns it (`owner_flow_run_id`), whether its fill may delete the zone-year's
+  mosaics (`cleanup_mosaics`: only a fill that ingested them may), and `created_at`. It is
+  everything a later publication needs without the fill, and it holds no credentials. It is written once per run and never rewritten: the campaign health check in
   yield-embeddings lists these markers and ages each by when its object was written.
 - **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
   and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
@@ -962,9 +963,12 @@ What can go wrong, and what is left behind:
 **The sweep.** A marker that outlives its fill is finished by the `sweep-pending-provenance` flow
 (`orchestration/prefect/flows/sweep_pending_provenance.py`), run by hand when the health check
 alerts; nothing schedules it. It applies `settle_provenance` to every staged zone-year in scope
-(`zones`, `years`, or an `update`'s own staging) and leaves alone any marker written less than
-`min_age_hours` ago, which defaults to the fill's ceiling: a younger marker may belong to provenance
-still running, and a run's provenance must never run twice at once. Running it again does nothing more.
+(`zones`, `years`, or an `update`'s own staging), but only to a marker whose owning flow run has
+reached a terminal state, which it asks Prefect. A fill that is still running may be running that
+run's provenance, and a run's provenance must never run twice at once; a marker's age cannot say
+so, since a long fill outlives any threshold. A marker with no owner, or whose owner cannot be
+looked up, is left alone and reported. The sweep deletes a zone-year's mosaics only where the
+marker says its fill was allowed to. Running it again does nothing more.
 Timings and the sizing are in
 [`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
 

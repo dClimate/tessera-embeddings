@@ -5,9 +5,10 @@ provenance, so a run can be committed with no record yet. Until the record exist
 pending marker in its staging prefix, and its staging and mosaics, which provenance reads, are not
 deleted (``orchestration/runners/zone_fill.py``). A fill normally settles its own runs before it
 returns. A marker outlives its fill when provenance failed, or the fill died or stopped waiting with
-provenance still running, and the campaign health check alerts on one that old. This flow is the
+provenance still running, and the campaign health check alerts on an old one. This flow is the
 answer to that alert: it applies :func:`~tessera_embeddings.orchestration.runners.zone_fill.settle_provenance`
-to every staged zone-year in scope.
+to every staged zone-year in scope, acting only on a marker whose fill has ended. Each marker names
+the flow run that wrote it, and this flow asks Prefect for that run's state.
 
 No cluster: provenance runs on this flow's own runner, on ``copy_workers`` processes. It writes the
 provenance store beside the registry and deletes staging and mosaics, so it needs the role a
@@ -17,13 +18,22 @@ campaign fill runs under, and a dense zone-year's provenance wants that fill's h
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 import fsspec
 from prefect import flow, get_run_logger
+from prefect.client.orchestration import get_client
 
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.orchestration.runners.zone_fill import settle_provenance
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
+
+
+def flow_run_ended(flow_run_id: str) -> bool:
+    """Whether that flow run has reached a terminal state: completed, failed, crashed or cancelled."""
+    with get_client(sync_client=True) as client:
+        state = client.read_flow_run(UUID(flow_run_id)).state
+    return state is not None and state.is_final()
 
 
 def staged_zone_years(staging_root: str, zones: list[str] | None, years: list[int] | None) -> list[str]:
@@ -53,7 +63,6 @@ def sweep_pending_provenance(
     paths: BucketPaths,
     zones: list[str] | None = None,
     years: list[int] | None = None,
-    min_age_hours: float = 12.0,
     update: str | None = None,
     store_name: str = "tessera",
     copy_workers: int | None = None,
@@ -61,22 +70,22 @@ def sweep_pending_provenance(
     cleanup_mosaics: bool = True,
     s3_region: str | None = None,
 ) -> dict[str, Any]:
-    """Settle every pending provenance marker in scope that is at least ``min_age_hours`` old.
+    """Settle every pending provenance marker in scope whose fill has ended.
+
+    A marker whose owning flow run is still running is left alone, at any age: that fill may be
+    running the run's provenance, which must never run twice at once. So is one that names no
+    owner, or whose owner cannot be looked up. The result says which.
 
     Args:
         paths: Deployment storage contract. Markers are looked for under ``{outputs}/staging``.
         zones: Fill zones to sweep, e.g. ``["utm48n"]``; default every zone with staging.
         years: Years to sweep; default every year with staging.
-        min_age_hours: Leave a marker written more recently than this alone. A fill waits for its
-            own provenance for up to its trailing-assembly ceiling, so a marker younger than that may
-            belong to provenance still running, and a run's provenance must never run twice at once. Lower it
-            only when the fill that wrote the marker is known to have ended.
         update: Sweep this targeted update's staging instead of the campaign's.
         store_name: Global-store repo basename; only an update's staging root depends on it.
         copy_workers: Processes for each run's provenance; default the publication's own.
         cleanup_staging: Delete a settled run's staging.
-        cleanup_mosaics: Delete a settled zone-year's mosaics once no run of it is marked. Turn
-            off where the mosaics were not ingested by the campaign and are not its to delete.
+        cleanup_mosaics: Delete a settled zone-year's mosaics once no run of it is marked, where the
+            marker says its fill was allowed to (it ingested them). Turn off to keep them regardless.
         s3_region: Region of the stores, when it is not Icechunk's default.
 
     Returns:
@@ -102,7 +111,7 @@ def sweep_pending_provenance(
         copy_workers=copy_workers,
         cleanup_staging=cleanup_staging,
         cleanup_mosaics=cleanup_mosaics,
-        min_age_hours=min_age_hours,
+        owner_ended=flow_run_ended,
     )
     for path, outcome in markers.items():
         log.info("Pending provenance %s: %s", path, outcome)

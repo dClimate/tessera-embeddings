@@ -5,9 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-import os
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -76,21 +74,26 @@ class _Cell:
         )
 
     def assemble(self, handoff, **overrides):
+        kwargs = {"cleanup_mosaics": True, "owner_flow_run_id": "fr-1"} | overrides
         return zone_fill.assemble_zone_year(
             handoff,
             store_path=self.store,
             staging_base=str(self.staging),
             registry_root=self.registry,
             log=log,
-            cleanup_mosaics=True,
-            **overrides,
+            **kwargs,
         )
 
-    def sweep(self, min_age_hours: float = 0):
-        """The sweep flow's call; any age by default, where a test's marker is seconds old."""
-        return zone_fill.settle_provenance(
-            [str(self.staging)], log=log, cleanup_mosaics=True, min_age_hours=min_age_hours
-        )
+    def fail_in_its_fill(self, handoff=None, **overrides):
+        """A fill whose provenance failed: committed, with its marker and no record."""
+        self.copy = lambda **_kwargs: (_ for _ in ()).throw(ProvenanceCheckError("failed in its fill"))
+        self.assemble(handoff or self.infer(), **overrides)
+        self.copy = lambda **_kwargs: None
+        self.copies.clear()
+
+    def sweep(self, owner_ended=lambda _owner: True):
+        """The sweep flow's call, with the owning flow run ended unless a test says otherwise."""
+        return zone_fill.settle_provenance([str(self.staging)], log=log, cleanup_mosaics=True, owner_ended=owner_ended)
 
     def kept(self) -> tuple[bool, bool, bool]:
         """Whether the run's marker, its staging and its mosaics are still there."""
@@ -121,6 +124,7 @@ def test_the_run_commits_and_tags_without_waiting_for_its_copy(cell, monkeypatch
     summary = cell.assemble(cell.infer(), defer_provenance=copies.append)
 
     assert summary["tag"] and zone_fill.zone_year_complete(cell.store, ZONE, 2025)
+    assert copies[0].name == f"provenance-{ZONE}-2025-r1", "the thread a fill abandons is logged by this name"
     [run] = cell.copies
     assert (run.embedded, run.refused, run.mode) == (["chunk_0_0", "chunk_1_1"], [], "fill")
     assert sorted(Path(path).name for path in run.mosaic_snapshots) == [
@@ -140,7 +144,9 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
         cell.store, str(cell.staging), cell.registry, ZONE, 2025, "r1", None, None
     )
     snapshots = {str(cell.mosaics / "reflectance.zarr"): "SNAP"}
-    first = zone_fill._mark_provenance_pending(provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots)
+    first = zone_fill._mark_provenance_pending(
+        provenance_cell, ["chunk_1_1", "chunk_0_0"], [], snapshots, owner_flow_run_id="fr-1", cleanup_mosaics=True
+    )
     assert json.loads(cell.marker.read_text()) == first
     assert {k: v for k, v in first.items() if k != "created_at"} == {
         "zone": ZONE,
@@ -153,6 +159,8 @@ def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
         "store_path": cell.store,
         "registry_root": cell.registry,
         "staging_base": str(cell.staging),
+        "owner_flow_run_id": "fr-1",
+        "cleanup_mosaics": True,
     }
     assert datetime.datetime.fromisoformat(first["created_at"]).utcoffset() == datetime.timedelta(0)
     # A retry must not reset the age the health check reads off the object.
@@ -209,14 +217,38 @@ def test_a_fill_that_fails_after_its_commit_deletes_nothing_and_the_sweep_settle
     with pytest.raises(RuntimeError, match="the tag failed"):
         cell.assemble(cell.infer())
     assert cell.kept() == (True, True, True)
-    # A fill settles its own run only, and the default age leaves a marker this recent to its fill.
-    assert zone_fill.settle_provenance([str(cell.staging)], log=log, min_age_hours=0, run_id="another") == {}
-    [outcome] = cell.sweep(min_age_hours=12).values()
-    assert outcome.startswith("left alone: written less than 12 h ago") and cell.kept() == (True, True, True)
-    old = time.time() - 13 * 3600
-    os.utime(cell.marker, (old, old))
-    assert list(cell.sweep(min_age_hours=12).values()) == ["settled"]
+    # A fill settles its own run only.
+    assert zone_fill.settle_provenance([str(cell.staging)], log=log, run_id="another") == {}
+    assert list(cell.sweep().values()) == ["settled"]
     assert cell.kept() == (False, False, False) and len(cell.copies) == 1
+
+
+def _unreachable(_owner):
+    raise RuntimeError("the Prefect API did not answer")
+
+
+@pytest.mark.parametrize(
+    ("owner", "owner_ended", "outcome"),
+    [
+        ("fr-1", lambda owner: owner != "fr-1", "left alone: its owning flow run (fr-1) has not ended"),
+        ("fr-1", _unreachable, "failed, and kept as it was"),
+        (None, lambda _owner: True, "left alone: its owning flow run (not recorded) has not ended"),
+    ],
+    ids=["still running", "lookup failed", "no owner recorded"],
+)
+def test_the_sweep_acts_only_once_the_flow_run_that_owns_the_marker_has_ended(cell, owner, owner_ended, outcome):
+    """That fill may still be running the run's provenance, however old the marker is."""
+    cell.fail_in_its_fill(owner_flow_run_id=owner)
+    assert list(cell.sweep(owner_ended).values()) == [outcome]
+    assert cell.kept() == (True, True, True) and cell.copies == []
+    if owner:
+        assert list(cell.sweep().values()) == ["settled"] and cell.kept() == (False, False, False)
+
+
+def test_the_sweep_keeps_mosaics_the_fill_was_not_allowed_to_delete(cell):
+    """A fill that did not ingest its mosaics says so in the marker, and no sweep overrides it."""
+    cell.fail_in_its_fill(cleanup_mosaics=False)
+    assert list(cell.sweep().values()) == ["settled"] and cell.kept() == (False, False, True)
 
 
 def test_a_failed_write_stops_its_copy_before_the_failure_surfaces(cell, monkeypatch, caplog):
@@ -253,15 +285,14 @@ def test_the_sweep_settles_only_a_committed_run_and_copies_only_a_missing_record
 ):
     handoff = cell.infer()
     if committed:
-        # A fill whose copy failed: committed, with its marker and no record.
-        cell.copy = lambda **_kwargs: (_ for _ in ()).throw(ProvenanceCheckError("failed in its fill"))
-        cell.assemble(handoff)
-        cell.copy = lambda **_kwargs: None
+        cell.fail_in_its_fill(handoff)
     else:
         provenance_cell = zone_fill._ProvenanceCell(
             cell.store, str(cell.staging), cell.registry, ZONE, 2025, cell.RUN, None, None
         )
-        zone_fill._mark_provenance_pending(provenance_cell, ["chunk_0_0", "chunk_1_1"], [], handoff.mosaic_snapshots)
+        zone_fill._mark_provenance_pending(
+            provenance_cell, ["chunk_0_0", "chunk_1_1"], [], handoff.mosaic_snapshots, owner_flow_run_id="fr-1"
+        )
     if recorded:
         cell.record.parent.mkdir(parents=True, exist_ok=True)
         cell.record.touch()

@@ -174,8 +174,10 @@ cell's whole assembly would re-dispatch that cell forever.
   the run committed, with its marker, staging and mosaics. A failed write is logged, then provenance
   is told to stop at its next progress check and is waited for, with no timeout, and nothing is
   deleted. A marker that outlives its fill is finished by the `sweep-pending-provenance` flow, run
-  by hand when yield-embeddings' health check alerts on a marker older than 12 hours; the flow
-  leaves younger markers alone, since their fill may still be running provenance for them.
+  by hand when yield-embeddings' health check alerts on a marker older than 12 hours. The flow acts
+  only on a marker whose owning flow run, named in the marker, has reached a terminal state in
+  Prefect: a fill that is still running may be running that run's provenance, and a long fill can
+  hold a marker past any age threshold.
 - **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
   `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
 - `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.

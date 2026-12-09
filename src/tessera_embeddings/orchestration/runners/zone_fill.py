@@ -513,11 +513,16 @@ def _mark_provenance_pending(
     embedded: Collection[str],
     refused: Collection[str],
     mosaic_snapshots: Mapping[str, str] | None,
+    *,
+    owner_flow_run_id: str | None = None,
+    cleanup_mosaics: bool = False,
 ) -> dict[str, Any] | None:
     """Write the run's pending marker and return it; ``None``, and nothing written, when no record is owed.
 
     The marker holds what :func:`settle_provenance` needs to publish the record without the fill
-    that wrote it. Credentials are not in it; whoever publishes derives them afresh. Written ONCE
+    that wrote it: the run, the flow run that owns it (a sweep acts only once that has ended) and
+    whether the fill may delete the zone-year's mosaics. Credentials are not in it; whoever
+    publishes derives them afresh. Written ONCE
     per run: a retry finds it and returns it as it is, because the health check ages a marker by
     when its object was last written, and a rewrite would hide provenance that keeps failing.
     """
@@ -539,6 +544,8 @@ def _mark_provenance_pending(
         "store_path": cell.store_path,
         "registry_root": cell.registry_root,
         "staging_base": cell.staging_base,
+        "owner_flow_run_id": owner_flow_run_id,
+        "cleanup_mosaics": cleanup_mosaics,
         "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
     fs.makedirs(run_dir, exist_ok=True)
@@ -674,29 +681,30 @@ def settle_provenance(
     copy_workers: int | None = None,
     cleanup_staging: bool = True,
     cleanup_mosaics: bool = False,
-    min_age_hours: float = 12.0,
+    owner_ended: Callable[[str], bool] | None = None,
     run_id: str | None = None,
 ) -> dict[str, str]:
     """Finish what each pending marker under these zone-years' staging prefixes still owes. Never raises.
 
     The one place a marked run's staging and mosaics are deleted, and only on what storage says:
 
-    - **The marker was written less than ``min_age_hours`` ago:** left alone. Its fill may still be
-      running its provenance, and a run's provenance must never run twice at once. A fill waits for
-      its own no longer than its trailing-assembly ceiling, which the default matches.
+    - **The flow run that owns the marker has not ended** (``owner_ended``, given the marker's
+      ``owner_flow_run_id``, is false or raises, or the marker names no owner): left alone. Its fill
+      may still be running its provenance, and a run's provenance must never run twice at once. A
+      marker's age cannot say this: a long fill outlives any threshold.
     - **The store does not record the run:** left alone. Its fill's retry owns it and resumes from
       its staging, whether or not its record is already published.
     - **Recorded, no record yet:** the record is published first (:func:`_publish_provenance`).
     - **Recorded, with its record:** the marker goes, then the run's staging (``cleanup_staging``),
-      then the zone-year's mosaics (``cleanup_mosaics``) once no run of it is marked.
+      then the zone-year's mosaics once no run of it is marked, when ``cleanup_mosaics`` is set
+      here AND in the marker: only a fill that ingested the mosaics may have them deleted.
 
     A failure is logged and leaves that run as it was, so running this again is how it is retried,
     and running it again after it succeeded does nothing. ``run_id`` narrows it to that run's
-    marker: a fill settles its own run, at any age, as it lands
+    marker, which is how a fill settles its own run as it lands, with no ``owner_ended``
     (:func:`_provenance_beside_the_write`). Returns what happened to each marker, by its path.
     """
     outcomes: dict[str, str] = {}
-    newest = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=min_age_hours)
     for staging_base in staging_bases:
         try:
             fs, markers = _pending_markers(staging_base)
@@ -708,11 +716,12 @@ def settle_provenance(
                 continue
             outcomes[path] = "failed, and kept as it was"
             try:
-                if fs.modified(path) > newest:
-                    outcomes[path] = f"left alone: written less than {min_age_hours:g} h ago"
-                    continue
                 with fs.open(path) as f:
                     marker = json.load(f)
+                owner = marker.get("owner_flow_run_id")
+                if owner_ended is not None and not (owner and owner_ended(owner)):
+                    outcomes[path] = f"left alone: its owning flow run ({owner or 'not recorded'}) has not ended"
+                    continue
                 cell = _ProvenanceCell(
                     *(marker["store_path"], marker["staging_base"], marker["registry_root"]),
                     *(marker["zone"], int(marker["year"]), marker["run_id"]),
@@ -728,7 +737,7 @@ def settle_provenance(
                 log.info("Provenance settled for zone=%s year=%d run_id=%s", cell.zone, cell.year, cell.run_id)
                 if cleanup_staging:
                     ZarrWriter(marker["staging_base"]).cleanup_staging(cell.run_id, log)
-                if cleanup_mosaics:
+                if cleanup_mosaics and marker.get("cleanup_mosaics"):
                     mosaic_base = next(iter(marker["mosaic_snapshots"])).rstrip("/").rsplit("/", 1)[0]
                     delete_mosaics_unless_pending(mosaic_base, staging_base, log=log, strict=True)
             except Exception:
@@ -746,7 +755,9 @@ def _provenance_beside_the_write(
     *,
     defer: Callable[[threading.Thread], object] | None = None,
     copy_workers: int | None = None,
-    **cleanup: bool,  # `settle_provenance`'s `cleanup_staging` and `cleanup_mosaics`
+    owner_flow_run_id: str | None = None,
+    cleanup_staging: bool = True,
+    cleanup_mosaics: bool = False,
 ) -> Generator[bool]:
     """Publish the run's provenance beside the block, which writes, commits and tags it without waiting for provenance.
 
@@ -765,7 +776,9 @@ def _provenance_beside_the_write(
     After a clean block the thread is handed to ``defer``, whose caller must join it before the
     process ends, or joined here when there is none.
     """
-    marker = _mark_provenance_pending(cell, embedded, refused, mosaic_snapshots)
+    marker = _mark_provenance_pending(
+        cell, embedded, refused, mosaic_snapshots, owner_flow_run_id=owner_flow_run_id, cleanup_mosaics=cleanup_mosaics
+    )
     if marker is None:
         yield False
         return
@@ -782,13 +795,15 @@ def _provenance_beside_the_write(
                 get_credentials=cell.get_credentials,
                 s3_region=cell.s3_region,
                 copy_workers=copy_workers,
-                min_age_hours=0,
+                cleanup_staging=cleanup_staging,
+                cleanup_mosaics=cleanup_mosaics,
                 run_id=cell.run_id,
-                **cleanup,
             )
 
     # A daemon, so provenance that never returns cannot keep the process alive past its caller's bounded join.
-    thread = threading.Thread(target=_publish_then_settle, name=f"provenance-{cell.zone}-{cell.year}", daemon=True)
+    thread = threading.Thread(
+        target=_publish_then_settle, name=f"provenance-{cell.zone}-{cell.year}-{cell.run_id}", daemon=True
+    )
     thread.start()
     try:
         yield True
@@ -834,6 +849,7 @@ def fill_zone_year(
     fault: ArmedFault | None = None,
     input_coverage: dict | None = None,
     update: UpdateTarget | None = None,
+    owner_flow_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Fill one (zone, year): mask → inference → shard assembly → tag.
 
@@ -877,6 +893,8 @@ def fill_zone_year(
             (:mod:`tessera_embeddings.config.fault_injection`).
         update: Run a targeted update of this already-filled cell instead of filling it
             (:func:`plan_zone_inference`, :func:`assemble_zone_year`).
+        owner_flow_run_id: The Prefect flow run this fill is, for the run's provenance marker
+            (:func:`assemble_zone_year`).
 
     Returns:
         Summary dict: zone, year, run_id, snapshot_id, tag, tile counts,
@@ -912,6 +930,7 @@ def fill_zone_year(
         n_assembly_workers=n_assembly_workers,
         provenance_copy_workers=provenance_copy_workers,
         cleanup_staging=cleanup_staging,
+        owner_flow_run_id=owner_flow_run_id,
         get_credentials=get_credentials,
         s3_region=s3_region,
         fault=fault,
@@ -1568,6 +1587,9 @@ def assemble_zone_year(
     # Delete the zone-year's mosaics too once its provenance record is published. For a caller whose
     # own mosaic delete skips a zone-year with a pending marker (`delete_mosaics_unless_pending`).
     cleanup_mosaics: bool = False,
+    # The Prefect flow run this fill is, recorded in the run's provenance marker: a sweep leaves a
+    # marker alone until that flow run has ended. None, and no sweep will ever act on the marker.
+    owner_flow_run_id: str | None = None,
     # How to run the staging delete. None runs it INLINE, which on the trailing-assembly thread
     # makes the next cell's assembly wait out a multi-terabyte delete — measured at ~2 h per
     # cell in production. A caller with a pool passes its `submit` here and gets its assembly
@@ -1615,6 +1637,7 @@ def assemble_zone_year(
         log=log,
         defer=defer_provenance,
         copy_workers=provenance_copy_workers,
+        owner_flow_run_id=owner_flow_run_id,
         cleanup_staging=cleanup_staging,
         cleanup_mosaics=cleanup_mosaics,
     )

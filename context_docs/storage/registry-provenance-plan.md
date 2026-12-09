@@ -268,7 +268,8 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    table, `shard_dates`, exists. A publication that fails is logged and leaves the marker: the run
    is committed without a record until the `sweep-pending-provenance` flow publishes it from the
    staging and mosaics that were kept, and the campaign's health check alerts on a marker older
-   than 12 hours. Until the record lands, a reader who follows `source_runs` to the run finds no
+   than 12 hours. The marker names the flow run that wrote it, and the sweep acts only once that
+   flow run has ended, so a run's provenance never runs twice at once. Until the record lands, a reader who follows `source_runs` to the run finds no
    record for it. A record whose run never commits is never read: a reader reaches a run only
    through `source_runs`, which the store's own commits derive.
 

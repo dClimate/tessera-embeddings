@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from prefect.client.schemas.objects import State, StateType
 
 import tessera_embeddings.orchestration.prefect.flows.sweep_pending_provenance as mod
 from tessera_embeddings.config.paths import BucketPaths
@@ -44,13 +47,42 @@ def test_the_sweep_covers_the_staged_zone_years_in_scope_and_never_an_updates_ro
     assert result == {"zone_years": len(cells), "markers": {"m": "settled"}}
 
 
-def test_the_sweep_takes_the_alerts_age_and_the_fills_credentials_by_default(swept):
+def test_the_sweep_checks_each_markers_owner_and_takes_the_fills_credentials(swept):
     mod.sweep_pending_provenance.fn(paths=swept["paths"], zones=["utm48n"], copy_workers=24, s3_region="us-west-2")
-    assert (swept["min_age_hours"], swept["copy_workers"], swept["s3_region"]) == (12.0, 24, "us-west-2")
+    assert swept["owner_ended"] is mod.flow_run_ended
+    assert (swept["copy_workers"], swept["s3_region"]) == (24, "us-west-2")
     assert (swept["cleanup_staging"], swept["cleanup_mosaics"]) == (True, True)
     assert swept["get_credentials"].__name__ == "iam_icechunk_credentials"
 
 
 def test_an_updates_staging_is_swept_under_its_own_root(swept):
-    mod.sweep_pending_provenance.fn(paths=swept["paths"], update="u1", min_age_hours=0)
-    assert _cells(swept, swept["update_root"]) == {"utm48n/2020"} and swept["min_age_hours"] == 0
+    mod.sweep_pending_provenance.fn(paths=swept["paths"], update="u1")
+    assert _cells(swept, swept["update_root"]) == {"utm48n/2020"}
+
+
+@pytest.mark.parametrize(
+    ("state", "ended"),
+    [
+        *((State(type=kind), True) for kind in (StateType.COMPLETED, StateType.FAILED, StateType.CRASHED)),
+        (State(type=StateType.CANCELLED), True),
+        (State(type=StateType.RUNNING), False),
+        (State(type=StateType.CANCELLING), False),
+        (None, False),
+    ],
+)
+def test_a_flow_run_has_ended_only_in_a_terminal_state(monkeypatch, state, ended):
+    owner = uuid4()
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read_flow_run(self, flow_run_id):
+            assert flow_run_id == owner
+            return SimpleNamespace(state=state)
+
+    monkeypatch.setattr(mod, "get_client", lambda sync_client: _Client())
+    assert mod.flow_run_ended(str(owner)) is ended
