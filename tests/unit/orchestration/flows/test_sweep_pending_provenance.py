@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +10,7 @@ from prefect.client.schemas.objects import State, StateType
 
 import tessera_embeddings.orchestration.prefect.flows.sweep_pending_provenance as mod
 from tessera_embeddings.config.paths import BucketPaths
+from tessera_embeddings.orchestration.runners.zone_fill import Settlement
 
 
 def _run(name: str, flow: str, **parameters) -> SimpleNamespace:
@@ -45,7 +45,12 @@ def swept(tmp_path, monkeypatch) -> dict:
     for base in ("utm48n/2020", "utm48n/2021", "utm48s/2020", "01N/2020"):
         (tmp_path / "out" / "staging" / base / "run").mkdir(parents=True)
     (tmp_path / update_root.removeprefix(str(tmp_path)).lstrip("/") / "utm48n" / "2020").mkdir(parents=True)
-    seen: dict = {"paths": paths, "update_root": update_root, "client": _Client([]), "outcomes": {"m": "settled"}}
+    seen: dict = {
+        "paths": paths,
+        "update_root": update_root,
+        "client": _Client([]),
+        "outcomes": {"m": Settlement("settled")},
+    }
     monkeypatch.setattr(mod, "get_run_logger", lambda: logging.getLogger("test-sweep"))
     monkeypatch.setattr(mod, "get_client", lambda sync_client: seen["client"])
     monkeypatch.setattr(mod, "settle_provenance", lambda bases, **k: seen.update(bases=bases, **k) or seen["outcomes"])
@@ -87,22 +92,19 @@ def test_an_updates_staging_is_swept_under_its_own_root(swept):
 @pytest.mark.parametrize(
     ("outcome", "fails"),
     [
-        ("left alone: busy", False),
-        ("superseded: no record owed", False),
-        ("failed (see the log), and kept as it was", True),
-        ("an outcome nobody anticipated", True),
+        (Settlement("left alone", "busy"), False),
+        (Settlement("superseded", "no record owed"), False),
+        (Settlement("failed", "see the log"), True),
     ],
 )
 def test_a_sweep_ends_failed_only_when_settling_a_marker_failed_naming_each_and_how(swept, outcome, fails):
     """A marker left alone is waiting, and the health check's age alert is what keeps it visible."""
-    swept["outcomes"] = {
-        "s3://o/staging/utm48n/2020/r1/m.json": "settled",
-        "s3://o/staging/01N/2020/r2/m.json": outcome,
-    }
+    swept["outcomes"] = {"s3://o/staging/utm48n/2020/r1/m.json": Settlement("settled"), "s3://o/r2/m.json": outcome}
     if not fails:
-        assert mod.sweep_pending_provenance.fn(paths=swept["paths"])["markers"] == swept["outcomes"]
+        returned = mod.sweep_pending_provenance.fn(paths=swept["paths"])["markers"]
+        assert returned == {path: str(o) for path, o in swept["outcomes"].items()}
         return
-    failure = rf"failed on 1 of 2 pending marker\(s\): s3://o/staging/01N/2020/r2/m.json: {re.escape(outcome)}$"
+    failure = r"failed on 1 of 2 pending marker\(s\): s3://o/r2/m.json: failed: see the log$"
     with pytest.raises(mod.ProvenanceSweepIncompleteError, match=failure):
         mod.sweep_pending_provenance.fn(paths=swept["paths"])
     assert "bases" in swept, "it failed before sweeping anything"

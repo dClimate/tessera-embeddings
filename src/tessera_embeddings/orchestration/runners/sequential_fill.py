@@ -396,24 +396,22 @@ def drain_trailing_assemblies(
 def join_provenance(
     threads: Iterable[threading.Thread],
     *,
-    ceiling_s: float | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
 ) -> None:
-    """Wait for a fill's provenance threads before it returns, each for at most ``ceiling_s``.
+    """Wait for a fill's provenance threads before it returns, each for at most :data:`TRAILING_ASSEMBLY_CEILING_S`.
 
-    ``None`` reads :data:`TRAILING_ASSEMBLY_CEILING_S` at call time. One still running then is
-    left behind with the rest: each is a daemon thread and ends with the process, its run keeps its
-    marker, staging and mosaics until the ``sweep-pending-provenance`` flow runs it again.
+    One still running then is left behind with the rest: each is a daemon thread and ends with the
+    process, its run keeps its marker, staging and mosaics until the ``sweep-pending-provenance``
+    flow runs it again.
     """
-    ceiling_s = TRAILING_ASSEMBLY_CEILING_S if ceiling_s is None else ceiling_s
     for thread in threads:
-        thread.join(ceiling_s)
+        thread.join(TRAILING_ASSEMBLY_CEILING_S)
         if thread.is_alive():
             log.error(
                 "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill ends without it and "
                 "any behind it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
                 thread.name,
-                ceiling_s / 3600.0,
+                TRAILING_ASSEMBLY_CEILING_S / 3600.0,
             )
             return
 

@@ -319,14 +319,14 @@ class TestPerCellValidation:
         assert call["target"].paths == _PATHS
 
     def test_the_fill_joins_the_provenance_threads_its_assemblies_hand_it(self, wired, monkeypatch):
-        """A copy outlasts its assembly, at the campaign's width; the fill waits for it before returning."""
+        """Provenance outlasts its assembly, at the campaign's width; the fill waits for it before returning."""
         seen: dict = {}
 
         def assemble(handoff, *, defer_provenance, **kwargs):
             seen.update(kwargs)
-            copy = threading.Thread(target=lambda: threading.Event().wait(0.2) or seen.update(copied=True))
-            copy.start()
-            defer_provenance(copy)
+            thread = threading.Thread(target=lambda: threading.Event().wait(0.2) or seen.update(published=True))
+            thread.start()
+            defer_provenance(thread)
             return {"zone": handoff.zone}
 
         def sequential(**kwargs):
@@ -337,8 +337,8 @@ class TestPerCellValidation:
         monkeypatch.setattr(mod, "assemble_zone_year", assemble)
         monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
         _run(zones=["33N"], provenance_copy_workers=24)
-        assert seen.get("copied"), "the fill returned with its provenance copy still running"
-        # The copy deletes the cell's mosaics itself, since the adapter's delete skips a cell with a marker.
+        assert seen.get("published"), "the fill returned with its provenance still running"
+        # Provenance deletes the cell's mosaics itself, since the adapter's delete skips a cell with a marker.
         assert (seen["provenance_copy_workers"], seen["cleanup_mosaics"]) == (24, True)
 
     def test_the_cell_is_identified_by_the_handoff_not_the_summary(self, wired, monkeypatch):

@@ -172,7 +172,7 @@ def publish_provenance(
     access: ProvenanceAccess | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] = logger,
     *,
-    copy_workers: int = _COPY_WORKERS,
+    copy_workers: int | None = None,
     stop: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Publish ``run``'s record; ``None`` when its mosaics carry none.
@@ -210,6 +210,7 @@ def publish_provenance(
         return fs.open(uri, "wb")
 
     # Bounded once, for both phases: at least one worker, never more than there are shards.
+    copy_workers = _COPY_WORKERS if copy_workers is None else copy_workers
     copy_workers = max(1, min(copy_workers, len(run.embedded) + len(run.refused)))
     shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused, copy_workers)
     unrecorded = sorted(label for label, staged in shards.items() if staged is None)

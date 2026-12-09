@@ -1146,9 +1146,7 @@ async def run_global_campaign(
 
     # Where this campaign's fills stage, the campaign's root or the update's own: a run still owing
     # its provenance record leaves a marker there, and its mosaics are not an orphan's to reclaim.
-    staging_root = (
-        paths.update_staging(plan.name, store_path) if plan is not None else f"{paths.outputs.rstrip('/')}/staging"
-    )
+    staging_root = paths.staging_root(store_path, plan.name if plan is not None else None)
 
     # Orphan-mosaic recovery: a per-cell cleanup that failed after tagging leaves the mosaic
     # behind, and that cell has left `work`, so it is never retried. Best-effort sweep of

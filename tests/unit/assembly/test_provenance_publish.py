@@ -363,7 +363,9 @@ def test_a_shard_that_fails_every_attempt_fails_the_publication_without_retrying
 
 
 @pytest.mark.parametrize(("asked", "width"), [(2, 2), (0, 1)], ids=["as-asked", "zero"])
-def test_the_copy_runs_on_as_many_processes_as_asked_within_one_per_shard(tmp_path, monkeypatch, asked, width) -> None:
+def test_provenance_runs_on_as_many_processes_as_asked_within_one_per_shard(
+    tmp_path, monkeypatch, asked, width
+) -> None:
     pins = _mosaics(tmp_path / "mosaics")
     widths, real = [], provenance_publish.run_forked
     monkeypatch.setattr(
@@ -389,9 +391,9 @@ def test_the_forked_copy_asks_icechunk_to_cache_the_credential(tmp_path, monkeyp
 def test_the_shard_copy_logs_its_start_progress_and_end_naming_its_cell_and_run(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
-    """The copy is the long part of publication, so it states its size and then its progress.
+    """Copying the planes is the long part of provenance, so it states its size and then its progress.
 
-    By the fill zone and the run, not the group: two halves share a group, and the copy logs after
+    By the fill zone and the run, not the group: two halves share a group, and provenance logs after
     its fill has moved on to another cell.
     """
     real_copy = provenance_publish._copy_shard

@@ -450,7 +450,10 @@ class _DeploymentCellInputs:
         if the failure reaches it.
 
         A cell with a run still owing its provenance record keeps its mosaics and returns cleanly:
-        provenance reads them, and deletes them itself once the record exists.
+        provenance reads them, and deletes them itself once the record exists. The runner frees
+        the cell's budget slot all the same, so those mosaics outlive it while provenance is
+        queued; accepted, because provenance takes less time than a cell's inference and the
+        queue drains faster than a cluster cycles.
         """
         if (zone, year) not in self._futures or not self._cleanup_mosaics:
             return
@@ -1009,9 +1012,7 @@ def fill_zones_sequential_flow(
     # Where this run's mosaics and staging live: the campaign's, or the update's own.
     update_root = paths.update_root(update) if update is not None else None
     mosaic_root = update_root or paths.inputs
-    staging_root = (
-        paths.update_staging(update, store_path) if update is not None else f"{paths.outputs.rstrip('/')}/staging"
-    )
+    staging_root = paths.staging_root(store_path, update)
     cell_years = sorted({y for _, y in cells})
     if time_window_end is not None and len(cell_years) > 1:
         raise ValueError(

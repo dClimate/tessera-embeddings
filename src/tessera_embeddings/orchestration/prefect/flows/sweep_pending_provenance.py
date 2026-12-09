@@ -1,30 +1,10 @@
 """Finish the provenance records that fills left owing. Run by hand; nothing schedules it.
 
-A fill publishes each run's provenance record beside its shard write and commits without waiting for
-provenance, so a run can be committed with no record yet. Until the record exists the run keeps a
-pending marker in its staging prefix, and its staging and mosaics, which provenance reads, are not
-deleted (``orchestration/runners/zone_fill.py``). A fill normally settles its own runs before it
-returns. A marker outlives its fill when provenance failed, or the fill died or stopped waiting with
-provenance still running, and the campaign health check alerts on an old one. This flow is the
-answer to that alert: it applies :func:`~tessera_embeddings.orchestration.runners.zone_fill.settle_provenance`
-to every staged zone-year in scope.
-
-**It can run while a campaign does.** It acts on a marker only when both hold:
-
-1. The store records the marker's zone-year complete. A complete zone-year is never filled again,
-   so nothing will resume from that run's staging. With the marker's run in it, the run's record
-   is published; a fill's run that another run superseded owes none and is only cleaned up.
-2. No fill flow run that has not ended lists the zone-year in its parameters. Such a fill may still
-   be running the run's provenance, which must never run twice at once.
-
-Every other marker is left alone and logged with the reason; the campaign health check keeps
-alerting on one that grows old. The flow run ends FAILED only when settling a marker failed, naming
-each. It refuses to start while another sweep has not ended.
-
-No cluster: provenance runs on this flow's own runner, on ``copy_workers`` processes. It writes the
-provenance store beside the registry and deletes staging and mosaics, as each marker says its fill
-was allowed to, so it needs the role a campaign fill runs under, and a dense zone-year's provenance
-wants that fill's host size.
+A run whose record is still owed keeps a pending marker, its staging and its mosaics. This flow
+settles every marker in scope that is safe to settle while a campaign runs
+(:func:`~tessera_embeddings.orchestration.runners.zone_fill.settle_provenance`); the two conditions,
+and what happens to the rest, are in the provenance section of ``inference/README.md``. No cluster:
+provenance runs on this flow's own runner, so it needs the role a campaign fill runs under.
 """
 
 from __future__ import annotations
@@ -137,12 +117,12 @@ def sweep_pending_provenance(
 
     Returns:
         ``{"zone_years": n, "markers": {marker path: outcome}}``, each outcome ``"settled"``,
-        ``"superseded: no record owed"`` or ``"left alone: <why>"``.
+        ``"superseded: no record owed"`` or ``"left alone: <why>"``; a ``"failed: <why>"`` raises.
 
     Raises:
         RuntimeError: Another sweep has not ended; nothing was touched.
-        ProvenanceSweepIncompleteError: After settling every marker it could, if any ended some
-            other way; the message names each with its outcome. A marker left alone does not raise.
+        ProvenanceSweepIncompleteError: After settling every marker it could, if settling any
+            failed; the message names each with its outcome. A marker left alone does not raise.
     """
     log = get_run_logger()
     if others := [_named(r) for r in _live_runs(SWEEP_FLOW) if str(r.id) != str(flow_run_ctx.id)]:
@@ -152,11 +132,7 @@ def sweep_pending_provenance(
     # Lazy AWS import so the flow file imports on non-AWS machines (arch tests).
     from tessera_embeddings.providers.aws.credentials import iam_icechunk_credentials
 
-    staging_root = (
-        paths.update_staging(update, paths.global_store(store_name))
-        if update is not None
-        else f"{paths.outputs.rstrip('/')}/staging"
-    )
+    staging_root = paths.staging_root(paths.global_store(store_name), update)
     bases = staged_zone_years(staging_root, zones, years)
     log.info("Sweeping pending provenance under %s: %d staged zone-year(s) in scope", staging_root, len(bases))
     markers = settle_provenance(
@@ -168,9 +144,8 @@ def sweep_pending_provenance(
     )
     for path, outcome in markers.items():
         log.info("Pending provenance %s: %s", path, outcome)
-    fine = ("settled", "superseded:", "left alone:")
-    if failed := [f"{path}: {outcome}" for path, outcome in markers.items() if not outcome.startswith(fine)]:
+    if failed := [f"{path}: {outcome}" for path, outcome in markers.items() if outcome.status == "failed"]:
         raise ProvenanceSweepIncompleteError(
             f"{SWEEP_FLOW} failed on {len(failed)} of {len(markers)} pending marker(s): {'; '.join(failed)}"
         )
-    return {"zone_years": len(bases), "markers": markers}
+    return {"zone_years": len(bases), "markers": {path: str(outcome) for path, outcome in markers.items()}}

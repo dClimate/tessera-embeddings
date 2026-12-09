@@ -56,8 +56,8 @@ import uuid
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
-from typing import Any, cast
+from dataclasses import dataclass, fields
+from typing import Any, Literal, NamedTuple, cast
 
 import fsspec
 import icechunk
@@ -496,6 +496,21 @@ class _ProvenanceCell:
     mode: str = "fill"
 
 
+#: The cell's fields a pending marker records. Whoever settles it supplies the credentials and region afresh.
+_MARKED = tuple(f.name for f in fields(_ProvenanceCell) if f.name not in ("get_credentials", "s3_region"))
+
+
+class Settlement(NamedTuple):
+    """What settling one pending marker came to, and why when it was not simply settled."""
+
+    status: Literal["settled", "superseded", "left alone", "failed"]
+    reason: str = ""
+
+    def __str__(self) -> str:
+        """``status``, or ``status: reason``."""
+        return f"{self.status}: {self.reason}" if self.reason else self.status
+
+
 #: A run's marker that its provenance record is still owed, written to its staging prefix before its
 #: provenance and its shard write start, and removed once the run is committed and the record exists. Its
 #: provenance reads the run's staging and the zone-year's mosaics, so neither is deleted while it is there.
@@ -508,6 +523,12 @@ PROVENANCE_PENDING = "provenance_pending.json"
 _PROVENANCE_LOCK = threading.Lock()
 
 
+def _marker_path(staging_base: str, run_id: str) -> tuple[fsspec.AbstractFileSystem, str]:
+    """The filesystem of a zone-year's staging and the path on it of one run's pending marker."""
+    fs, run_dir = fsspec.url_to_fs(f"{staging_base.rstrip('/')}/{run_id}")
+    return fs, f"{run_dir}/{PROVENANCE_PENDING}"
+
+
 def _mark_provenance_pending(
     cell: _ProvenanceCell,
     embedded: Collection[str],
@@ -518,8 +539,8 @@ def _mark_provenance_pending(
     """Write the run's pending marker and return it; ``None``, and nothing written, when no record is owed.
 
     The marker holds what :func:`_settle_run` needs to publish the record without the fill that
-    wrote it: the run, and ``cleanup``, what its fill may delete once the record exists
-    (``cleanup_staging``, taken as yes when absent, and ``cleanup_mosaics``, taken as no). Credentials
+    wrote it: the run, and ``cleanup``, what its fill may delete once the record exists, both of
+    ``cleanup_staging`` and ``cleanup_mosaics``. Credentials
     are not in it; whoever publishes derives them afresh. Written ONCE per run: a retry finds it and
     returns it as it is, because the health check ages a marker by when its object was last
     written, and a rewrite would hide provenance that keeps failing. The first fill's ``cleanup``
@@ -527,26 +548,21 @@ def _mark_provenance_pending(
     """
     if not cell.registry_root or not cell.staging_base or not mosaic_snapshots:
         return None
-    fs, run_dir = fsspec.url_to_fs(f"{cell.staging_base.rstrip('/')}/{cell.run_id}")
+    fs, path = _marker_path(cell.staging_base, cell.run_id)
     fs.invalidate_cache()
-    if fs.exists(path := f"{run_dir}/{PROVENANCE_PENDING}"):
+    if fs.exists(path):
         with fs.open(path) as f:
             return json.load(f)
     marker = {
-        "zone": cell.zone,
-        "year": cell.year,
-        "run_id": cell.run_id,
-        "mode": cell.mode,
+        **{name: getattr(cell, name) for name in _MARKED},
         "embedded": sorted(embedded),
         "refused": sorted(refused),
         "mosaic_snapshots": dict(mosaic_snapshots),
-        "store_path": cell.store_path,
-        "registry_root": cell.registry_root,
-        "staging_base": cell.staging_base,
-        **cleanup,
+        "cleanup_staging": cleanup["cleanup_staging"],
+        "cleanup_mosaics": cleanup["cleanup_mosaics"],
         "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
-    fs.makedirs(run_dir, exist_ok=True)
+    fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
     with fs.open(path, "w") as f:
         json.dump(marker, f)
     return marker
@@ -594,14 +610,17 @@ def _publish_provenance(
     """Publish the run's provenance record beside the registry, unless it is already there. Raises.
 
     Transient storage errors are retried as store writes are; a failed check is not, since it would
-    fail the same way. It waits its turn for :data:`_PROVENANCE_LOCK`, giving up when ``stop`` is set, and
-    looks for the record only once it holds it, so two callers for one run publish once.
+    fail the same way. It waits its turn for :data:`_PROVENANCE_LOCK`, giving up when ``stop`` is set. It
+    looks for the record before it waits, so settling a run already published never queues behind
+    another run's provenance, and again once it holds the lock, so two callers for one run publish once.
     """
     store_credentials = _store_credentials(cell.store_path, cell.get_credentials)
     access = ProvenanceAccess(cell.get_credentials, store_credentials, cell.s3_region)
     registry_root, staging_base = cast(str, cell.registry_root), cast(str, cell.staging_base)
     # Published under the store group, as the registry is: a column half's record sits beside the other half's.
     group_name = group_and_half(cell.zone)[0]
+    if provenance_published(registry_root, group_name, cell.year, cell.run_id, access):
+        return
     while not _PROVENANCE_LOCK.acquire(timeout=1.0):
         if stop is not None and stop.is_set():
             raise ProvenanceCopyStoppedError(f"{cell.zone}/{cell.year} run {cell.run_id}: stopped before its turn")
@@ -626,10 +645,9 @@ def _publish_provenance(
             mode=cell.mode,
             fill_zone=cell.zone,
         )
-        width = {"copy_workers": copy_workers} if copy_workers is not None else {}
         for attempt in provenance_retrying(log):
             with attempt:
-                publish_provenance(run, access, log, stop=stop, **width)
+                publish_provenance(run, access, log, copy_workers=copy_workers, stop=stop)
     finally:
         _PROVENANCE_LOCK.release()
 
@@ -638,11 +656,11 @@ def _published(
     cell: _ProvenanceCell,
     marker: Mapping[str, Any],
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
-    **copy: Any,  # noqa: ANN401 — `_publish_provenance`'s `copy_workers` and `stop`
+    **publishing: Any,  # noqa: ANN401 — `_publish_provenance`'s `copy_workers` and `stop`
 ) -> bool:
     """Publish the marked run's record; ``False`` when that failed, which is logged, or was stopped."""
     try:
-        _publish_provenance(cell, marker["embedded"], marker["refused"], marker["mosaic_snapshots"], log, **copy)
+        _publish_provenance(cell, marker["embedded"], marker["refused"], marker["mosaic_snapshots"], log, **publishing)
     except ProvenanceCopyStoppedError:
         return False
     except Exception:
@@ -655,8 +673,8 @@ def _published(
     return True
 
 
-def _run_recorded(cell: _ProvenanceCell) -> str:
-    """How the store records ``cell``'s run: ``"recorded"``, ``"superseded"``, or ``""`` for neither.
+def _run_recorded(cell: _ProvenanceCell) -> Literal["recorded", "superseded", "unrecorded"]:
+    """How the store records ``cell``'s run.
 
     Recorded is the zone-year complete with the run in it: as the year's run, one a refill replaced,
     or an update. A complete zone-year is never filled again (:func:`plan_zone_inference` returns
@@ -672,13 +690,13 @@ def _run_recorded(cell: _ProvenanceCell) -> str:
     """
     node = _open_zone(cell.store_path, cell.zone, get_credentials=cell.get_credentials, s3_region=cell.s3_region)[2]
     if node is None or not cell_complete(node, cell.year, group_and_half(cell.zone)[1]):
-        return ""
+        return "unrecorded"
     heads = year_runs(node.attrs.get("runs"), cell.year)
     updates = cast(dict, node.attrs.get(UPDATES_ATTR) or {}).get(str(cell.year), [])
     replaced = [entry for head in heads for entry in head.get("previous", [])]
     if any(entry.get("run_id") == cell.run_id for entry in (*heads, *replaced, *updates)):
         return "recorded"
-    return "superseded" if cell.mode == "fill" else ""
+    return "superseded" if cell.mode == "fill" else "unrecorded"
 
 
 def _settle_run(
@@ -687,7 +705,7 @@ def _settle_run(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     *,
     copy_workers: int | None = None,
-) -> str:
+) -> Settlement:
     """Finish what one marked run still owes and return what happened. Never raises.
 
     The one place a marked run's staging and mosaics are deleted, and only on what storage says:
@@ -703,20 +721,20 @@ def _settle_run(
 
     A failure is logged and leaves the run as it was, so running this again is how it is retried.
     """
-    outcome = "failed (see the log), and kept as it was"
+    outcome = Settlement("failed", "see the log; the run is kept as it was")
     try:
-        if not (recorded := _run_recorded(cell)):
-            return "left alone: the store does not record its zone-year complete with this run in it"
+        if (recorded := _run_recorded(cell)) == "unrecorded":
+            return Settlement("left alone", "the store does not record its zone-year complete with this run in it")
         if recorded == "recorded" and not _published(cell, marker, log, copy_workers=copy_workers):
             return outcome
-        staging_base = marker["staging_base"]
-        fs, run_dir = fsspec.url_to_fs(f"{staging_base.rstrip('/')}/{cell.run_id}")
-        fs.rm(f"{run_dir}/{PROVENANCE_PENDING}")
-        outcome = "settled" if recorded == "recorded" else "superseded: no record owed"
+        staging_base = cast(str, cell.staging_base)
+        fs, path = _marker_path(staging_base, cell.run_id)
+        fs.rm(path)
+        outcome = Settlement("settled") if recorded == "recorded" else Settlement("superseded", "no record owed")
         log.info("Provenance %s for zone=%s year=%d run_id=%s", outcome, cell.zone, cell.year, cell.run_id)
-        if marker.get("cleanup_staging", True):
+        if marker["cleanup_staging"]:
             ZarrWriter(staging_base).cleanup_staging(cell.run_id, log)
-        if marker.get("cleanup_mosaics"):
+        if marker["cleanup_mosaics"]:
             mosaic_base = next(iter(marker["mosaic_snapshots"])).rstrip("/").rsplit("/", 1)[0]
             delete_mosaics_unless_pending(mosaic_base, staging_base, log=log, strict=True)
     except Exception:
@@ -734,7 +752,7 @@ def settle_provenance(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     copy_workers: int | None = None,
     busy: Callable[[str, int], str | None] | None = None,
-) -> dict[str, str]:
+) -> dict[str, Settlement]:
     """Settle every pending marker under these zone-years' staging prefixes (:func:`_settle_run`). Never raises.
 
     A marker is left alone when ``busy(zone, year)`` gives a reason, which is how a sweep says a
@@ -744,31 +762,30 @@ def settle_provenance(
     ``mosaic_credentials``, and the region; each run's store, registry and staging are the marker's.
 
     Running it again after it succeeded does nothing. Returns what happened to each marker, by its
-    path (a staging prefix that could not be listed, by its own): ``"settled"``, ``"superseded: no
-    record owed"``, ``"left alone: <why>"``, or ``"failed …"``.
+    path (a staging prefix that could not be listed, by its own).
     """
-    access, outcomes = access or ProvenanceAccess(), {}
+    access, outcomes = access or ProvenanceAccess(), dict[str, Settlement]()
     for staging_base in staging_bases:
         try:
             fs, markers = _pending_markers(staging_base)
         except Exception:
             log.exception("Could not list pending provenance under %s", staging_base)
-            outcomes[staging_base] = "failed: its markers could not be listed"
+            outcomes[staging_base] = Settlement("failed", "its markers could not be listed")
             continue
         for path in markers:
-            outcomes[path] = "failed: its marker or the fills still running could not be read"
+            outcomes[path] = Settlement("failed", "its marker or the fills still running could not be read")
             try:
                 with fs.open(path) as f:
                     marker = json.load(f)
                 cell = _ProvenanceCell(
-                    *(marker["store_path"], marker["staging_base"], marker["registry_root"]),
-                    *(marker["zone"], int(marker["year"]), marker["run_id"]),
-                    *(access.mosaic_credentials, access.s3_region, marker["mode"]),
+                    **{name: marker[name] for name in _MARKED},
+                    get_credentials=access.mosaic_credentials,
+                    s3_region=access.s3_region,
                 )
-                reason = busy(cell.zone, cell.year) if busy is not None else None
-                outcomes[path] = (
-                    f"left alone: {reason}" if reason else _settle_run(cell, marker, log, copy_workers=copy_workers)
-                )
+                if busy is not None and (reason := busy(cell.zone, cell.year)):
+                    outcomes[path] = Settlement("left alone", reason)
+                else:
+                    outcomes[path] = _settle_run(cell, marker, log, copy_workers=copy_workers)
             except Exception:
                 log.exception("Could not read the pending provenance at %s; its run is kept", path)
     return outcomes
@@ -784,8 +801,8 @@ def _provenance_beside_the_write(
     *,
     defer: Callable[[threading.Thread], object] | None = None,
     copy_workers: int | None = None,
-    cleanup_staging: bool = True,
-    cleanup_mosaics: bool = False,
+    cleanup_staging: bool,
+    cleanup_mosaics: bool,
 ) -> Generator[bool]:
     """Publish the run's provenance beside the block, which writes, commits and tags it without waiting for provenance.
 
