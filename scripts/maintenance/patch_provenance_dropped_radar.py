@@ -60,7 +60,6 @@ from tessera_embeddings.storage.zarr_store import open_repo, plain_zarr_storage_
 
 TAG = "pre-radar-drop-patch-{zone}-{year}"
 MESSAGE = "provenance patch #292: dropped radar dates {zone}/{year}"
-RADAR = ("s1_asc", "s1_desc")
 #: The capture's codec for each record's index (``scripts/radar_dropped_capture/capture.py``).
 _CODEC = numcodecs.Blosc(cname="zstd", clevel=3, shuffle=numcodecs.Blosc.BITSHUFFLE)
 
@@ -125,6 +124,8 @@ def read_capture(capture_root: str, zone: str, year: int) -> Capture:
             for i, ((r, c), slot, shape) in enumerate(zip(npz["tile"], npz["slot"], npz["shape"], strict=True)):
                 if int(slot) in in_year:
                     data, hw = blob[off[i] : off[i + 1]].tobytes(), (int(shape[0]), int(shape[1]))
+                    if max(hw) > SHARD_PX:
+                        raise CaptureIncompleteError(f"{base}/{name}: a captured tile of {hw} exceeds {SHARD_PX} px")
                     capture.indices.setdefault((f"chunk_{r}_{c}", sensor), {})[int(slot)] = partial(_decode, data, hw)
     if not capture.snapshots:
         raise FileNotFoundError(f"no capture of {zone}/{year} under {capture_root}")
@@ -133,7 +134,6 @@ def read_capture(capture_root: str, zone: str, year: int) -> Capture:
 
 def _decode(data: bytes, shape: tuple[int, int]) -> np.ndarray:
     index = np.frombuffer(_CODEC.decode(data), np.uint16).reshape(shape)
-    assert shape[0] <= SHARD_PX and shape[1] <= SHARD_PX, f"a captured tile of {shape} exceeds {SHARD_PX} px"
     return index
 
 
@@ -214,7 +214,8 @@ def patch_cell(
     for run in _runs(session, registry, zone, year, region):
         px = int(cast(int, run.group.attrs["shard_px"]))
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
-        if other := [s for s in RADAR if run.group.attrs.get(f"snapshot_{s}") not in (None, capture.snapshots.get(s))]:
+        snaps = capture.snapshots
+        if other := [s for s in snaps if run.group.attrs.get(f"snapshot_{s}") not in (None, snaps[s])]:
             print(f"  {run.run_id}: {other} skipped, read another mosaic snapshot than the capture's")
         try:
             old_group = None if before is None else zarr.open_group(before.store, path=run.group.path, mode="r")
