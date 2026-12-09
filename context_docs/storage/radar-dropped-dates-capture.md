@@ -171,7 +171,9 @@ already written are skipped.
 `poll_deferred.py` runs as one long-lived Fargate task (1 vCPU, 4 GB, `startedBy=radar-capture-poller`)
 on the same task definition. Every ten minutes it lists the cells under `mosaics/`, and launches the
 16 parts of each new cell once its ingest completes, one launch every 15 s. Its state is in
-`_radar-dropped-capture/_poller/`, so a restarted poller resumes. It should be stopped once every
+`_radar-dropped-capture/_poller/`, so a restarted poller resumes. The live poller's state was seeded
+with the cells captured by hand. A poller started without state still skips them: it records a cell
+as captured when both orbits hold a complete capture of the mosaic's current tip. It should be stopped once every
 cell inferred before #294's deployment is captured.
 
 It cannot pause itself on S3 `SlowDown`, because the runner role cannot read logs. The operator's

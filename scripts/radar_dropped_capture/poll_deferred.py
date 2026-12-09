@@ -14,14 +14,17 @@ last 15 minutes, because the capture reads the prefixes ingest and inference rea
 role cannot read logs, so on Fargate this check reports itself unavailable and the operator's health
 check has to enforce the pause, by stopping the poller task.
 
-State is ``_poller/state.txt`` under the capture prefix, one ``zone year launched|lost <time>`` line
-per cell, plus ``_poller/tasks.txt``, the capture tasks it launched; a restart resumes from both.
+A cell whose two orbits already hold a complete capture of the mosaic tips is recorded and skipped,
+so a poller started without state does not recapture. State is ``_poller/state.txt`` under the
+capture prefix, one ``zone year launched|lost <time>`` line per cell, plus ``_poller/tasks.txt``,
+the capture tasks it launched; a restart resumes from both.
 """
 
 import json
 import os
 import sys
 import time
+from collections import Counter
 
 import boto3
 import fsspec
@@ -57,6 +60,20 @@ def tips(zone: str, year: str) -> dict | None:
             return None
         out[orbit] = tip
     return out
+
+
+def captured(fs: fsspec.AbstractFileSystem, zone: str, year: str, snaps: dict) -> bool:
+    """Whether both orbits already hold a complete capture of the mosaic tips ``snaps``."""
+    for orbit, snap in snaps.items():
+        base = f"{CAPTURE}/{zone}/{year}/{orbit}".removeprefix("s3://")
+        if not fs.exists(f"{base}/meta.json"):
+            return False
+        meta = json.loads(fs.cat(f"{base}/meta.json"))
+        nparts = Counter(int(p.rsplit("of", 1)[1].removesuffix(".json")) for p in fs.glob(f"{base}/part_*.json"))
+        whole = any(count == n for n, count in nparts.items())
+        if meta["snapshot"] != snap or not whole or len(fs.glob(f"{base}/shard_*.npz")) != meta["shards_with_index"]:
+            return False
+    return True
 
 
 def campaign_slowdowns(logs: "boto3.client", mine: set[str]) -> int:
@@ -116,6 +133,10 @@ def poll_round(fs: fsspec.AbstractFileSystem, ecs: "boto3.client", logs: "boto3.
         except Exception as e:  # a store mid-creation: try next round
             log(f"{zone} {year}: {e!s:.120}")
         if snaps is None:
+            continue
+        if captured(fs, zone, year, snaps):  # captured by hand, or by a poller whose state was lost
+            append(fs, STATE, f"{zone} {year} launched already-captured {time.ctime()}")
+            log(f"{zone} {year}: already captured at the mosaic tip")
             continue
         if n := campaign_slowdowns(logs, mine):
             log(f"campaign streams logged {n} S3 slow-downs in 15 min: launching nothing this round")

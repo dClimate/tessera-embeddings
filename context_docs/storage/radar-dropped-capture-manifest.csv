@@ -7,12 +7,12 @@ utm34n,2019,ascending,done,W8F3HCHV1JW2NYE6G1GG,1657,1657,513196,2406,7446602,s3
 utm34n,2019,descending,done,TV6VPG90BPZB4T7C1QH0,2247,2247,581528,2391,8499015,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2019/descending
 utm34n,2020,ascending,done,JXZS1VV3TBTW9684NQ5G,1657,1657,526384,2388,7283459,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/ascending
 utm34n,2020,descending,done,EHZJZY3R3RHB44MBNV9G,2257,2257,123850,135,273657,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2020/descending
-utm34n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/ascending
-utm34n,2021,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/descending
+utm34n,2021,ascending,pending,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/ascending
+utm34n,2021,descending,pending,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2021/descending
 utm34n,2022,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2022/ascending
 utm34n,2022,descending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm34n/2022/descending
 utm35n,2019,ascending,done,V2WFA80NS10H5FKGASW0,1729,1729,213192,1368,4044189,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/ascending
-utm35n,2019,descending,partial,4BT7RTW9J3K0Q5V4FHM0,2279,2217,148566,267,611089,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/descending
+utm35n,2019,descending,done,4BT7RTW9J3K0Q5V4FHM0,2279,2279,222918,678,1929787,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2019/descending
 utm35n,2020,ascending,done,KP58KTYADX127DVN4Y40,1729,1729,597068,2680,8866760,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/ascending
 utm35n,2020,descending,done,H00JM96Z50VY7F82A4Y0,2293,2293,770360,2835,9387974,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2020/descending
 utm35n,2021,ascending,pending: ingesting,,,0,0,0,0,s3://global-tessera-embeddings/_radar-dropped-capture/utm35n/2021/ascending
