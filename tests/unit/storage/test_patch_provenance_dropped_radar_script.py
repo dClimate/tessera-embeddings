@@ -59,22 +59,18 @@ def _rows(plane: np.ndarray) -> list[dict[str, Any]]:
     ]  # fmt: skip
 
 
-@pytest.fixture
-def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
-    """A published zone-year; ``holes`` (indirect param) makes the run a holes update embedding rows 0-2."""
-    holes = getattr(request, "param", False)
-    registry = str(tmp_path / "registry")
-    repo, _ = open_or_create_repo(pixel_sources_uri(registry))
+def _publish(repo: Any, registry: str, run: str, mode: str = "fill") -> None:
+    """Commit ``run``'s group with the planes of :func:`_before` and write its ``shard_dates``."""
     session = repo.writable_session("main")
-    group = zarr.open_group(session.store, path=f"{ZONE}/{YEAR}/{RUN}", mode="w")
-    group.attrs.update({"shard_px": PX, "snapshot_s1_asc": SNAP, "mode": "holes" if holes else "fill"})
+    group = zarr.open_group(session.store, path=f"{ZONE}/{YEAR}/{run}", mode="w")
+    group.attrs.update({"shard_px": PX, "snapshot_s1_asc": SNAP, "mode": mode})
     group.create_array("s1_asc", shape=(3, PX, 2 * PX), chunks=(3, PX, PX), dtype=np.int16, fill_value=0)[:] = _before()
     group.create_array("s1_asc_date", shape=(3,), dtype=np.int64)[:] = np.array(DAYS, dtype="datetime64[ns]").astype(
         "int64"
     )
-    session.commit("publish")
-    uri = shard_dates_uri(registry, ZONE, YEAR, RUN)
-    Path(uri).parent.mkdir(parents=True)
+    session.commit(f"publish {run}")
+    uri = shard_dates_uri(registry, ZONE, YEAR, run)
+    Path(uri).parent.mkdir(parents=True, exist_ok=True)
     write_table(
         uri,
         _rows(_before()),
@@ -82,6 +78,15 @@ def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
         open_output=lambda u: Path(u).open("wb"),  # noqa: SIM115
         metadata={"k": "v"},
     )
+
+
+@pytest.fixture
+def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
+    """A published zone-year; ``holes`` (indirect param) makes the run a holes update embedding rows 0-2."""
+    holes = getattr(request, "param", False)
+    registry = str(tmp_path / "registry")
+    repo, _ = open_or_create_repo(pixel_sources_uri(registry))
+    _publish(repo, registry, RUN, "holes" if holes else "fill")
     if holes:
         mask = np.zeros((PX, PX), dtype=bool)
         mask[:3] = True
@@ -100,9 +105,9 @@ def _capture(script: Any, index: int = 2) -> Any:
     )
 
 
-def _plane(repo: Any) -> np.ndarray:
+def _plane(repo: Any, run: str = RUN) -> np.ndarray:
     return np.asarray(
-        zarr.open_array(repo.readonly_session("main").store, path=f"{ZONE}/{YEAR}/{RUN}/s1_asc", mode="r")[:]
+        zarr.open_array(repo.readonly_session("main").store, path=f"{ZONE}/{YEAR}/{run}/s1_asc", mode="r")[:]
     )
 
 
@@ -168,3 +173,11 @@ def test_rollback_restores_the_tagged_values(script: Any, cell: tuple[Any, str])
     _patch(script, cell, apply=True, rollback=True)
     np.testing.assert_array_equal(_plane(cell[0]), _before())
     assert pq.read_table(shard_dates_uri(cell[1], ZONE, YEAR, RUN)).to_pylist() == _rows(_before())
+
+
+def test_rollback_leaves_a_run_published_after_the_tag(script: Any, cell: tuple[Any, str]) -> None:
+    _patch(script, cell, apply=True)
+    _publish(*cell, "fill-2")
+    _patch(script, cell, apply=True, rollback=True)
+    np.testing.assert_array_equal(_plane(cell[0]), _before())
+    np.testing.assert_array_equal(_plane(cell[0], "fill-2"), _before())
