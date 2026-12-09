@@ -803,11 +803,14 @@ def fill_zones_sequential(
         _settle(tally.cell)
         with lock:
             assembly_pending += 1
-            pending = assembly_pending
             assembly_futures.append(finalizer.submit(_finalize, tally))
-        log.info(
-            "Cell %s-%d queued for trailing assembly: %d cell(s) pending", tally.cell.zone, tally.cell.year, pending
-        )
+            # Under the lock, so it precedes the finalizer's own "starting" line for this cell.
+            log.info(
+                "Cell %s-%d queued for trailing assembly: %d cell(s) pending",
+                tally.cell.zone,
+                tally.cell.year,
+                assembly_pending,
+            )
 
     def _settle(cell: SequentialCell, *, requeue: tuple[SequentialCell, int] | None = None) -> None:
         """One taken cell's inference outcome is decided — landed, failed, or re-queued. The ONLY
