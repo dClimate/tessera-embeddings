@@ -934,7 +934,7 @@ the caller's logger so they reach the orchestrator too unless noted, in order:
 | `Publishing provenance <group>/<year> run <id>: copying N shard(s) on K threads` | the copy starts |
 | `Provenance progress [<group>/<year>]: x/N shards copied (p%) after k min` | every `PROGRESS_INTERVAL_S` while the copy runs |
 | `Provenance <group>/<year> run <id>: …` | the record is committed |
-| `Assembling N staged tiles …`, `Assembly progress [<group>]: …`, `ASSEMBLY_SUMMARY: {…}` | the shard write and its commit (below; process log only) |
+| `Assembling N staged tiles …`, `Assembly progress [<group>]: …`, `ASSEMBLY_SUMMARY: {…}` | the shard write and its commit (below) |
 
 ### 2. Assembling the staged tiles into the store
 
