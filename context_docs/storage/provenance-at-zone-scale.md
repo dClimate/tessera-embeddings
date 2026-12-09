@@ -91,8 +91,9 @@ With W the write's hours on its own, about 26 cores of it, and the copy's 71 cor
 
 (c') wins over (c) only by the cores the write leaves idle, about an hour per dense cell, but it costs
 no infrastructure and is all in this library, so it is what shipped; (b) is the follow-up if the
-48N-2020 write measures W at 5 hours or more, which would leave (c') within the hour of the new
-ceiling. Twenty-four copy threads keep memory near half the box (94 + 34 GiB) and give the copy
+48N-2020 write measures W at about 6 hours or more, which would leave (c') within the hour of the
+new ceiling. Opening the staged tiles adds minutes now that it runs on the pool, not the quarter of
+an hour it took serially. Twenty-four copy threads keep memory near half the box (94 + 34 GiB) and give the copy
 most of the processor once the write has finished.
 
 ## The change
