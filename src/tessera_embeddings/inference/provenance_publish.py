@@ -1,20 +1,22 @@
-"""Publish a run's provenance record beside the registry, before its shards commit.
+"""Publish a run's provenance record beside the registry, alongside its shard write.
 
-Assembly's step before the commit (``context_docs/storage/registry-provenance-plan.md`` §4, Appendix C). From the
+Assembly's provenance beside the write (``context_docs/storage/registry-provenance-plan.md`` §4, Appendix C). From the
 mosaics, read at the snapshots the actors read, it exports each slot's granule list as that
 snapshot's ``granules`` file, unless an earlier run already did, in which case it checks the file
 holds the same lists. From the staged shards it writes the run's group in the ``pixel_sources``
 store, whose planes hold each granule's signed fusion order and whose attributes name each sensor's
-snapshot, so a plane value and its date are a ``granules`` key; the run's ``shard_dates`` table, the
-per-shard summary; and, for a holes update, ``update_pixels``, the pixels it embedded. It checks
+snapshot, so a plane value and its date are a ``granules`` key; for a holes update, ``update_pixels``,
+the pixels it embedded; and last the run's ``shard_dates`` table, the per-shard summary. It checks
 that they agree with each other and with the mosaics as it goes. The layout is drawn in ``storage/provenance.py``.
 
-**A failure fails the run before anything is committed.** :func:`publish_provenance` raises rather
-than logging, and the caller runs it before the shard commit, so a committed run always has its
-record and a failed publication leaves the run uncommitted with its staging kept for the retry.
-Every per-run write replaces the run's previous attempt and a snapshot's granule file is written
-once, so publishing twice yields the same record. A record whose run never commits is never read:
-a reader reaches a run only through the registry's ``source_runs``, derived from the store's commits.
+**The record does not gate the commit.** The zone fill runs :func:`publish_provenance` beside the
+shard write and commits without waiting for it, so a committed run may be without its record for a
+while; the fill keeps the run's staging and mosaics, which provenance reads, until the record exists
+(``orchestration/runners/zone_fill.py``). :func:`provenance_published` is that test: the
+``shard_dates`` table is the publication's last write. Every per-run write replaces the run's
+previous attempt and a snapshot's granule file is written once, so publishing twice yields the same
+record. A record whose run never commits is never read: a reader reaches a run only through the
+registry's ``source_runs``, derived from the store's commits.
 
 **The record follows the mosaics.** It is published when the zone-year's mosaics were ingested with
 the ``provenance`` switch on, and nothing is published when none of them was. A mix can only be
@@ -126,7 +128,9 @@ class ProvenanceRun:
     ``embedded`` and ``refused`` partition the live shards the run evaluated, as the registry run file
     does. ``mosaic_snapshots`` maps each mosaic store the run read to the snapshot the plan sampled,
     so the export describes exactly what the model read. ``grid_shape`` and ``shard_px`` are the
-    zone group's.
+    zone group's. ``zone`` is the store group the record is published under; ``fill_zone`` is the
+    cell that ran, a column half for instance, and is what provenance's log lines name, since two
+    halves share a group and provenance logs after its fill has moved on to another cell.
     """
 
     staging_base: str
@@ -140,6 +144,7 @@ class ProvenanceRun:
     grid_shape: tuple[int, int]
     shard_px: int
     mode: str = "fill"
+    fill_zone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +190,7 @@ def publish_provenance(
     """
     access = access or ProvenanceAccess()
     zone, year, run_id, registry_root = run.zone, run.year, run.run_id, run.registry_root
+    cell = f"{run.fill_zone or zone}/{year}"  # in log lines
     mosaics = _provenance_mosaics(run.mosaic_snapshots, access.mosaic_credentials, access.s3_region)
     if mosaics is None:
         return None
@@ -288,8 +294,8 @@ def publish_provenance(
     ]
     workers = min(copy_workers, max(1, len(tiles)))
     log.info(
-        "Publishing provenance %s/%d run %s: copying %d shard(s) on %d processes",
-        *(zone, year, run_id, len(tiles), workers),
+        "Publishing provenance %s run %s: copying %d shard(s) on %d processes",
+        *(cell, run_id, len(tiles), workers),
     )
     if stop is not None and stop.is_set():
         raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it started")
@@ -302,7 +308,7 @@ def publish_provenance(
                 [{**common, "tiles": part} for part in partition_round_robin(tiles, workers)],
                 progress_interval_s=PROGRESS_INTERVAL_S,
                 unit="shard partitions",
-                label=f"{zone}/{year}",
+                label=f"{cell} run {run_id}",
                 what="Provenance",
                 log=log,
                 abort=stop,
@@ -316,6 +322,8 @@ def publish_provenance(
     rows = sorted((row for worker in copied["workers"] for row in worker["rows"]), key=lambda row: row["tile"])
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")
 
+    holes = _publish_update_pixels(shards, run, access)
+    # LAST: this table's existence is what says the record is complete (`provenance_published`).
     shard_dates = write_table(
         shard_dates_uri(registry_root, zone, year, run_id),
         rows,
@@ -323,12 +331,10 @@ def publish_provenance(
         open_output=_open_output,
         metadata=metadata | {"unrecorded_tiles": ",".join(unrecorded)},
     )
-    holes = _publish_update_pixels(shards, run, access)
     summary = {"granules": granules, "shard_dates": shard_dates, "shards": len(shards), "unrecorded": unrecorded}
     log.info(
-        "Provenance %s/%d run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
-        zone,
-        year,
+        "Provenance %s run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
+        cell,
         run_id,
         granules,
         shard_dates,
@@ -337,6 +343,18 @@ def publish_provenance(
         f"; {len(unrecorded)} refused shard(s) staged no record" if unrecorded else "",
     )
     return summary
+
+
+def provenance_published(
+    registry_root: str, zone: str, year: int, run_id: str, access: ProvenanceAccess | None = None
+) -> bool:
+    """Whether the run's record is complete: its ``shard_dates`` table, the publication's last write, exists."""
+    access = access or ProvenanceAccess()
+    fs = _fs_for(
+        registry_root, plain_zarr_storage_options(registry_root, access.registry_credentials, access.s3_region)
+    )
+    fs.invalidate_cache()  # another thread's provenance may have written it since this one last listed
+    return fs.exists(shard_dates_uri(registry_root, zone, year, run_id))
 
 
 def _pins(mosaic_snapshots: Mapping[str, str]) -> dict[str, str]:

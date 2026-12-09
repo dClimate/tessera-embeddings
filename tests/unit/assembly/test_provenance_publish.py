@@ -37,7 +37,12 @@ from tessera_embeddings.inference import provenance_publish
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.chunk_spec import ChunkSpec
 from tessera_embeddings.inference.provenance import PROVENANCE_ATTR, SNAPSHOTS_ATTR, SourcePlanes, read_source_pieces
-from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceRun, publish_provenance
+from tessera_embeddings.inference.provenance_publish import (
+    ProvenanceCheckError,
+    ProvenanceRun,
+    provenance_published,
+    publish_provenance,
+)
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.provenance import (
     granules_uri,
@@ -381,17 +386,24 @@ def test_the_forked_copy_asks_icechunk_to_cache_the_credential(tmp_path, monkeyp
     assert requested == [True]
 
 
-def test_the_shard_copy_logs_its_start_and_periodic_progress(tmp_path: Path, monkeypatch, caplog) -> None:
-    """The copy is the long part of publication, so it states its size and then its progress."""
+def test_the_shard_copy_logs_its_start_progress_and_end_naming_its_cell_and_run(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """The copy is the long part of publication, so it states its size and then its progress.
+
+    By the fill zone and the run, not the group: two halves share a group, and the copy logs after
+    its fill has moved on to another cell.
+    """
     real_copy = provenance_publish._copy_shard
     monkeypatch.setattr(provenance_publish, "PROGRESS_INTERVAL_S", 0.01)
     monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: time.sleep(0.05) or real_copy(*a))
     pins = _mosaics(tmp_path / "mosaics")
     with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
-        _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1})
+        _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1}, fill_zone="utm01n")
     lines = caplog.messages
-    assert f"Publishing provenance {ZONE}/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in lines
-    progress = [m for m in lines if m.startswith(f"Provenance progress [{ZONE}/{YEAR}]: ")]
+    assert f"Publishing provenance utm01n/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in lines
+    assert any(m.startswith(f"Provenance utm01n/{YEAR} run {RUN}: ") for m in lines)
+    progress = [m for m in lines if m.startswith(f"Provenance progress [utm01n/{YEAR} run {RUN}]: ")]
     assert progress and all(
         re.search(r": (\d/4 shards written \(\d+%\), )?1/1 shard partitions outstanding", m) for m in progress
     )
@@ -474,6 +486,7 @@ def test_a_holes_update_publishes_the_pixels_it_embedded_and_planes_inside_them(
     rows = _shard_dates(tmp_path).to_pylist()
     assert rows and all(r["valid_px"] <= int(EMBEDDED_BY_UPDATE.sum()) for r in rows)
     assert {r["tile"] for r in rows} == set(embedded)
+    assert provenance_published(str(tmp_path / "registry"), ZONE, YEAR, RUN)
 
 
 def test_a_holes_mask_that_is_not_what_the_update_embedded_fails_the_publication(tmp_path: Path) -> None:
@@ -483,6 +496,8 @@ def test_a_holes_mask_that_is_not_what_the_update_embedded_fails_the_publication
     group.attrs["coverage"] = {"embedded_px": int(EMBEDDED_BY_UPDATE.sum()) + 1}
     with pytest.raises(ProvenanceCheckError, match="in its mask"):
         _publish(tmp_path, pins, embedded, refused)
+    # The table that says a record exists is its last write, so a publication that failed left none.
+    assert not provenance_published(str(tmp_path / "registry"), ZONE, YEAR, RUN)
 
 
 @pytest.fixture
