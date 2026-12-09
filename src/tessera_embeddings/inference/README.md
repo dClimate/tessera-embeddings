@@ -919,17 +919,22 @@ publishes the record before tagging the cell (`provenance_publish.py`,
 [`docs/registry.md`](../../../docs/registry.md)). Every mosaic read is pinned to the snapshot the
 plan sampled, so the record describes what the model read.
 
-Publication runs between the end of inference and the shard write, and its copy (one sharded
-object per staged tile per sensor the tile holds, on `_COPY_WORKERS` threads) can take hours on a
-dense cell. Its log lines, through the caller's logger so they reach the orchestrator too, in order:
+Publication runs between the end of inference and the shard write. In a chained fill
+(`sequential_fill.py`) a cell first waits its turn on the one trailing-assembly thread; then its
+provenance copy, one sharded object per staged tile per sensor the tile holds on `_COPY_WORKERS`
+threads, can take hours on a dense cell. The log lines from inference's end to the commit, through
+the caller's logger so they reach the orchestrator too unless noted, in order:
 
 | Line | Means |
 |---|---|
-| `Radar coverage <zone>-<year>: …` | inference is over; staged tiles are being opened and the granule tables written |
+| `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` | a chained fill's cell finished inference; N counts the one assembling too |
+| `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it` | its turn came; N is the backlog behind it |
+| `Radar coverage <zone>-<year>: …` | staged tiles are being opened and the granule tables written |
 | `COMMIT …: provenance: create <group>/<year>` | the record's group exists (process log only) |
 | `Publishing provenance <group>/<year> run <id>: copying N shard(s) on K threads` | the copy starts |
 | `Provenance progress [<group>/<year>]: x/N shards copied (p%) after k min` | every `PROGRESS_INTERVAL_S` while the copy runs |
-| `Provenance <group>/<year> run <id>: …` | the record is committed; `Assembling N staged tiles …` follows |
+| `Provenance <group>/<year> run <id>: …` | the record is committed |
+| `Assembling N staged tiles …`, `Assembly progress [<group>]: …`, `ASSEMBLY_SUMMARY: {…}` | the shard write and its commit (below; process log only) |
 
 ### 2. Assembling the staged tiles into the store
 

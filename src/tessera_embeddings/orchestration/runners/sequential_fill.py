@@ -715,7 +715,11 @@ def fill_zones_sequential(
         failures itself. A zone that fails to ASSEMBLE keeps its mosaic: the retry re-derives
         its fingerprinted run_id from the mosaic's ingest marker and resumes its staged tiles.
         """
+        nonlocal assembly_pending
         cell, prep = tally.cell, tally.prep
+        with lock:
+            waiting = assembly_pending - 1
+        log.info("Trailing assembly of %s-%d starting: %d cell(s) waiting behind it", cell.zone, cell.year, waiting)
         try:
             handoff = complete_zone_inference(tally.plan, results=tally.results)
             _record_outcome(assemble(handoff, prep))
@@ -736,7 +740,6 @@ def fill_zones_sequential(
                 mosaic_cleaner.submit(_delete_mosaic, cell)
         finally:
             with lock:
-                nonlocal assembly_pending
                 assembly_pending -= 1
 
     def _delete_mosaic(cell: SequentialCell) -> None:
@@ -800,7 +803,11 @@ def fill_zones_sequential(
         _settle(tally.cell)
         with lock:
             assembly_pending += 1
+            pending = assembly_pending
             assembly_futures.append(finalizer.submit(_finalize, tally))
+        log.info(
+            "Cell %s-%d queued for trailing assembly: %d cell(s) pending", tally.cell.zone, tally.cell.year, pending
+        )
 
     def _settle(cell: SequentialCell, *, requeue: tuple[SequentialCell, int] | None = None) -> None:
         """One taken cell's inference outcome is decided — landed, failed, or re-queued. The ONLY
