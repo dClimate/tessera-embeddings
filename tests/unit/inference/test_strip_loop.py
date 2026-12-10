@@ -43,6 +43,7 @@ from tessera_embeddings.inference.read_plan import (
     _strip_slices,
 )
 from tessera_embeddings.inference.resource_monitor import ResourceMonitor
+from tessera_embeddings.storage.registry_rebuild import radar_counts_from_obs
 from tests.unit.mosaic_stores import ASC_SEED, DESC_SEED, S2_SEED, make_s2_group, make_sar_group, store_opener
 
 
@@ -917,6 +918,34 @@ class TestAllowS2Only:
 
         # S1-informed pixels are unaffected by the flag: identical int8 embeddings.
         np.testing.assert_array_equal(write_on["embeddings"][:, :half], write_off["embeddings"][:, :half])
+
+    def test_the_store_side_radar_counters_match_the_actors(self, inference_config, test_model):
+        """``radar_counts_from_obs`` over what the actor staged reproduces the counters it reported.
+
+        Rows 0-2 are never embedded (no valid optical), so a count that ignores the mask is wrong;
+        columns 0-1 have no radar, 2-3 and 6+ one orbit (thin), 4-5 both orbits.
+        """
+        h, w = _CHUNK.height, _CHUNK.width
+        scl = np.full((6, h, w), 4, dtype=np.uint8)
+        scl[:, :3] = 8
+        asc, desc = make_sar_group(8, h, w, seed=20), make_sar_group(8, h, w, seed=30)
+        for grp, cols in ((asc, np.r_[0:4]), (desc, np.r_[0:2, 6:w])):
+            for name in ("0_VV", "0_VH"):
+                data = grp[name][:]
+                data[:, :, cols] = 0
+                grp[name][:] = data
+        opener = _opener(_s2_group(scl, "2024-01-01", "5D", seed=11), asc, desc)
+        result, write = _run_process_chunk(inference_config, test_model, opener=opener, allow_s2_only=True)
+        obs = write["obs_counts"]
+        counts = radar_counts_from_obs(
+            write["scales"],
+            obs["s1_asc_obs_count"],
+            obs["s1_desc_obs_count"],
+            obs["s2_obs_count"],
+            thin_below=result["s2_thin_below_obs"],
+        )
+        assert counts == {k: result[k] for k in counts}
+        assert (counts["s1_free_pixels"], counts["s1_thin_pixels"]) == (2 * (h - 3), 6 * (h - 3))
 
 
 class TestPerCellTimeWindow:

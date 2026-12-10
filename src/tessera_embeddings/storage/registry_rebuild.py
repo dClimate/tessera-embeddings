@@ -43,6 +43,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from tessera_embeddings.config.inference import RADAR_THIN_MAX_OBS
 from tessera_embeddings.config.store_geometry import level0
 from tessera_embeddings.config.store_layout import SHARD_PX
 from tessera_embeddings.storage.registry import REASONS
@@ -158,6 +159,30 @@ def measurements_from_obs(
         "median_obs_where_thin": (round(float(np.median(s2_obs[thin])), 1) if thin.any() else None),
         "px_with_any_radar": radar,
         "radar_rule_enforced": False,
+    }
+
+
+def radar_counts_from_obs(
+    scales: np.ndarray, s1_asc: np.ndarray, s1_desc: np.ndarray, s2_obs: np.ndarray, *, thin_below: int
+) -> dict[str, Any]:
+    """One tile's radar-coverage counters, in the shape ``InferenceActor.process_chunk`` reports them.
+
+    The same definitions as the actor's, over the same arrays as the store holds them: ``scales`` is
+    finite exactly where a pixel was embedded, and ``thin_below`` is the optical depth rule the fill
+    applied, which the store root states. A tile that embedded nothing is a skip, as it is for the actor.
+    :func:`~tessera_embeddings.inference.assembly.summarise_radar_coverage` reduces these unchanged.
+    """
+    embedded = ~np.isnan(scales)
+    if not embedded.any():
+        return {"status": "skipped"}
+    radar = s1_asc[embedded].astype(np.uint32) + s1_desc[embedded].astype(np.uint32)
+    return {
+        "status": "success",
+        "valid_pixels": int(embedded.sum()),
+        "s1_free_pixels": int((radar == 0).sum()),
+        "s1_thin_pixels": int(((radar > 0) & (radar < RADAR_THIN_MAX_OBS)).sum()),
+        "s2_thin_pixels": int((s2_obs[embedded] < thin_below).sum()),
+        "s2_thin_below_obs": thin_below,
     }
 
 
