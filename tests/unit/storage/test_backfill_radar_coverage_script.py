@@ -105,6 +105,15 @@ def test_apply_adds_the_field_and_changes_nothing_else(script, store) -> None:
     assert after == before
 
 
+def test_a_cell_the_writer_refuses_is_skipped_and_the_run_succeeds(script, store, monkeypatch, capsys) -> None:
+    def refuse(*_a, **_k):
+        raise ValueError("utm01n 2024 already has radar_coverage; refusing to backfill radar_coverage")
+
+    monkeypatch.setattr(script, "commit_year_attrs", refuse)
+    assert script.main(["--store", store[0], "utm01n/2024", "--apply"]) == 0
+    assert "already has radar_coverage; refusing to backfill radar_coverage, skipped" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("zone", "year", "reason"),
     [("utm01s", 2023, "is marked empty"), ("utm01n", 2023, "already has"), ("utm01s", 2024, "is not complete")],

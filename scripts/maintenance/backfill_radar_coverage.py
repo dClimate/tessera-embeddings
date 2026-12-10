@@ -97,7 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         found = summary(session, zone, year)
         print(f"{zone}/{year}: {json.dumps(found)}")
         if args.apply and found:
-            commit_year_attrs(repo, zone, year, backfill_radar_coverage=found)
+            try:  # the writer re-checks on a fresh session; a cell changed since then is skipped, not fatal
+                commit_year_attrs(repo, zone, year, backfill_radar_coverage=found)
+            except ValueError as exc:
+                print(f"{zone}/{year}: {exc}, skipped")
+                continue
             print(f"{zone}/{year}: written")
     return 0
 
