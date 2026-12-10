@@ -98,7 +98,7 @@ from tessera_embeddings.storage.published_store import calendar_years, live_shar
 from tessera_embeddings.storage.registry import RegistryRun
 from tessera_embeddings.storage.registry_master import merge_cell
 from tessera_embeddings.storage.registry_rebuild import as_coverage_record, rebuild_tile
-from tessera_embeddings.storage.shard_writer import cell_complete, shard_pitch, year_runs
+from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S, cell_complete, shard_pitch, year_runs
 from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
 from tessera_embeddings.storage.update import (
     UPDATES_ATTR,
@@ -173,6 +173,10 @@ def zone_live_tile_count(
     cov = open_store_as_zarr_group(land_mask_path, group=zone, get_credentials=get_credentials, region=s3_region)
     return int(narrow_tile_live(np.asarray(cast("zarr.Array", cov["tile_live_2048"]), dtype=bool), tiles).sum())
 
+
+#: How long a provenance thread told to stop is given to end. Its worker processes are torn down at
+#: its next progress check, so this is two of those.
+PROVENANCE_STOP_GRACE_S = 2 * PROGRESS_INTERVAL_S
 
 #: Observations per pixel-year by 20-degree latitude band — the campaign census, from
 #: `context_docs/campaign/campaign-cost-model.md`. Radar is a CMR granule census of OPERA RTC-S1
@@ -796,9 +800,9 @@ def _provenance_beside_the_write(
 
     Yields whether it did: ``False`` when ``marker`` is ``None``, a run that owes no record. The
     thread settles the run (:func:`_settle_run`) once provenance and the block have both ended
-    cleanly. A failed block stops provenance and waits for it, and nothing is deleted. After a
-    clean block the thread and its stop event go to ``defer``, whose caller joins it, or it is
-    joined here.
+    cleanly. A failed block stops provenance, waits up to :data:`PROVENANCE_STOP_GRACE_S` for it,
+    and deletes nothing. After a clean block the thread and its stop event go to ``defer``, whose
+    caller joins it, or it is joined here.
     """
     if marker is None:
         yield False
@@ -826,7 +830,7 @@ def _provenance_beside_the_write(
         )
         stop.set()
         ended.set()
-        thread.join()
+        thread.join(PROVENANCE_STOP_GRACE_S)  # it may still be opening its inputs; a daemon, it dies with the process
         raise
     ended.set()
     if defer is None:

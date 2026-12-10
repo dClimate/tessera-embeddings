@@ -92,8 +92,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 from tessera_embeddings.config.fault_injection import ArmedFault
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.scheduling import WorkItem, ZoneContext
-from tessera_embeddings.orchestration.runners.zone_fill import ZoneFillHandoff, ZonePlan, complete_zone_inference
-from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S
+from tessera_embeddings.orchestration.runners.zone_fill import (
+    PROVENANCE_STOP_GRACE_S,
+    ZoneFillHandoff,
+    ZonePlan,
+    complete_zone_inference,
+)
 
 if TYPE_CHECKING:
     from tessera_embeddings.config.inference import InferenceConfig
@@ -392,11 +396,6 @@ def drain_trailing_assemblies(
             _diagnose_wedge_off_thread(log, ceiling_s, n)
             raise TrailingAssemblyWedgedError(n)
         pending = [f for f in pending if not f.done()]
-
-
-#: How long a provenance thread told to stop is given to end. Its worker processes are torn down at
-#: its next progress check, so this is two of those.
-PROVENANCE_STOP_GRACE_S = 2 * PROGRESS_INTERVAL_S
 
 
 def join_provenance(

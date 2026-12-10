@@ -951,7 +951,7 @@ What can go wrong, and what is left behind:
 - **Provenance fails:** it logs `Provenance FAILED for zone=… year=… run_id=…` at ERROR. The run
   commits and tags all the same, and its marker, staging and mosaics stay.
 - **The write fails,** before its commit or after it: provenance is told to stop at its next progress
-  check and is waited for, and nothing is deleted, even if the record was already published. The
+  check and is waited for up to 10 minutes, and nothing is deleted, even if the record was already published. The
   retry resumes from the staging, finds the record and does not run provenance again.
 - **The fill ends first,** at the ceiling (`PROVENANCE ABANDONED: …`) or because its process
   died: the marker stays. At the ceiling the fill stops the provenance still running, and any
