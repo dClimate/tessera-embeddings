@@ -628,12 +628,16 @@ def radar_backfill_refusal(node: zarr.Group, year: int, half: Half | None) -> st
     record = entry.get(half) if half is not None and isinstance(entry, dict) else entry
     if not cell_complete(node, year, half) or not isinstance(record, dict):
         return "is not complete or has no run record"
-    if record.get("empty"):
-        return "is marked empty"
-    # The store now holds the update's pixels, not the fill's; the run record describes the fill.
-    if any(r.get("half") == half for r in (node.attrs.get("updates") or {}).get(str(year), [])):
-        return "has a targeted update"
-    return "already has radar_coverage" if "radar_coverage" in record else None
+    # The store now holds an update's pixels, not the fill's, once an update changed this half.
+    updates = cast("dict[str, list[dict]]", node.attrs.get("updates") or {})
+    updated = any(r.get("half") == half for r in updates.get(str(year), []))
+    return (
+        "is marked empty"
+        if record.get("empty")
+        else "has a targeted update"
+        if updated
+        else ("already has radar_coverage" if "radar_coverage" in record else None)
+    )
 
 
 def run_provenance(
