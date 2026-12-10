@@ -14,6 +14,7 @@ import itertools
 import json
 import logging
 import multiprocessing
+import threading
 from importlib.metadata import version as _dist_version
 from pathlib import Path
 from unittest.mock import patch
@@ -1446,9 +1447,21 @@ class TestScanExistingStagedChunks:
 
         with pytest.raises(RuntimeError, match="2 invalid staged chunk") as exc_info:
             writer.scan_existing_staged_chunks("run1", self.CHUNKS)
-        # Both chunk labels mentioned in the error
-        assert self.CHUNKS[0].label in str(exc_info.value)
-        assert self.CHUNKS[1].label in str(exc_info.value)
+        # Both chunk labels mentioned in the error, in label order however the checks interleave
+        msg = str(exc_info.value)
+        assert 0 <= msg.index(self.CHUNKS[0].label) < msg.index(self.CHUNKS[1].label)
+
+    def test_tiles_are_validated_concurrently(self, writer, monkeypatch):
+        """Every tile's check is in flight at once: a serial scan would break the barrier."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        barrier = threading.Barrier(len(self.CHUNKS), timeout=5)
+
+        def valid_once_all_arrive(*_):
+            barrier.wait()
+
+        monkeypatch.setattr(writer, "_validate_staged_chunk", valid_once_all_arrive)
+        assert writer.scan_existing_staged_chunks("run1", self.CHUNKS) == {c.label for c in self.CHUNKS}
 
 
 class TestVerifyStagedCompleteness:

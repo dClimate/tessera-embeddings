@@ -199,9 +199,21 @@ a landed cell's delete is. Run inline it stopped the rest of the roster being ad
 length of the delete.
 
 What the flag deliberately does not cover is the feeder's own bounded work on the cell it holds:
-`prepare`, `plan`, and the staged-resume scan. Those are seconds and they end with that cell's
+`prepare`, `plan`, and the staged-resume scan. Those are bounded and they end with that cell's
 tiles on the hand-over queue, where the predicate sees them anyway. The 120 s idle grace is what
 absorbs a brief answer of "nothing right now"; the predicate's job is to be honest, not brief.
+
+**Correction (2026-12-10): the staged-resume scan was not "seconds".** This section said it was.
+It opened every complete staged tile one at a time, and on prod a resumed dense zone-year with
+9,315 staged tiles spent about 13 minutes on it (log lines "Found 9315 completed staged chunk
+Zarrs ... validating" at 02:23Z and "Staged completeness verified" at 02:36Z), its cluster's GPUs at
+0% throughout; the same cluster then repeated it on a 6,707-tile zone-year. The scan now validates
+32 tiles at a time. With 84 ms injected into each tile open on a local store (the prod per-tile
+cost: 780 s over 9,315 tiles), 640 tiles took 60.4 s serially and 2.1 s at width 32, which
+extrapolates to about 30 s for the 9,315-tile zone-year. That is a mocked-latency measurement, not
+an S3 one. Starting inference on the never-staged tiles while the scan runs was considered and not
+built: the half-minute that remains did not justify making a cell's tile count change after it is
+queued.
 
 ### A wind-down needs a way back
 

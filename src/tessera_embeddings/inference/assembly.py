@@ -138,6 +138,8 @@ logger = logging.getLogger(__name__)
 #: self-throttles when S3 pushes back — that feedback loop, not the higher attempt count, is the
 #: actual fix.
 STAGED_READ_CONFIG_KWARGS = {"retries": {"max_attempts": 10, "mode": "adaptive"}}
+#: Concurrent metadata reads of staged tiles: the resume scan and the skip-marker and coverage reads.
+_STAGED_READ_WORKERS = 32
 _COVERAGE_SUFFIX = ".coverage.zarr"
 #: Where a staging run records the stack that computed it (:meth:`ZarrWriter._join_run`).
 _STACK_FILE = "_stack.json"
@@ -1885,12 +1887,18 @@ class ZarrWriter:
         valid: set[str] = set()
         invalid_paths: list[tuple[str, str]] = []
 
-        for label in staged_labels:
+        def check(label: str) -> tuple[str, str] | None:
             chunk = chunk_by_label.get(label)
             if chunk is None:
-                invalid_paths.append((f"{label}.zarr", "no matching ChunkSpec (stale chunk from a different grid?)"))
-                continue
-            result = self._validate_staged_chunk(run_id, chunk, required_vars)
+                return ("invalid", "no matching ChunkSpec (stale chunk from a different grid?)")
+            return self._validate_staged_chunk(run_id, chunk, required_vars)
+
+        # Each check is a few serial metadata GETs, so a dense zone-year validated one tile at a
+        # time leaves the GPUs idle for minutes. `pool.map` yields in label order, so the verdicts,
+        # warnings and the error listing below are exactly those of a serial loop.
+        with ThreadPoolExecutor(max_workers=_STAGED_READ_WORKERS) as pool:
+            results = list(pool.map(check, staged_labels))
+        for label, result in zip(staged_labels, results, strict=True):
             if result is None:
                 valid.add(label)
             elif result[0] == "incomplete":
@@ -2897,7 +2905,7 @@ REFUSAL_REASONS: tuple[str, ...] = ("no_optical", "thin", "no_radar")
 
 
 def read_skip_records(
-    staging_base: str, run_id: str, labels: Iterable[str], *, workers: int = 32
+    staging_base: str, run_id: str, labels: Iterable[str], *, workers: int = _STAGED_READ_WORKERS
 ) -> tuple[dict[str, dict], int]:
     """``({label: record}, n_unreadable)`` for every skip marker that carries one.
 
@@ -2976,7 +2984,7 @@ def _gather_records(
 
 
 def read_staged_coverage(
-    staging_base: str, run_id: str, labels: Iterable[str], *, workers: int = 32
+    staging_base: str, run_id: str, labels: Iterable[str], *, workers: int = _STAGED_READ_WORKERS
 ) -> tuple[dict[str, dict], int]:
     """``({label: record}, n_unreadable)`` for every staged tile carrying a coverage attribute.
 
