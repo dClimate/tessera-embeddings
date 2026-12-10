@@ -1,7 +1,7 @@
 """Publish one zone-year run's provenance record on a machine of its own, then settle the run.
 
 A campaign fill dispatches this when a marked run's assembly starts
-(:func:`dispatch_zone_provenance`), so the record and the shard write do not share the fill's
+(:func:`provenance_dispatcher`), so the record and the shard write do not share the fill's
 processors. Whichever of the two ends second settles the run; the provenance section of
 ``inference/README.md`` says how. No cluster: provenance runs on this flow's own runner, under the
 role a campaign fill runs under.
@@ -15,22 +15,30 @@ from prefect import flow, get_run_logger
 from prefect.deployments import run_deployment
 
 from tessera_embeddings.inference.provenance_publish import ProvenanceAccess
-from tessera_embeddings.orchestration.runners.zone_fill import publish_marked_run
+from tessera_embeddings.orchestration.runners.zone_fill import DispatchProvenance, publish_marked_run
 
 PUBLISH_FLOW = "publish-zone-provenance"
 
 
-def dispatch_zone_provenance(
-    deployment: str, zone: str, year: int, staging_base: str, run_id: str, *, s3_region: str | None
-) -> None:
-    """Create the run's provenance flow run, once per run id, and do not wait for it.
+def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchProvenance:
+    """What a fill calls to create a run's provenance flow run, once per run id, without waiting for it.
 
     The idempotency key gives a retried assembly or a re-dispatched fill the run that already
     exists, so one record is never published by two runs at once. A run that FAILED is therefore
     not dispatched again; it is retried by hand. ``timeout=0`` returns once the run exists.
     """
-    parameters = {"zone": zone, "year": year, "staging_base": staging_base, "run_id": run_id, "s3_region": s3_region}
-    run_deployment(deployment, parameters=parameters, idempotency_key=f"provenance-{run_id}", timeout=0)
+
+    def dispatch(zone: str, year: int, staging_base: str, run_id: str) -> None:
+        parameters = {
+            "zone": zone,
+            "year": year,
+            "staging_base": staging_base,
+            "run_id": run_id,
+            "s3_region": s3_region,
+        }
+        run_deployment(deployment, parameters=parameters, idempotency_key=f"provenance-{run_id}", timeout=0)
+
+    return dispatch
 
 
 @flow(name=PUBLISH_FLOW)

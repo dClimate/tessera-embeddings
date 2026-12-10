@@ -1681,16 +1681,9 @@ def assemble_zone_year(
             except Exception:
                 log.warning("Staging cleanup failed for run %s", run_id, exc_info=True)
 
-    def _run_later(job: Callable[[], object]) -> None:
-        """Hand a delete to the caller's pool, or run it here if it has none.
-
-        Called only after the cell is marked and tagged, so deferring changes when the bytes
-        go, never whether the cell landed.
-        """
-        if defer_cleanup is None:
-            job()
-        else:
-            defer_cleanup(job)
+    # A delete goes to the caller's pool, or runs here if it has none. Only ever after the cell is
+    # marked and tagged, so deferring changes when the bytes go, never whether the cell landed.
+    _run_later: Callable[[Callable[[], object]], object] = defer_cleanup or (lambda job: job())
 
     def _run_cleanup() -> None:
         """The staging delete; never for a run marked as owing its provenance record, whose settling deletes it."""

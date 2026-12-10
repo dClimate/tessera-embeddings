@@ -79,7 +79,7 @@ from tessera_embeddings.orchestration.prefect.flows._ray_lifecycle import (
     ray_cleanup_on_cancellation,
 )
 from tessera_embeddings.orchestration.prefect.flows.fill_zone_year import _optical_min_obs_from_store
-from tessera_embeddings.orchestration.prefect.flows.publish_zone_provenance import dispatch_zone_provenance
+from tessera_embeddings.orchestration.prefect.flows.publish_zone_provenance import provenance_dispatcher
 from tessera_embeddings.orchestration.prefect.flows.run_global_campaign import (
     _ingest_dispatch_params,
     _resolve_ami_id,
@@ -1546,7 +1546,7 @@ def fill_zones_sequential_flow(
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
                 provenance_copy_workers=provenance_copy_workers,
-                dispatch_provenance=partial(dispatch_zone_provenance, provenance_deployment, s3_region=s3_region)
+                dispatch_provenance=provenance_dispatcher(provenance_deployment, s3_region)
                 if provenance_deployment
                 else None,
                 cleanup_mosaics=delete_mosaics,
