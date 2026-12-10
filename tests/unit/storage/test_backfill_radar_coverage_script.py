@@ -112,3 +112,11 @@ def test_apply_adds_the_field_and_changes_nothing_else(script, store) -> None:
 def test_the_writer_refuses_a_year_it_must_not_backfill(store, zone, year, reason) -> None:
     with pytest.raises(ValueError, match=reason):
         commit_year_attrs(store[1], zone, year, backfill_radar_coverage={"embedded_px": 1})
+
+
+def test_the_writer_refuses_a_year_a_targeted_update_changed(store) -> None:
+    session = store[1].writable_session("main")
+    zarr.open_group(session.store)["utm01"].attrs["updates"] = {"2024": [{"name": "u"}]}
+    session.commit("an update")
+    with pytest.raises(ValueError, match="has a targeted update"):
+        commit_year_attrs(store[1], "utm01n", 2024, backfill_radar_coverage={"embedded_px": 1})

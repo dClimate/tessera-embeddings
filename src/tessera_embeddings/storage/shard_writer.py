@@ -620,7 +620,8 @@ def year_runs(runs: object, year: int) -> list[dict]:
 def radar_backfill_refusal(node: zarr.Group, year: int, half: Half | None) -> str | None:
     """Why ``year``'s run record (``half``'s, for a column half) cannot take a backfilled ``radar_coverage``.
 
-    ``None`` when it can: the cell is complete, and its record is neither empty nor already summarised.
+    ``None`` when it can: the cell is complete, and its record is neither empty nor already summarised, and
+    no targeted update has changed the year.
     """
     runs = node.attrs.get("runs")
     entry = runs.get(str(year)) if isinstance(runs, dict) else None
@@ -629,6 +630,9 @@ def radar_backfill_refusal(node: zarr.Group, year: int, half: Half | None) -> st
         return "is not complete or has no run record"
     if record.get("empty"):
         return "is marked empty"
+    # The store now holds the update's pixels, not the fill's; the run record describes the fill.
+    if (node.attrs.get("updates") or {}).get(str(year)):
+        return "has a targeted update"
     return "already has radar_coverage" if "radar_coverage" in record else None
 
 
