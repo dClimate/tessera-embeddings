@@ -371,7 +371,8 @@ radar graph, none on a plain one. Measurements: [`provenance-dev-verification.md
 run file. That rate, about an hour and a half for a zone-year of about 3,000 shards, did not hold at
 zone scale: the first dense v2 zone-year, 9,057 shards on a 366-slot time axis, took 7.8
 hours on eight threads, because each shard's copy writes every slot of the axis. Publication now
-runs on forked processes beside the shard write in the campaign's chained fill; measurements and the
+runs on forked processes, on a task of its own that the campaign's chained fill starts beside its
+shard write; measurements and the
 sizing are in [`provenance-at-zone-scale.md`](provenance-at-zone-scale.md).
 
 ## 7. How it was tested

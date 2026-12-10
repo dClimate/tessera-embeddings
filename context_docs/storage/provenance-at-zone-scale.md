@@ -3,9 +3,11 @@
 **Status.** Measured on the v2 campaign in prod on 2026-12-09: the first two zone-years to publish a
 provenance record at full size (48N-2020, run `v2-utm48n-2020-6475fba4`, and 37N-2020, run
 `v2-utm37n-2020-75222f28`), and a benchmark on the campaign's own runner shape reading 48N-2020's
-staged tiles. The change it motivated, copying on forked processes beside the shard write and raising
-the trailing-assembly ceiling, is in the PR that adds this document
-([#293](https://github.com/dClimate/tessera-embeddings/pull/293)).
+staged tiles. The change it motivated, copying on forked processes and raising the trailing-assembly
+ceiling, shipped in [#293](https://github.com/dClimate/tessera-embeddings/pull/293) with the copy
+beside the shard write on the fill's own task. The first live readings of that shared task, on
+2026-12-10, moved the copy to a task of its own, its own Prefect flow run, in the PR that adds the
+section on them.
 
 ## Summary
 
@@ -22,10 +24,13 @@ the trailing-assembly ceiling, is in the PR that adds this document
   the shard's own date count, which is why the dev rate (about 120 slots) did not carry over.
 - **The old 6-hour trailing-assembly ceiling could not hold a dense cell:** in a final backlog drain
   the cell would be abandoned, re-dispatched, restart its copy from nothing and be abandoned again.
-- **The change:** the campaign's chained fill runs provenance on 24 processes beside the shard
-  write, and the ceiling is 12 hours. The write commits without waiting for provenance; a run's
-  staging and mosaics are kept until its record exists. Estimated dense cell, write and provenance
-  both done: about 3 hours.
+- **Sharing the fill's task slowed the write by about a quarter** in its first live readings, and
+  held provenance to 3.5–4 hours: the two compete for the same 32 vCPUs.
+- **The change:** each run's provenance is a `publish-zone-provenance` flow run on a 32 vCPU task of
+  its own, on 32 processes, started by the fill when the run's assembly starts. The fill's task only
+  writes, and commits without waiting for provenance; a run's staging and mosaics are kept until its
+  record exists. The ceiling is 12 hours. Estimated dense cell: the write about 1.3 hours and
+  provenance about 2 hours, side by side.
 
 ## What was measured in the campaign
 
@@ -116,7 +121,13 @@ void: its stand-in never started.)
   and leaves the pair's total time unchanged.
 - **The write slows while both run,** from 26 cores to 13–19, and catches up once the copy is done.
 
-## Sizing the copy beside the write
+**The shared task in prod, 2026-12-10.** The first two dense zone-years whose provenance ran on 24
+processes beside the write, 37N-2019 and 47N-2019, read from the fill's log: the shard write was 19%
+done after 20 minutes, against 78–86 minutes for a whole write alone, and provenance was 4–5% done
+after 10 minutes. Carried forward at those rates, the write takes about 105 minutes, about 25% longer
+than alone, and provenance 3.3–4.2 hours, above the 2.8–3 hours estimated below for the pair.
+
+## Sizing the copy
 
 The v1.1 measurements of a 32-worker shard write on this runner family
 ([`../assembly/what-bounds-assembly-2026-09-09.md`](../assembly/what-bounds-assembly-2026-09-09.md)):
@@ -134,18 +145,20 @@ and never less than the copy alone (estimates, for a cell like 48N-2020):
 |---|---|---|
 | as first shipped: 8 threads, then the write | 7.8 + 1.3 = 9.1 h (measured) | |
 | 24 processes, then the write | 0.1 + 2.1 + 1.3 = 3.5 h | this change, without the overlap |
-| 24 processes beside the write | about 2.8–3 h until both are done; the commit lands when the write does | this change |
-| provenance on its own task | about 2.1 h | a second 32 vCPU task per dense cell and a cross-task wait for the record: yield-embeddings infrastructure and dispatch code |
+| 24 processes beside the write | estimated 2.8–3 h until both are done; the commit lands when the write does. Read live: the write about 25% slower than alone, provenance 3.3–4.2 h | shipped in #293, replaced |
+| provenance on its own task, 32 processes | about 2.0 h (75.2 tiles/min alone), beside a 1.3 h write on the fill's task | **shipped**: a second 32 vCPU task per marked run, a deployment in yield-embeddings, and a dispatch from the fill; whichever of the commit and the record lands second settles the run |
 | a larger runner | | nothing larger on Fargate (32 vCPU / 244 GiB is its largest task, and the cluster has only Fargate capacity), so EC2 capacity in yield-embeddings infrastructure |
 
 The loaded arms confirm the box-sharing arithmetic: the pair keeps all 32 cores busy, so the
-estimate is the pair's total processor time over the box, whatever the width. The processes are the
-gain; the overlap adds under an hour, from the cores the write leaves idle. A dense cell's trailing
-assembly then takes well under its 8 hours of inference, so the backlog no longer grows.
-Both are in this library and need no infrastructure. Twenty-four, not 32: alone the two differ by 4%, and
-beside the write 32 takes a further 3 cores from it for 12 GiB more. A caller that names no width,
-as the `sweep-pending-provenance` flow does by default, gets 8 processes, about 19 GiB, which fits
-the 64 GiB flow runner.
+estimate is the pair's total processor time over the box, whatever the width. That is why sharing
+was chosen first: it needed no infrastructure. It was replaced because the write is the campaign's
+tail, one trailing assembly per cluster, and every minute provenance takes from it delays the next
+cell's commit; on a task of its own, provenance has the whole box and the write keeps its 1.3 hours.
+On its own task the width is 32, not 24: alone the two differ by 4%, and nothing else needs the
+cores. Up to about 20 provenance tasks run at once across 10 clusters (an assembly about every 1.3
+hours per cluster, each provenance about 2 hours), 640 vCPU, far under the account's 25,000 vCPU
+Fargate quota. A caller that names no width, as the `sweep-pending-provenance` flow does by default,
+gets 8 processes, about 19 GiB, which fits the 64 GiB flow runner.
 
 The ceiling is 12 hours, chosen before the write was measured: it holds even a cell that falls back
 to publishing first on the old thread pool (9.1 hours for 48N-2020), and a ceiling below a dense
@@ -160,9 +173,11 @@ cell's whole assembly would re-dispatch that cell forever.
 - **Retries do not multiply.** Each shard is retried on its own under the store-write policy; when
   its attempts run out it raises `ProvenanceCopyFailedError`, which the publication-level retry
   does not retry.
-- **Beside the write, without holding its commit.** The campaign's chained fill sets
-  `assemble_zone_year(provenance_copy_workers=24)`. Provenance starts on a thread beside the shard
-  write, one provenance run at a time in a process, and the write commits and tags without waiting.
+- **On its own task, without holding the commit.** yield-embeddings registers a
+  `publish-zone-provenance` deployment with `copy_workers=32` on the 32 vCPU / 244 GiB runner and
+  names it to the chained fill as `provenance_deployment`. The fill dispatches it once per run id as
+  the run's assembly starts, and the write commits and tags without waiting. #293's provenance
+  thread beside the write, its one-at-a-time lock and the fill's closing wait for it are gone.
 - `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
 - **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
   `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
@@ -174,9 +189,8 @@ plan's rule 3 carry the rule and its history.
 
 ## Still to measure
 
-- The copy's rate beside a real write, from the first dense cell published after deploy.
-- Whether provenance runs queue behind one another across a dense cluster's cells, now that a write does not
-  wait for its provenance, and how long the fill's closing wait for them is.
+- Provenance's rate on its own task and the write's time alone, from the first dense cells published
+  after deploy.
 
 ## Follow-ups
 

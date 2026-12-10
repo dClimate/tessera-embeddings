@@ -56,8 +56,8 @@ provenance beyond its registry, and none can be reconstructed.
    copy under the day's reason: `low_coverage`, `producer_conflict`, `unreadable` or
    `missing_bands`.
 6. **A committed run is owed its record, and its staging and mosaics are kept until it has it**
-   (amended 2026-12-09). The record is published beside the shard write, which commits without
-   waiting for it. The run writes a pending marker in its staging prefix first, and the marker, the
+   (amended 2026-12-09). The record is published beside the shard write, on a task of its own since
+   2026-12-10, and the write commits without waiting for it. The run writes a pending marker in its staging prefix first, and the marker, the
    staging and the zone-year's mosaics are deleted only once the store records the run and the
    record exists. A failed publication leaves the run committed and marked, for the
    `sweep-pending-provenance` flow to publish again, every write keyed by run id. A fill's run left
