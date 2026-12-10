@@ -18,20 +18,23 @@ from prefect.client.schemas.filters import (
     FlowFilter,
     FlowFilterName,
     FlowRunFilter,
+    FlowRunFilterExpectedStartTime,
     FlowRunFilterState,
     FlowRunFilterStateType,
 )
+from prefect.client.schemas.sorting import FlowRunSort
 from prefect.runtime import flow_run as flow_run_ctx
 from prefect.states import StateType
 
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.inference.provenance_publish import ProvenanceAccess
+from tessera_embeddings.orchestration.prefect.flows._child_runs import _PAGE
 from tessera_embeddings.orchestration.runners.zone_fill import settle_provenance
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
 SWEEP_FLOW = "sweep-pending-provenance"
-#: The flows that run provenance. The campaign driver only dispatches these, each with its cells.
-FILL_FLOWS = ("fill-zones-sequential", "fill-zone-year")
+#: The flows that run provenance, each naming its cells: the fills, and a fill's provenance flow run.
+FILL_FLOWS = ("fill-zones-sequential", "fill-zone-year", "publish-zone-provenance")
 
 
 class ProvenanceSweepIncompleteError(RuntimeError):
@@ -39,14 +42,35 @@ class ProvenanceSweepIncompleteError(RuntimeError):
 
 
 def _live_runs(*flow_names: str) -> list[Any]:
-    """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts."""
+    """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts.
+
+    Raises:
+        RuntimeError: Paging cannot prove it reached every such run.
+    """
     ended = [StateType.COMPLETED, StateType.FAILED, StateType.CRASHED, StateType.CANCELLED]
+    runs: dict[Any, Any] = {}
+    after = None
     with get_client(sync_client=True) as client:
-        # shortcut: one page (the server's default, 200 runs); page if more fills could ever be live at once.
-        return client.read_flow_runs(
-            flow_filter=FlowFilter(name=FlowFilterName(any_=list(flow_names))),
-            flow_run_filter=FlowRunFilter(state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended))),
-        )
+        # Paged by expected start time, not offset: a run that ends between pages leaves the filtered
+        # list, and an offset would then skip the run behind it. Each page starts at the last one's
+        # final time (inclusive), so runs already seen are dropped by id.
+        while True:
+            page = client.read_flow_runs(
+                flow_filter=FlowFilter(name=FlowFilterName(any_=list(flow_names))),
+                flow_run_filter=FlowRunFilter(
+                    state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended)),
+                    expected_start_time=FlowRunFilterExpectedStartTime(after_=after),
+                ),
+                sort=FlowRunSort.EXPECTED_START_TIME_ASC,
+                limit=_PAGE,
+            )
+            new = [r for r in page if r.id not in runs]
+            runs.update((r.id, r) for r in new)
+            if len(page) < _PAGE:
+                return list(runs.values())
+            if not new:  # a full page sharing one start time: the runs behind it cannot be reached
+                raise RuntimeError(f"could not list live runs completely: {_PAGE} share one expected start time")
+            after = page[-1].expected_start_time
 
 
 def _named(run: Any) -> str:  # noqa: ANN401 — Prefect FlowRun
@@ -54,13 +78,18 @@ def _named(run: Any) -> str:  # noqa: ANN401 — Prefect FlowRun
 
 
 def live_fill_listing(zone: str, year: int) -> str | None:
-    """The fill flow run that has not ended and lists this zone-year in its parameters, if any.
+    """The fill or provenance flow run that has not ended and lists this zone-year in its parameters, if any.
 
     A fill names every zone-year it will touch: ``cells``, or ``zone`` and ``year``. One with no
     ``cells`` (an update run by hand takes its plan's) or with parameters that do not parse is
-    taken to list every zone-year, since it cannot be ruled out.
+    taken to list every zone-year, since it cannot be ruled out; so is every run, when they cannot
+    all be listed.
     """
-    for run in _live_runs(*FILL_FLOWS):
+    try:
+        live = _live_runs(*FILL_FLOWS)
+    except RuntimeError as e:
+        return f"{e}; treated as listed"
+    for run in live:
         parameters = run.parameters or {}
         try:
             cells = [(parameters["zone"], parameters["year"])] if "zone" in parameters else parameters["cells"]
@@ -68,7 +97,7 @@ def live_fill_listing(zone: str, year: int) -> str | None:
         except Exception:
             listed = True
         if listed:
-            return f"fill flow run {_named(run)} has not ended and lists this zone-year"
+            return f"flow run {_named(run)} has not ended and lists this zone-year"
     return None
 
 

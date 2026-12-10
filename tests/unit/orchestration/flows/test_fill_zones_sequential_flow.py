@@ -24,6 +24,7 @@ from prefect.states import StateType
 
 import tessera_embeddings.orchestration.prefect.flows._fleet_gate as _fleet_gate
 import tessera_embeddings.orchestration.prefect.flows.fill_zones_sequential as mod
+import tessera_embeddings.orchestration.prefect.flows.publish_zone_provenance as provenance_flow
 from tessera_embeddings.config.inference import assert_run_id_matches_model
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.storage.update import UpdatePlan
@@ -320,28 +321,31 @@ class TestPerCellValidation:
         assert (call["zone"], call["year"]) == ("33N", 2025)
         assert call["target"].paths == _PATHS
 
-    def test_the_fill_joins_the_provenance_threads_its_assemblies_hand_it(self, wired, monkeypatch):
-        """Provenance outlasts its assembly, at the campaign's width; the fill waits for it before returning."""
+    @pytest.mark.parametrize("deployment", [None, "publish-zone-provenance/p"])
+    def test_the_assembly_dispatches_provenance_once_per_run_id_only_when_a_deployment_is_named(
+        self, wired, monkeypatch, deployment
+    ):
         seen: dict = {}
-
-        def assemble(handoff, *, defer_provenance, **kwargs):
-            seen.update(kwargs)
-            thread = threading.Thread(target=lambda: threading.Event().wait(0.2) or seen.update(published=True))
-            thread.start()
-            defer_provenance((thread, threading.Event()))
-            return {"zone": handoff.zone}
-
-        def sequential(**kwargs):
-            prepared = SimpleNamespace(staging_base="s3://out/staging", input_coverage=None)
-            kwargs["assemble"](SimpleNamespace(zone="33N", year=2025), prepared)
-            return {"cells": 1, "succeeded": 1, "failed": 0}
-
-        monkeypatch.setattr(mod, "assemble_zone_year", assemble)
-        monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
-        _run(zones=["33N"], provenance_copy_workers=24)
-        assert seen.get("published"), "the fill returned with its provenance still running"
-        # Provenance deletes the cell's mosaics itself, since the adapter's delete skips a cell with a marker.
+        monkeypatch.setattr(mod, "assemble_zone_year", lambda handoff, **kwargs: seen.update(kwargs) or {})
+        monkeypatch.setattr(provenance_flow, "run_deployment", lambda *a, **k: seen.update(dispatched=(a, k)))
+        _run(zones=["33N"], provenance_copy_workers=24, provenance_deployment=deployment, s3_region="us-west-2")
+        prepared = SimpleNamespace(staging_base="s3://out/staging", input_coverage=None)
+        wired["seq_kwargs"]["assemble"](SimpleNamespace(zone="33N", year=2025), prepared)
+        # The fill deletes the cell's mosaics once settled, since the adapter's delete skips a cell with a marker.
         assert (seen["provenance_copy_workers"], seen["cleanup_mosaics"]) == (24, True)
+        if deployment is None:
+            assert seen["dispatch_provenance"] is None
+            return
+        seen["dispatch_provenance"]("utm33n", 2025, "s3://out/staging/utm33n/2025", "r1")
+        params = {"zone": "utm33n", "year": 2025, "staging_base": "s3://out/staging/utm33n/2025", "run_id": "r1"}
+        assert seen["dispatched"] == (
+            (deployment,),
+            {
+                "parameters": params | {"s3_region": "us-west-2"},
+                "idempotency_key": "provenance-s3://out/staging/utm33n/2025/r1",
+                "timeout": 0,
+            },
+        )
 
     def test_the_cell_is_identified_by_the_handoff_not_the_summary(self, wired, monkeypatch):
         """A summary missing its coordinates must not raise inside the assembly thread."""
@@ -983,3 +987,31 @@ class TestWedgedDrainEndsTheProcess:
         finally:
             hold.set()
         assert exited == [mod.WEDGED_DRAIN_EXIT_STATUS], "the hung delete kept the process alive"
+
+
+def test_publications_the_fill_makes_itself_run_one_at_a_time_and_never_hold_a_delete(wired, monkeypatch):
+    """Each takes most of the task's cores for hours; a staging delete must not wait one out."""
+    order: list[str] = []
+    release = threading.Event()
+
+    def publication(name):
+        return lambda: (order.append(f"{name} start"), release.wait(5), order.append(f"{name} end"))
+
+    def assemble(handoff, **kwargs):
+        kwargs["defer_provenance"](publication("a"))
+        kwargs["defer_provenance"](publication("b"))
+        kwargs["defer_cleanup"](lambda: order.append("delete")).result(timeout=5)
+        release.set()
+        return {}
+
+    def sequential(**kwargs):
+        kwargs["assemble"](
+            SimpleNamespace(zone="33N", year=2025), SimpleNamespace(staging_base="s3://o", input_coverage=None)
+        )
+        return {"cells": 1, "succeeded": 1, "failed": 0}
+
+    monkeypatch.setattr(mod, "assemble_zone_year", assemble)
+    monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
+    _run(zones=["33N"])  # returns once both pools are joined
+    assert [step for step in order if step != "delete"] == ["a start", "a end", "b start", "b end"]
+    assert order.index("delete") < order.index("a end")

@@ -93,7 +93,6 @@ from tessera_embeddings.config.fault_injection import ArmedFault
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.scheduling import WorkItem, ZoneContext
 from tessera_embeddings.orchestration.runners.zone_fill import (
-    PROVENANCE_STOP_GRACE_S,
     ZoneFillHandoff,
     ZonePlan,
     complete_zone_inference,
@@ -304,11 +303,8 @@ _FEEDER_WAIT_S = 5.0
 #: The most wall-clock ONE trailing assembly may take before the backlog drain gives up on it.
 #: One-sided: the fork watchdog already fails a stalled WRITE in thirty minutes, so only a hang it
 #: cannot unwind reaches this. A healthy cell that reaches it is abandoned and re-dispatched, so it
-#: must sit above a dense cell's whole assembly, which shares its host with the cell's provenance,
-#: or that cell would be re-dispatched forever. Also the longest a fill waits for one cell's
-#: provenance before it returns (:func:`join_provenance`).
-#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``,
-#: ``context_docs/storage/provenance-at-zone-scale.md``.
+#: must sit above a dense cell's whole assembly, or that cell would be re-dispatched forever.
+#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``.
 TRAILING_ASSEMBLY_CEILING_S = 12 * 3600.0
 
 
@@ -396,35 +392,6 @@ def drain_trailing_assemblies(
             _diagnose_wedge_off_thread(log, ceiling_s, n)
             raise TrailingAssemblyWedgedError(n)
         pending = [f for f in pending if not f.done()]
-
-
-def join_provenance(
-    threads: Iterable[tuple[threading.Thread, threading.Event]],
-    *,
-    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
-) -> None:
-    """Wait for a fill's provenance threads before it returns, for at most :data:`TRAILING_ASSEMBLY_CEILING_S` in all.
-
-    ``threads`` pairs each with the event that stops its provenance. One still running at the
-    ceiling is stopped with every one behind it, and each is given :data:`PROVENANCE_STOP_GRACE_S`
-    to end, so no worker processes run on after the fill returns. Their runs keep their markers,
-    staging and mosaics until the ``sweep-pending-provenance`` flow runs them again.
-    """
-    waiting, deadline = list(threads), time.monotonic() + TRAILING_ASSEMBLY_CEILING_S
-    for n, (thread, _stop) in enumerate(waiting):
-        thread.join(max(0.0, deadline - time.monotonic()))
-        if thread.is_alive():
-            log.error(
-                "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill stops it and any behind "
-                "it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
-                thread.name,
-                TRAILING_ASSEMBLY_CEILING_S / 3600.0,
-            )
-            for _thread, stop in waiting[n:]:
-                stop.set()
-            for late, _stop in waiting[n:]:
-                late.join(PROVENANCE_STOP_GRACE_S)
-            return
 
 
 def fill_zones_sequential(

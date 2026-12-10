@@ -80,6 +80,7 @@ from tessera_embeddings.orchestration.prefect.flows._ray_lifecycle import (
     ray_cleanup_on_cancellation,
 )
 from tessera_embeddings.orchestration.prefect.flows.fill_zone_year import _optical_min_obs_from_store
+from tessera_embeddings.orchestration.prefect.flows.publish_zone_provenance import provenance_dispatcher
 from tessera_embeddings.orchestration.prefect.flows.run_global_campaign import (
     _ingest_dispatch_params,
     _resolve_ami_id,
@@ -93,7 +94,6 @@ from tessera_embeddings.orchestration.runners.sequential_fill import (
     SequentialCell,
     TrailingAssemblyWedgedError,
     fill_zones_sequential,
-    join_provenance,
 )
 from tessera_embeddings.orchestration.runners.zone_fill import (
     ZonePlan,
@@ -760,6 +760,7 @@ def fill_zones_sequential_flow(
     ingest_settings: IngestSettings = IngestSettings(),  # noqa: B008
     fault_injection: FaultInjection | None = None,
     validation_deployment: str | None = None,
+    provenance_deployment: str | None = None,
     update: str | None = None,
 ) -> dict[str, Any]:
     """Fill many (zone, year) cells sequentially on a single shared Ray cluster.
@@ -812,9 +813,9 @@ def fill_zones_sequential_flow(
         n_assembly_workers: Override the assembly process-pool size for every cell in this run;
             ``None`` uses ``AssemblyConfig``'s sizing. Per cell, not per run — assemblies here
             run one at a time on the trailing thread, so each gets the whole pool.
-        provenance_copy_workers: Processes for each cell's provenance, which runs beside its
-            shard write without holding its commit (``zone_fill.assemble_zone_year``); ``None``
-            takes the publication's default.
+        provenance_copy_workers: Processes for a cell's provenance when this fill publishes it
+            itself, after the cell's commit, because no ``provenance_deployment`` was given or its
+            dispatch failed; ``None`` takes the publication's default.
         allow_partial_window: Relax each cell's temporal-coverage gate to "non-empty".
         allow_s2_only: Embed S2-valid pixels with ZERO S1 observations (sub-zone SAR coverage
             gaps) via the upstream v1.1 missing-S1 convention instead of skipping them.
@@ -913,6 +914,11 @@ def fill_zones_sequential_flow(
             never waited on (:mod:`._cell_validation`), so cell N is validated while cell N+1 is
             still inferring. ``None`` (the default) validates nothing: the validator is a
             consumer's flow, so the library names none.
+        provenance_deployment: ``flow-name/deployment-name`` of a ``publish-zone-provenance``
+            deployment. Dispatched from the trailing assembly thread, once per run id, as each cell
+            that owes a provenance record starts its assembly, so the record is published on a
+            machine of its own while the shard write runs here; never waited on. ``None`` (the
+            default) publishes the record on this fill's own runner, after the cell's commit.
         update: The NAME of a targeted update to run instead of a fill, e.g.
             ``"amazon-thin-2024"``; ``None`` (the default) fills as usual. An update re-runs chosen
             tiles of cells the campaign has already filled and writes nothing else.
@@ -1352,9 +1358,6 @@ def fill_zones_sequential_flow(
             else {}
         ),
     }
-    #: One thread per cell that lands owing its provenance record, each publishing it and then deleting
-    #: what provenance read. Joined before the fill returns.
-    provenance_threads: list[tuple[threading.Thread, threading.Event]] = []
     # Only mosaics this fill ingests are its to delete.
     delete_mosaics = ingest and cleanup_mosaics
     if not live:
@@ -1540,6 +1543,9 @@ def fill_zones_sequential_flow(
     #: cell are multi-terabyte and neither may hold the single assembly thread — that cost 91-117
     #: minutes of idle assembly slot per cluster on 2026-08-31.
     housekeeping = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cell-housekeeping")
+    #: A record this fill publishes itself (no provenance deployment, or its dispatch failed): one at
+    #: a time, as each takes most of the task's cores for hours, and never ahead of a delete.
+    publications = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cell-provenance")
 
     def _assemble(handoff: ZoneFillHandoff, prep: PreparedCell) -> dict[str, Any]:
         # The validation dispatch rides HERE, on the trailing assembly thread, immediately after
@@ -1574,11 +1580,12 @@ def fill_zones_sequential_flow(
                 # next cell's assembly could not start even with its tiles fully staged.
                 # Executor.submit takes *args, which ty does not match to a one-argument callable.
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
+                defer_provenance=publications.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
                 provenance_copy_workers=provenance_copy_workers,
-                # Provenance outlasts the assembly thread's use of the cell, and deletes the cell's
-                # staging and mosaics itself once its record exists.
-                defer_provenance=provenance_threads.append,
+                dispatch_provenance=provenance_dispatcher(provenance_deployment, s3_region)
+                if provenance_deployment
+                else None,
                 cleanup_mosaics=delete_mosaics,
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
@@ -1713,8 +1720,7 @@ def fill_zones_sequential_flow(
             inputs.shutdown()
         if wedged is None:
             housekeeping.shutdown(wait=True)
-            # After the fleet is down: provenance needs no GPU, and may outlast the last assembly.
-            join_provenance(provenance_threads, log=log)
+            publications.shutdown(wait=True)
         else:
             # ON THE WEDGED PATH THERE IS NO JOIN. This join has THREE unbounded legs — the
             # `s5cmd` subprocess, the `fsspec` recursive `rm` it falls back to, and the
@@ -1724,6 +1730,7 @@ def fill_zones_sequential_flow(
             # cluster the campaign driver may read as quiescent and dispatch a second writer
             # onto, which is the outcome the exit exists to prevent. Dying wins.
             housekeeping.shutdown(wait=False, cancel_futures=True)
+            publications.shutdown(wait=False, cancel_futures=True)
         # The context manager has already torn the cluster down (or the hook will, on
         # cancellation) — clear the hook state even when the runner raises (its partial-failure
         # RuntimeError is a NORMAL exit path).

@@ -9,10 +9,10 @@ snapshot, so a plane value and its date are a ``granules`` key; for a holes upda
 the pixels it embedded; and last the run's ``shard_dates`` table, the per-shard summary. It checks
 that they agree with each other and with the mosaics as it goes. The layout is drawn in ``storage/provenance.py``.
 
-**The record does not gate the commit.** The zone fill runs :func:`publish_provenance` beside the
-shard write and commits without waiting for it, so a committed run may be without its record for a
-while; the fill keeps the run's staging and mosaics, which provenance reads, until the record exists
-(``orchestration/runners/zone_fill.py``). :func:`provenance_published` is that test: the
+**The record does not gate the commit.** A campaign fill starts :func:`publish_provenance` on a flow
+run of its own when the shard write starts and commits without waiting for it, so a committed run may
+be without its record for a while; the run's staging and mosaics, which provenance reads, are kept
+until the record exists (``orchestration/runners/zone_fill.py``). :func:`provenance_published` is that test: the
 ``shard_dates`` table is the publication's last write. Every per-run write replaces the run's
 previous attempt and a snapshot's granule file is written once, so publishing twice yields the same
 record. A record whose run never commits is never read: a reader reaches a run only through the
@@ -28,7 +28,6 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -68,7 +67,6 @@ from tessera_embeddings.storage.provenance import (
     update_pixels_uri,
     write_table,
 )
-from tessera_embeddings.storage.session_catch_up import CatchUpAbortedTheWaitError
 from tessera_embeddings.storage.shard_writer import (
     PROGRESS_INTERVAL_S,
     commit_with_rebase,
@@ -104,20 +102,14 @@ class ProvenanceCheckError(RuntimeError):
     """The record disagrees with itself or with the mosaics; the zone-year must not be tagged."""
 
 
-class ProvenanceCopyStoppedError(RuntimeError):
-    """The caller asked the copy to stop, because the write it runs beside has already failed."""
-
-
 class ProvenanceCopyFailedError(RuntimeError):
     """A shard's copy failed on every attempt its own retries allowed; retrying the publication would repeat them."""
 
 
 def provenance_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Logger]) -> Retrying:
-    """The store-write retry policy, minus what a retry would only repeat: a failed check, a stop, a spent shard."""
+    """The store-write retry policy, minus what a retry would only repeat: a failed check or a spent shard."""
     return store_write_retrying(log).copy(
-        retry=retry_if_not_exception_type(
-            (*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyStoppedError, ProvenanceCopyFailedError)
-        )
+        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyFailedError))
     )
 
 
@@ -173,20 +165,17 @@ def publish_provenance(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] = logger,
     *,
     copy_workers: int | None = None,
-    stop: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Publish ``run``'s record; ``None`` when its mosaics carry none.
 
     ``copy_workers`` threads open the staged shards and as many spawned processes copy their planes
     into forks of one session (:func:`~tessera_embeddings.storage.shard_writer.run_forked`), each
-    shard's copy retried on its own so a transient error costs one shard, not the whole copy. Setting
-    ``stop`` ends the copy at the next progress check.
+    shard's copy retried on its own so a transient error costs one shard, not the whole copy.
 
     Raises:
         ProvenanceCheckError: the record fails a publication check, or the mosaics disagree about whether
             they carry one.
         ProvenanceCopyFailedError: a shard's copy failed on each of its attempts.
-        ProvenanceCopyStoppedError: ``stop`` was set before the copy finished.
     """
     access = access or ProvenanceAccess()
     zone, year, run_id, registry_root = run.zone, run.year, run.run_id, run.registry_root
@@ -298,27 +287,21 @@ def publish_provenance(
         "Publishing provenance %s run %s: copying %d shard(s) on %d processes",
         *(cell, run_id, len(tiles), workers),
     )
-    if stop is not None and stop.is_set():
-        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it started")
     common = {"run": run, "path": run_group.path, "axes": axes, "counts": counts, "pins": pins}
-    try:
-        copied = (
-            run_forked(
-                session,
-                _copy_shards_worker,
-                [{**common, "tiles": part} for part in partition_round_robin(tiles, workers)],
-                progress_interval_s=PROGRESS_INTERVAL_S,
-                unit="shard partitions",
-                label=f"{cell} run {run_id}",
-                what="Provenance",
-                log=log,
-                abort=stop,
-            )
-            if tiles
-            else {"workers": []}
+    copied = (
+        run_forked(
+            session,
+            _copy_shards_worker,
+            [{**common, "tiles": part} for part in partition_round_robin(tiles, workers)],
+            progress_interval_s=PROGRESS_INTERVAL_S,
+            unit="shard partitions",
+            label=f"{cell} run {run_id}",
+            what="Provenance",
+            log=log,
         )
-    except CatchUpAbortedTheWaitError:
-        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it finished") from None
+        if tiles
+        else {"workers": []}
+    )
     # By shard, as the shards were listed; each shard's own rows keep their order.
     rows = sorted((row for worker in copied["workers"] for row in worker["rows"]), key=lambda row: row["tile"])
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")

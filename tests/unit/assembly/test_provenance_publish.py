@@ -13,7 +13,6 @@ import datetime
 import json
 import logging
 import shutil
-import threading
 from pathlib import Path
 
 import dask.array as da
@@ -392,17 +391,6 @@ def test_provenance_states_its_size_as_it_starts_naming_its_fill_zone_and_run(tm
     with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
         _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1}, fill_zone="utm01n")
     assert f"Publishing provenance utm01n/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in caplog.messages
-
-
-def test_a_stopped_copy_copies_nothing_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:
-    pins = _mosaics(tmp_path / "mosaics")
-    embedded, refused = _stage(tmp_path / "staging", pins)
-    stop, copies = threading.Event(), []
-    stop.set()
-    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: copies.append(a[1]) or [])
-    with pytest.raises(provenance_publish.ProvenanceCopyStoppedError):
-        _publish(tmp_path, pins, embedded, refused, publish={"stop": stop})
-    assert copies == []
 
 
 def test_publishing_again_rewrites_the_same_record(published) -> None:

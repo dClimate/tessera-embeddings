@@ -1,11 +1,10 @@
-"""Zone-fill runner: provenance beside the shard write, its pending marker and its sweep."""
+"""Zone-fill runner: provenance on its own flow run beside the shard write, its pending marker and its sweep."""
 
 from __future__ import annotations
 
 import datetime
 import json
 import logging
-import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -16,10 +15,9 @@ from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.provenance_publish import (
     ProvenanceAccess,
     ProvenanceCheckError,
-    ProvenanceCopyStoppedError,
 )
 from tessera_embeddings.orchestration.runners import zone_fill
-from tessera_embeddings.storage import global_store, shard_writer
+from tessera_embeddings.storage import global_store
 from tessera_embeddings.storage.provenance import shard_dates_uri
 from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
 from tests.unit.orchestration.runners.test_zone_fill import _all_skip_inference
@@ -124,41 +122,96 @@ def cell(tmp_path, monkeypatch) -> _Cell:
     return _Cell(tmp_path, monkeypatch)
 
 
-def test_the_run_commits_and_tags_without_waiting_for_its_provenance(cell, monkeypatch):
-    """Provenance is still running when the fill returns; staging and mosaics go only when it ends."""
-    release, marked_at = threading.Event(), {}
-    real_commit = shard_writer.commit_with_rebase
+@pytest.mark.parametrize("record_first", [True, False], ids=["record-first", "commit-first"])
+def test_whichever_of_the_commit_and_the_record_lands_second_settles_the_run_once(cell, monkeypatch, record_first):
+    """The fill dispatches its provenance run before the write and publishes nothing itself."""
+    handoff, dispatched, settled = cell.infer(), [], []
+    real_settle = zone_fill._settle_run
 
-    def commit(session, message, **kwargs):
-        marked_at.setdefault("commit", cell.marker.exists())
-        return real_commit(session, message, **kwargs)
+    def settle(*args, **kwargs):
+        settled.append(outcome := real_settle(*args, **kwargs))
+        return outcome
 
-    def provenance(**_kwargs):
-        marked_at["provenance"] = cell.marker.exists()
-        assert release.wait(30), "the fill never returned while its provenance ran"
+    def provenance_run():
+        zone_fill.publish_marked_run(str(cell.staging), cell.RUN, ProvenanceAccess(), log=log)
 
-    monkeypatch.setattr(shard_writer, "commit_with_rebase", commit)
-    cell.provenance = provenance
+    monkeypatch.setattr(zone_fill, "_settle_run", settle)
+
+    def dispatch(*args):
+        dispatched.append((*args, cell.marker.exists()))
+        if record_first:
+            provenance_run()
+
+    assert cell.assemble(handoff, dispatch_provenance=dispatch)["tag"]
+    assert dispatched == [(ZONE, 2025, str(cell.staging), cell.RUN, True)], "dispatched before its marker existed"
+    if not record_first:
+        assert cell.kept() == (True, True, True) and cell.published == [], "the fill ran provenance itself"
+        provenance_run()
+    assert cell.kept() == (False, False, False) and len(cell.published) == 1
+    landed = "left alone: the store does not record its zone-year complete with this run in it"
+    assert [str(outcome) for outcome in settled] == ([landed, "settled"] if record_first else ["settled"])
+
+
+@pytest.mark.parametrize("dispatch", ["none", "raises", "record exists"])
+def test_the_fill_settles_on_its_pool_when_no_provenance_run_will(cell, dispatch):
+    """Without a provenance run, or with one whose record landed before the commit, the fill settles the run:
+    a record it publishes itself on its publication pool, a run with its record on its delete pool.
+    """
     deferred: list = []
-    summary = cell.assemble(cell.infer(), defer_provenance=deferred.append)
-    [(thread, _stop)] = deferred
+    published: list = []
 
-    assert summary["tag"] and zone_fill.zone_year_complete(cell.store, ZONE, 2025)
-    assert thread.name == f"provenance-{ZONE}-2025-r1", "the thread a fill abandons is logged by this name"
-    [run] = cell.published
-    assert (run.embedded, run.refused, run.mode) == (["chunk_0_0", "chunk_1_1"], [], "fill")
-    assert sorted(Path(path).name for path in run.mosaic_snapshots) == [
-        "reflectance.zarr",
-        "sar_ascending.zarr",
-        "sar_descending.zarr",
-    ]
-    assert marked_at == {"provenance": True, "commit": True}, (
-        "the marker was not written before provenance and the commit"
+    def dispatched(*_args):
+        if dispatch == "raises":
+            raise RuntimeError("the Prefect API is down")
+        cell.write_record()
+
+    cell.assemble(
+        cell.infer(),
+        dispatch_provenance=None if dispatch == "none" else dispatched,
+        defer_cleanup=deferred.append,
+        defer_provenance=published.append,
     )
-    assert thread.is_alive() and cell.kept() == (True, True, True), "something was deleted under running provenance"
-    release.set()
-    thread.join(30)
-    assert cell.record.exists() and cell.kept() == (False, False, False)
+    assert cell.kept() == (True, True, True), "the fill settled on its assembly thread"
+    [settle] = deferred if dispatch == "record exists" else published
+    assert not (published if dispatch == "record exists" else deferred), "settled on the wrong pool"
+    settle()
+    assert cell.kept() == (False, False, False) and cell.record.exists()
+    assert len(cell.published) == (0 if dispatch == "record exists" else 1)
+
+
+def test_settling_a_run_whose_marker_is_already_gone_deletes_nothing(cell):
+    """The fill and its provenance run can both see the commit and the record when they end together."""
+    cell.fail_in_its_fill()
+    cell.write_record()
+    marker = json.loads(cell.marker.read_text())
+    cell.marker.unlink()
+    assert str(zone_fill._settle_run(cell.provenance_cell(), marker, log)) == "settled: its marker was already gone"
+    assert cell.kept() == (False, True, True)
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome"),
+    [
+        ("committed", "settled"),
+        ("uncommitted", "left alone: the store does not record its zone-year complete with this run in it"),
+        ("publish fails", "failed: the record was not published; see the log"),
+        ("settle fails", "failed: see the log; the run is kept as it was"),
+        ("no marker", "settled: no pending marker"),
+    ],
+)
+def test_a_provenance_flow_run_publishes_then_settles_only_a_committed_run(cell, monkeypatch, case, outcome):
+    handoff = cell.infer()
+    if case == "uncommitted":
+        cell.mark(cell.RUN, handoff)
+    elif case != "no marker":
+        cell.fail_in_its_fill(handoff)
+    if case == "publish fails":
+        cell.provenance = lambda **_kwargs: (_ for _ in ()).throw(ProvenanceCheckError("a plane disagrees"))
+    if case == "settle fails":
+        monkeypatch.setattr(zone_fill, "delete_prefix", Mock(side_effect=RuntimeError("the mosaics would not delete")))
+    assert str(zone_fill.publish_marked_run(str(cell.staging), cell.RUN, ProvenanceAccess(), log=log)) == outcome
+    assert cell.marker.exists() is (case not in ("committed", "no marker"))
+    assert cell.record.exists() is (case in ("committed", "uncommitted", "settle fails"))
 
 
 def test_the_marker_is_the_health_checks_contract_and_is_written_once(cell):
@@ -209,32 +262,18 @@ def test_provenance_that_finished_before_a_failed_write_deletes_nothing_and_is_n
     """A record whose run did not commit is harmless; its staging is the retry's, which does not publish again."""
     handoff, real_assemble = cell.infer(), ZarrWriter.assemble_global
 
-    def failing_write(*_args, **_kwargs):
-        for _ in range(3000):
-            if cell.record.exists():
-                raise RuntimeError("the shard write failed")
-            threading.Event().wait(0.01)
-        raise AssertionError("provenance never finished beside the write")
+    def provenance_run(*_args):
+        zone_fill.publish_marked_run(str(cell.staging), cell.RUN, ProvenanceAccess(), log=log)
 
-    monkeypatch.setattr(ZarrWriter, "assemble_global", failing_write)
+    monkeypatch.setattr(ZarrWriter, "assemble_global", Mock(side_effect=RuntimeError("the shard write failed")))
     with pytest.raises(RuntimeError, match="the shard write failed"):
-        cell.assemble(handoff)
+        cell.assemble(handoff, dispatch_provenance=provenance_run)
     cell.sweep()  # the run is not committed, so the sweep leaves it to its retry
     assert cell.kept() == (True, True, True) and len(cell.published) == 1
 
     monkeypatch.setattr(ZarrWriter, "assemble_global", real_assemble)
-    assert cell.assemble(handoff)["tag"]
+    assert cell.assemble(handoff, dispatch_provenance=lambda *_args: None)["tag"]
     assert cell.kept() == (False, False, False) and len(cell.published) == 1
-
-
-def test_a_published_record_is_found_without_waiting_behind_another_runs_provenance(cell):
-    """Settling a landed cell must not queue behind the next cell's provenance, which holds the lock for hours."""
-    cell.write_record()
-    stop = threading.Event()
-    stop.set()
-    with zone_fill._PROVENANCE_LOCK:
-        zone_fill._publish_provenance(cell.provenance_cell(), [], [], {}, log, stop=stop)
-    assert cell.published == []
 
 
 def test_a_fill_settles_its_own_run_and_leaves_another_runs_marker_to_the_sweep(cell):
@@ -321,25 +360,6 @@ def test_a_run_is_settled_with_what_its_marker_says_its_fill_may_delete(cell, fl
     """A fill that did not ingest its mosaics, or was told to keep its staging, says so in the marker."""
     cell.fail_in_its_fill(**flags)
     assert list(cell.sweep().values()) == ["settled"] and cell.kept() == kept
-
-
-def test_a_failed_write_stops_its_provenance_before_the_failure_surfaces(cell, monkeypatch, caplog):
-    stopped: list[bool] = []
-
-    def provenance(*, stop, **_kwargs):
-        stopped.append(stop.wait(30))
-        raise ProvenanceCopyStoppedError("stopped")
-
-    def failing_write(*_args, **_kwargs):
-        raise RuntimeError("the shard write failed")
-
-    cell.provenance = provenance
-    monkeypatch.setattr(ZarrWriter, "assemble_global", failing_write)
-    with caplog.at_level(logging.ERROR, logger=log.name), pytest.raises(RuntimeError, match="the shard write failed"):
-        cell.assemble(cell.infer())
-    assert stopped == [True], "provenance outlived its write into the retry"
-    assert cell.kept() == (True, True, True)
-    assert "stopping its provenance" in caplog.text and "Provenance FAILED" not in caplog.text
 
 
 @pytest.mark.parametrize(
