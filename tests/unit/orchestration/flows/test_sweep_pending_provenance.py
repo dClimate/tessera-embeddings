@@ -75,9 +75,11 @@ def _cells(swept: dict, root: str) -> set[str]:
 def test_the_sweep_covers_the_staged_zone_years_in_scope_under_the_campaigns_root_or_an_updates(
     swept, tmp_path, scope, cells
 ):
-    result = mod.sweep_pending_provenance.fn(paths=swept["paths"], **scope)
+    result = mod.sweep_pending_provenance.fn(paths=swept["paths"], copy_workers=24, s3_region="us-west-2", **scope)
     root = swept["update_root"] if "update" in scope else str(tmp_path / "out" / "staging")
     assert _cells(swept, root) == cells and swept["busy"] is mod.live_fill_listing
+    passed = (swept["copy_workers"], swept["access"].s3_region, swept["access"].mosaic_credentials.__name__)
+    assert passed == (24, "us-west-2", "iam_icechunk_credentials")
     assert result == {"zone_years": len(cells), "markers": {"m": "settled"}}
 
 
