@@ -617,6 +617,29 @@ def year_runs(runs: object, year: int) -> list[dict]:
     return [entry[h] for h in HALVES if isinstance(entry.get(h), dict)]
 
 
+def radar_backfill_refusal(node: zarr.Group, year: int, half: Half | None) -> str | None:
+    """Why ``year``'s run record (``half``'s, for a column half) cannot take a backfilled ``radar_coverage``.
+
+    ``None`` when it can: the cell is complete, and its record is neither empty nor already summarised, and
+    no targeted update has changed the year.
+    """
+    runs = node.attrs.get("runs")
+    entry = runs.get(str(year)) if isinstance(runs, dict) else None
+    record = entry.get(half) if half is not None and isinstance(entry, dict) else entry
+    if not cell_complete(node, year, half) or not isinstance(record, dict):
+        return "is not complete or has no run record"
+    # The store now holds an update's pixels, not the fill's, once an update changed this half.
+    updates = cast("dict[str, list[dict]]", node.attrs.get("updates") or {})
+    updated = any(r.get("half") == half for r in updates.get(str(year), []))
+    return (
+        "is marked empty"
+        if record.get("empty")
+        else "has a targeted update"
+        if updated
+        else ("already has radar_coverage" if "radar_coverage" in record else None)
+    )
+
+
 def run_provenance(
     existing: object,
     year: int,
@@ -753,6 +776,7 @@ def commit_year_attrs(
     commit: Mapping[str, str] | None = None,
     tries: int = 8,
     skip_if_marked: bool = False,
+    backfill_radar_coverage: dict | None = None,
 ) -> str:
     """Advance one fill zone's year in ``years_complete``/``runs``, in its own small commit, retrying.
 
@@ -790,36 +814,50 @@ def commit_year_attrs(
     and the original provenance is the one worth keeping. The default (``False``) records
     the new run, which is what a genuine refill through :func:`write_year_shards` means:
     shards were rewritten, so the provenance should say by which run.
+
+    **``backfill_radar_coverage``** adds that summary to the year's existing record and changes
+    nothing else, raising ``ValueError`` when :func:`radar_backfill_refusal` names a reason; it is
+    here so the backfill (``scripts/maintenance/backfill_radar_coverage.py``) shares this retry loop.
     """
     group, half = group_and_half(zone)
     for attempt in range(1, tries + 1):
         session = repo.writable_session("main")
         node = _group_node(session.store, group)
-        done = read_years_complete(node)
-        if cell_complete(node, year_label, half) and (run_id is None or skip_if_marked):
-            return repo.lookup_branch("main")
-        landed = read_halves_complete(node, year_label) | {half} if half is not None else set(HALVES)
-        if half is not None and year_label not in done:
-            marks = node.attrs.get(HALVES_COMPLETE)
-            marks = dict(marks) if isinstance(marks, dict) else {}
-            node.attrs[HALVES_COMPLETE] = {**marks, str(year_label): sorted(landed)}
-        if year_label not in done and landed >= set(HALVES):
-            node.attrs["years_complete"] = sorted([*done, year_label])
-        if run_id is not None:
-            node.attrs["runs"] = run_provenance(
-                node.attrs.get("runs"),
-                year_label,
-                run_id,
-                empty=empty,
-                empty_reason=empty_reason,
-                radar_coverage=radar_coverage,
-                optical_skips=optical_skips,
-                input_coverage=input_coverage,
-                commit=commit,
-                half=half,
-            )
+        if backfill_radar_coverage is not None:
+            if reason := radar_backfill_refusal(node, year_label, half):
+                raise ValueError(f"{zone} {year_label} {reason}; refusing to backfill radar_coverage")
+            runs = dict(cast("dict", node.attrs["runs"]))
+            entry = runs[str(year_label)]
+            record = {**(entry if half is None else entry[half]), "radar_coverage": dict(backfill_radar_coverage)}
+            node.attrs["runs"] = {**runs, str(year_label): record if half is None else {**entry, half: record}}
+            message = f"backfill {zone} year {year_label} radar_coverage"
+        else:
+            done = read_years_complete(node)
+            if cell_complete(node, year_label, half) and (run_id is None or skip_if_marked):
+                return repo.lookup_branch("main")
+            landed = read_halves_complete(node, year_label) | {half} if half is not None else set(HALVES)
+            if half is not None and year_label not in done:
+                marks = node.attrs.get(HALVES_COMPLETE)
+                marks = dict(marks) if isinstance(marks, dict) else {}
+                node.attrs[HALVES_COMPLETE] = {**marks, str(year_label): sorted(landed)}
+            if year_label not in done and landed >= set(HALVES):
+                node.attrs["years_complete"] = sorted([*done, year_label])
+            if run_id is not None:
+                node.attrs["runs"] = run_provenance(
+                    node.attrs.get("runs"),
+                    year_label,
+                    run_id,
+                    empty=empty,
+                    empty_reason=empty_reason,
+                    radar_coverage=radar_coverage,
+                    optical_skips=optical_skips,
+                    input_coverage=input_coverage,
+                    commit=commit,
+                    half=half,
+                )
+            message = f"mark {zone} year {year_label} complete"
         try:
-            return commit_with_rebase(session, f"mark {zone} year {year_label} complete")
+            return commit_with_rebase(session, message)
         except icechunk.RebaseFailedError:
             if attempt == tries:
                 raise
