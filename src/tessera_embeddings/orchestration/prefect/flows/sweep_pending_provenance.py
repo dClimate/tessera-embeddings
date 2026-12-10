@@ -18,9 +18,11 @@ from prefect.client.schemas.filters import (
     FlowFilter,
     FlowFilterName,
     FlowRunFilter,
+    FlowRunFilterExpectedStartTime,
     FlowRunFilterState,
     FlowRunFilterStateType,
 )
+from prefect.client.schemas.sorting import FlowRunSort
 from prefect.runtime import flow_run as flow_run_ctx
 from prefect.states import StateType
 
@@ -42,19 +44,28 @@ class ProvenanceSweepIncompleteError(RuntimeError):
 def _live_runs(*flow_names: str) -> list[Any]:
     """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts."""
     ended = [StateType.COMPLETED, StateType.FAILED, StateType.CRASHED, StateType.CANCELLED]
-    runs: list[Any] = []
+    runs: dict[Any, Any] = {}
+    after = None
     with get_client(sync_client=True) as client:
-        # Paged: the server returns at most 200 per call, and a campaign can have more provenance runs live.
+        # Paged by expected start time, not offset: a run that ends between pages leaves the filtered
+        # list, and an offset would then skip the run behind it. Each page starts at the last one's
+        # final time (inclusive), so runs already seen are dropped by id.
         while True:
             page = client.read_flow_runs(
                 flow_filter=FlowFilter(name=FlowFilterName(any_=list(flow_names))),
-                flow_run_filter=FlowRunFilter(state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended))),
+                flow_run_filter=FlowRunFilter(
+                    state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended)),
+                    expected_start_time=FlowRunFilterExpectedStartTime(after_=after),
+                ),
+                sort=FlowRunSort.EXPECTED_START_TIME_ASC,
                 limit=_PAGE,
-                offset=len(runs),
             )
-            runs.extend(page)
-            if len(page) < _PAGE:
-                return runs
+            new = [r for r in page if r.id not in runs]
+            runs.update((r.id, r) for r in new)
+            # shortcut: stops if a whole page shares one expected start time; never seen at 200 runs.
+            if len(page) < _PAGE or not new:
+                return list(runs.values())
+            after = page[-1].expected_start_time
 
 
 def _named(run: Any) -> str:  # noqa: ANN401 — Prefect FlowRun

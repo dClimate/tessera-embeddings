@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,18 +14,23 @@ from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.orchestration.runners.zone_fill import Settlement
 
 
-def _run(name: str, flow: str, **parameters) -> SimpleNamespace:
-    """A flow run that has not ended."""
+def _run(name: str, flow: str, start: int = 0, **parameters) -> SimpleNamespace:
+    """A flow run that has not ended, expected to start at ``start``."""
     return SimpleNamespace(
-        name=name, id=f"id-{name}", flow=flow, state=State(type=StateType.RUNNING), parameters=parameters
+        name=name,
+        id=f"id-{name}",
+        flow=flow,
+        state=State(type=StateType.RUNNING),
+        parameters=parameters,
+        expected_start_time=datetime(2026, 12, 10, tzinfo=UTC) + timedelta(minutes=start),
     )
 
 
 class _Client:
     """Prefect client stand-in: the flow runs that have not ended, answered by flow name."""
 
-    def __init__(self, runs):
-        self.runs, self.not_states = runs, None
+    def __init__(self, runs, ends_after_first_page=None):
+        self.runs, self.not_states, self.ends = runs, None, ends_after_first_page
 
     def __enter__(self):
         return self
@@ -32,9 +38,17 @@ class _Client:
     def __exit__(self, *_exc):
         return False
 
-    def read_flow_runs(self, *, flow_filter, flow_run_filter, limit, offset):
+    def read_flow_runs(self, *, flow_filter, flow_run_filter, sort, limit):
         self.not_states = flow_run_filter.state.type.not_any_
-        return [r for r in self.runs if r.flow in flow_filter.name.any_][offset : offset + limit]
+        after = flow_run_filter.expected_start_time.after_
+        named = [r for r in self.runs if r.flow in flow_filter.name.any_]
+        page = sorted(
+            (r for r in named if after is None or r.expected_start_time >= after), key=lambda r: r.expected_start_time
+        )[:limit]
+        if self.ends is not None:  # a first-page run ends before the next page is read
+            self.runs.remove(self.ends)
+            self.ends = None
+        return page
 
 
 @pytest.fixture
@@ -141,8 +155,10 @@ def test_a_zone_year_is_busy_while_a_fill_or_provenance_run_that_has_not_ended_l
     assert reason is None or f"flow run {fill.name} (id-{fill.name}, RUNNING)" in reason
 
 
-def test_a_listing_run_past_the_first_page_still_makes_the_zone_year_busy(swept):
+@pytest.mark.parametrize("a_run_ends_between_pages", [False, True])
+def test_a_listing_run_past_the_first_page_still_makes_the_zone_year_busy(swept, a_run_ends_between_pages):
     """The server answers at most a page per call; a campaign can have more live runs than that."""
-    others = [_run(f"p{i}", "publish-zone-provenance", zone="utm48s", year=2020) for i in range(mod._PAGE)]
-    swept["client"] = _Client([*others, _run("late", "publish-zone-provenance", zone="utm48n", year=2020)])
+    others = [_run(f"p{i}", "publish-zone-provenance", i, zone="utm48s", year=2020) for i in range(mod._PAGE)]
+    late = _run("late", "publish-zone-provenance", mod._PAGE, zone="utm48n", year=2020)
+    swept["client"] = _Client([*others, late], others[0] if a_run_ends_between_pages else None)
     assert "late" in mod.live_fill_listing("utm48n", 2020)
