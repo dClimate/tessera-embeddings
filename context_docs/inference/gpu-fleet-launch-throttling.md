@@ -132,7 +132,9 @@ to 6 hours (`inference/runner.py::ACTOR_INIT_TIMEOUT_SEC = 21600`), for good rea
 of its own. With a 300-second placement interval a fill now sits through up to 72
 expiries instead of 6. Under the old rule it reaches its target after four of them and
 then holds 245 unplaceable requests against the account for the remaining five and a
-half hours. The relaxed deadline changes what throttling costs — fills no longer die of
+half hours. (Correction, 2026-12-10: the wait is now 12 hours, `43200`, raised after a
+us-west-2 GPU drought outlasted six hours; a fill now sits through up to 144 expiries.
+The 6-hour figures in this section and §5.5 describe the wait when this was measured.) The relaxed deadline changes what throttling costs — fills no longer die of
 it, they take much longer to reach useful width — and it makes bounding the request
 more valuable, not less.
 

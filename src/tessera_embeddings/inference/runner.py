@@ -301,7 +301,7 @@ def run_inference(
     return results
 
 
-#: How long to wait for a fleet's FIRST actor before giving the fill up (6 h).
+#: How long to wait for a fleet's FIRST actor before giving the fill up (12 h).
 #:
 #: The wait ends as soon as ``min_required`` actors answer, so a healthy fill never reaches it; it
 #: binds only when the region cannot supply a single GPU instance. The outcomes are asymmetric —
@@ -313,12 +313,13 @@ def run_inference(
 #: fill returns, so an unbounded wait would also block the re-dispatch a starved fill needs.
 #: Sizing history: 600 s -> 1800 s (PR #140) -> 21600 s (PR #142), after a fill carrying 81 cells
 #: across 9 zones aborted at 600 s because the GPU instance type was exhausted in every AZ of the
-#: region. What the longer wait COSTS is measured in
+#: region -> 43200 s, after a regional GPU drought outlasted six hours and would have failed
+#: clusters whose only fault was supply. What the longer wait COSTS is measured in
 #: context_docs/inference/gpu-fleet-launch-throttling.md: a pending actor is unsatisfied demand the
-#: autoscaler keeps re-placing against a five-token bucket, so this deadline sits through ~72
-#: placement intervals instead of 6. NOT to be confused with `max_leg_wall_clock_s`, which is also
-#: six hours and bounds an INGEST leg's retries — a different stage, a different quantity.
-ACTOR_INIT_TIMEOUT_SEC = 21600
+#: autoscaler keeps re-placing against a five-token bucket, so this deadline sits through ~144
+#: placement intervals instead of 6. NOT to be confused with `max_leg_wall_clock_s` (six hours),
+#: which bounds an INGEST leg's retries — a different stage, a different quantity.
+ACTOR_INIT_TIMEOUT_SEC = 43200
 """Maximum wall-clock seconds to wait for actor ``__init__``: instance launch, container pull,
 checkpoint download and model load to GPU. Override via ``run_inference``, not by patching this."""
 
