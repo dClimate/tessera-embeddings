@@ -649,22 +649,27 @@ def test_the_trailing_assembly_backlog_is_logged_as_it_grows_and_drains(caplog):
     ]
 
 
-def test_a_fill_stops_waiting_for_provenance_at_the_ceiling(caplog, monkeypatch):
-    """Finished provenance costs nothing; one still running at the ceiling is named and left to the sweep."""
+def test_a_fill_stops_provenance_still_running_at_the_ceiling_and_any_behind_it(caplog, monkeypatch):
+    """Finished provenance costs nothing; one still running is named, stopped and waited for, so no workers run on."""
     monkeypatch.setattr(mod, "TRAILING_ASSEMBLY_CEILING_S", 0.05)
-    release = threading.Event()
+    stops = [threading.Event() for _ in range(3)]
     finished = threading.Thread(target=lambda: None)
-    wedged = threading.Thread(target=release.wait, name="provenance-01N-2025", daemon=True)
-    finished.start()
-    wedged.start()
+    running = threading.Thread(target=stops[1].wait, name="provenance-01N-2025", daemon=True)
+    behind = threading.Thread(target=stops[2].wait, daemon=True)
+    pairs = list(zip([finished, running, behind], stops, strict=True))
+    for thread, _stop in pairs:
+        thread.start()
     try:
         with caplog.at_level(logging.ERROR, logger=LOG.name):
-            run_under_deadline(10, lambda: mod.join_provenance([finished], log=LOG))
+            run_under_deadline(10, lambda: mod.join_provenance(pairs[:1], log=LOG))
             assert caplog.messages == []
-            run_under_deadline(10, lambda: mod.join_provenance([finished, wedged], log=LOG))
+            run_under_deadline(10, lambda: mod.join_provenance(pairs, log=LOG))
         assert "PROVENANCE ABANDONED: provenance-01N-2025 is still running" in caplog.text
+        assert [stop.is_set() for stop in stops] == [False, True, True]
+        assert not running.is_alive() and not behind.is_alive(), "the fill returned with provenance still running"
     finally:
-        release.set()
+        for stop in stops:
+            stop.set()
 
 
 def test_sporadic_failures_below_cap_do_not_stop_the_run():

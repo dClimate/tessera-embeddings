@@ -1323,7 +1323,7 @@ def fill_zones_sequential_flow(
     }
     #: One thread per cell that lands owing its provenance record, each publishing it and then deleting
     #: what provenance read. Joined before the fill returns.
-    provenance_threads: list[threading.Thread] = []
+    provenance_threads: list[tuple[threading.Thread, threading.Event]] = []
     # Only mosaics this fill ingests are its to delete.
     delete_mosaics = ingest and cleanup_mosaics
     if not live:

@@ -93,6 +93,7 @@ from tessera_embeddings.config.fault_injection import ArmedFault
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.scheduling import WorkItem, ZoneContext
 from tessera_embeddings.orchestration.runners.zone_fill import ZoneFillHandoff, ZonePlan, complete_zone_inference
+from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S
 
 if TYPE_CHECKING:
     from tessera_embeddings.config.inference import InferenceConfig
@@ -393,26 +394,37 @@ def drain_trailing_assemblies(
         pending = [f for f in pending if not f.done()]
 
 
+#: How long a provenance thread told to stop is given to end. Its worker processes are torn down at
+#: its next progress check, so this is two of those.
+PROVENANCE_STOP_GRACE_S = 2 * PROGRESS_INTERVAL_S
+
+
 def join_provenance(
-    threads: Iterable[threading.Thread],
+    threads: Iterable[tuple[threading.Thread, threading.Event]],
     *,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
 ) -> None:
     """Wait for a fill's provenance threads before it returns, each for at most :data:`TRAILING_ASSEMBLY_CEILING_S`.
 
-    One still running then is left behind with the rest: each is a daemon thread and ends with the
-    process, its run keeps its marker, staging and mosaics until the ``sweep-pending-provenance``
-    flow runs it again.
+    ``threads`` pairs each with the event that stops its provenance. One still running at the
+    ceiling is stopped with every one behind it, and each is given :data:`PROVENANCE_STOP_GRACE_S`
+    to end, so no worker processes run on after the fill returns. Their runs keep their markers,
+    staging and mosaics until the ``sweep-pending-provenance`` flow runs them again.
     """
-    for thread in threads:
+    waiting = list(threads)
+    for n, (thread, _stop) in enumerate(waiting):
         thread.join(TRAILING_ASSEMBLY_CEILING_S)
         if thread.is_alive():
             log.error(
-                "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill ends without it and "
-                "any behind it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
+                "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill stops it and any behind "
+                "it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
                 thread.name,
                 TRAILING_ASSEMBLY_CEILING_S / 3600.0,
             )
+            for _thread, stop in waiting[n:]:
+                stop.set()
+            for late, _stop in waiting[n:]:
+                late.join(PROVENANCE_STOP_GRACE_S)
             return
 
 

@@ -952,7 +952,8 @@ copied from has to outlive the cell:
   it decides from storage. A run is left to its fill's retry unless the store records its zone-year
   complete with the run in it. A recorded run with no record has it published first. A recorded
   run with its record loses its marker, then what the marker says its fill may delete: its
-  staging, then its zone-year's mosaics once no run of the zone-year is marked.
+  staging, then its zone-year's mosaics once no run of the zone-year is marked. If one of those
+  deletes fails the marker is written back, so the next sweep retries it.
   Provenance's thread settles its own run once provenance and the write have both ended cleanly,
   whichever is second, and a chained fill waits for those threads before it returns, each for at
   most the trailing-assembly ceiling.
@@ -965,7 +966,8 @@ What can go wrong, and what is left behind:
   check and is waited for, and nothing is deleted, even if the record was already published. The
   retry resumes from the staging, finds the record and does not run provenance again.
 - **The fill ends first,** at the ceiling (`PROVENANCE ABANDONED: …`) or because its process
-  died: the marker stays.
+  died: the marker stays. At the ceiling the fill stops the provenance still running, and any
+  queued behind it, and waits for their worker processes to end before it returns.
 
 **The sweep.** A marker that outlives its fill is finished by the `sweep-pending-provenance` flow
 (`orchestration/prefect/flows/sweep_pending_provenance.py`), run by hand when the health check

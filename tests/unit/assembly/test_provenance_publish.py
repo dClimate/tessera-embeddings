@@ -579,6 +579,21 @@ def test_a_pixel_is_read_from_the_run_that_claims_it(updated, row: int, col: int
     assert sorted(rows) == sorted(expected)
 
 
+@pytest.mark.parametrize("complete", [True, False], ids=["embedded-nothing", "record-pending"])
+def test_a_holes_update_without_masks_claims_nothing_once_complete_and_is_pending_before(updated, complete) -> None:
+    """The masks are published after the planes, so their absence means nothing until the record's last table exists."""
+    registry, _ = updated
+    shutil.rmtree(update_pixels_uri(registry, ZONE, YEAR, UPDATE))
+    if not complete:
+        Path(shard_dates_uri(registry, ZONE, YEAR, UPDATE)).unlink()
+    where = PixelLocation(ZONE, "chunk_0_1", 0, 0)
+    if complete:
+        assert set(ProvenanceRecord(registry).pixel_granules_at(where, YEAR)["run_id"]) == {RUN}
+    else:
+        with pytest.raises(LookupError, match=f"run {UPDATE}'s provenance record is pending"):
+            ProvenanceRecord(registry).pixel_granules_at(where, YEAR)
+
+
 def test_a_rejected_observation_names_its_granule_and_says_so(tmp_path: Path) -> None:
     """A pixel the model rejected on both dates still lists each date's granule, as not valid."""
     pins = _mosaics(tmp_path / "mosaics")

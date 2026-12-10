@@ -326,7 +326,7 @@ class TestPerCellValidation:
             seen.update(kwargs)
             thread = threading.Thread(target=lambda: threading.Event().wait(0.2) or seen.update(published=True))
             thread.start()
-            defer_provenance(thread)
+            defer_provenance((thread, threading.Event()))
             return {"zone": handoff.zone}
 
         def sequential(**kwargs):

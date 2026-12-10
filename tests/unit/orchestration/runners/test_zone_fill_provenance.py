@@ -139,11 +139,12 @@ def test_the_run_commits_and_tags_without_waiting_for_its_provenance(cell, monke
 
     monkeypatch.setattr(shard_writer, "commit_with_rebase", commit)
     cell.provenance = provenance
-    threads: list[threading.Thread] = []
-    summary = cell.assemble(cell.infer(), defer_provenance=threads.append)
+    deferred: list = []
+    summary = cell.assemble(cell.infer(), defer_provenance=deferred.append)
+    [(thread, _stop)] = deferred
 
     assert summary["tag"] and zone_fill.zone_year_complete(cell.store, ZONE, 2025)
-    assert threads[0].name == f"provenance-{ZONE}-2025-r1", "the thread a fill abandons is logged by this name"
+    assert thread.name == f"provenance-{ZONE}-2025-r1", "the thread a fill abandons is logged by this name"
     [run] = cell.published
     assert (run.embedded, run.refused, run.mode) == (["chunk_0_0", "chunk_1_1"], [], "fill")
     assert sorted(Path(path).name for path in run.mosaic_snapshots) == [
@@ -154,9 +155,9 @@ def test_the_run_commits_and_tags_without_waiting_for_its_provenance(cell, monke
     assert marked_at == {"provenance": True, "commit": True}, (
         "the marker was not written before provenance and the commit"
     )
-    assert threads[0].is_alive() and cell.kept() == (True, True, True), "something was deleted under running provenance"
+    assert thread.is_alive() and cell.kept() == (True, True, True), "something was deleted under running provenance"
     release.set()
-    threads[0].join(30)
+    thread.join(30)
     assert cell.record.exists() and cell.kept() == (False, False, False)
 
 
@@ -293,6 +294,17 @@ def test_the_sweep_settles_each_run_with_its_callers_credentials_region_and_widt
     access = ProvenanceAccess(credentials := lambda: None, s3_region="us-west-2")
     zone_fill.settle_provenance([str(cell.staging)], access, log=log, copy_workers=24)
     assert seen == [(credentials, "us-west-2", {"copy_workers": 24})]
+
+
+def test_a_cleanup_that_fails_puts_the_marker_back_so_the_next_sweep_retries_it(cell, monkeypatch):
+    """Without its marker nothing would retry the delete, and the mosaics would read as an orphan's."""
+    cell.fail_in_its_fill()
+    with monkeypatch.context() as broken:
+        broken.setattr(zone_fill, "delete_prefix", Mock(side_effect=RuntimeError("the mosaics would not delete")))
+        assert list(cell.sweep().values()) == ["failed: see the log; the run is kept as it was"]
+    assert cell.marker.exists() and cell.mosaics.exists() and cell.record.exists()
+    assert list(cell.sweep().values()) == ["settled"] and cell.kept() == (False, False, False)
+    assert len(cell.published) == 1, "the retry published the record again"
 
 
 def test_a_staging_prefix_that_cannot_be_listed_is_reported_not_passed_over(cell, monkeypatch):

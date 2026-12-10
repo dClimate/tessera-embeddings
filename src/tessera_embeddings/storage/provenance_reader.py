@@ -19,6 +19,7 @@ import math
 from collections.abc import Callable
 from typing import Any, NamedTuple, cast
 
+import fsspec
 import icechunk
 import numpy as np
 import polars as pl
@@ -232,7 +233,12 @@ class ProvenanceRecord:
         """Newest first, the run whose pixel this is: a holes update where its mask marks it, else the run below.
 
         Each run's group states its ``mode``; a fill or a shards update wrote every pixel of its shards.
-        A holes update none of whose shards it embedded has no masks, and claims nothing.
+        A holes update none of whose shards it embedded has no masks, and claims nothing. Its masks
+        are published after its planes, so one with no masks and no ``shard_dates`` table yet, the
+        record's last write, is still being published, and nothing below it can be trusted.
+
+        Raises:
+            LookupError: no run wrote the pixel, or a holes update's record is still pending.
         """
         for run in reversed(runs):
             if self._run_group(where.zone, year, run).attrs["mode"] != "holes":
@@ -241,6 +247,14 @@ class ProvenanceRecord:
             try:
                 masks = zarr.open_group(uri, mode="r", storage_options=self._zarr_options(uri))
             except FileNotFoundError:
+                fs, done = fsspec.url_to_fs(
+                    shard_dates_uri(self.root, where.zone, year, run), **(self._zarr_options(uri) or {})
+                )
+                if not fs.exists(done):
+                    raise LookupError(
+                        f"{where.zone}/{year}: run {run}'s provenance record is pending, so which pixels it wrote "
+                        "is not yet known; read again once it is published"
+                    ) from None
                 continue
             if where.tile in masks and bool(cast(zarr.Array, masks[where.tile])[where.row, where.col]):
                 return run

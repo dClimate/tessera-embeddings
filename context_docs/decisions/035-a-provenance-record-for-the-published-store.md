@@ -85,7 +85,9 @@ provenance beyond its registry, and none can be reconstructed.
     granules, a shard's dates and granules for one run, and a pixel's granules from a latitude and
     longitude, located on the store's own zone grid and read from the run that claims the pixel.
     Walking `source_runs` from the newest, a holes update claims the pixels its `update_pixels`
-    marks and a fill or a shards update claims every pixel. `source_runs` lives on the master, whose
+    marks and a fill or a shards update claims every pixel. A holes update with no mask and no
+    `shard_dates` table yet is still being published, and the helpers refuse to answer until it
+    is. `source_runs` lives on the master, whose
     merge follows each run's commit and may lag or fail, so every merge stamps the master with the
     list of commits `source_runs` was derived from, and the pixel helpers derive that list from the
     store again and refuse (`LookupError`) a master whose stamp differs, rather than answer from an

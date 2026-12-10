@@ -716,9 +716,11 @@ def _settle_run(
       none is published, and its marker, staging and mosaics go as a recorded run's do.
     - **Recorded, no record yet:** the record is published first (:func:`_publish_provenance`).
     - **Recorded, with its record:** the marker goes, then what the marker says its fill may
-      delete: the run's staging, then the zone-year's mosaics once no run of it is marked.
+      delete: the run's staging, then the zone-year's mosaics once no run of it is marked. The
+      marker goes first because mosaics are never deleted under one; if a delete then fails the
+      marker is written back, so the run is still owed its cleanup and nothing reclaims its mosaics.
 
-    A failure is logged and leaves the run as it was, so running this again is how it is retried.
+    A failure is logged and leaves the run marked, so running this again is how it is retried.
     """
     outcome = Settlement("failed", "see the log; the run is kept as it was")
     try:
@@ -729,13 +731,19 @@ def _settle_run(
         staging_base = cast(str, cell.staging_base)
         fs, path = _marker_path(staging_base, cell.run_id)
         fs.rm(path)
+        try:
+            if marker["cleanup_staging"]:
+                ZarrWriter(staging_base).cleanup_staging(cell.run_id, log)
+            if marker["cleanup_mosaics"]:
+                mosaic_base = next(iter(marker["mosaic_snapshots"])).rstrip("/").rsplit("/", 1)[0]
+                delete_mosaics_unless_pending(mosaic_base, staging_base, log=log, strict=True)
+        except Exception:
+            fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+            with fs.open(path, "w") as f:
+                json.dump(marker, f)
+            raise
         outcome = Settlement("settled") if recorded == "recorded" else Settlement("superseded", "no record owed")
         log.info("Provenance %s for zone=%s year=%d run_id=%s", outcome, cell.zone, cell.year, cell.run_id)
-        if marker["cleanup_staging"]:
-            ZarrWriter(staging_base).cleanup_staging(cell.run_id, log)
-        if marker["cleanup_mosaics"]:
-            mosaic_base = next(iter(marker["mosaic_snapshots"])).rstrip("/").rsplit("/", 1)[0]
-            delete_mosaics_unless_pending(mosaic_base, staging_base, log=log, strict=True)
     except Exception:
         log.exception(
             "Could not settle the pending provenance of zone=%s year=%d run_id=%s; what is left of its run is kept",
@@ -796,7 +804,7 @@ def _provenance_beside_the_write(
     marker: Mapping[str, Any] | None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     *,
-    defer: Callable[[threading.Thread], object] | None = None,
+    defer: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
     copy_workers: int | None = None,
 ) -> Generator[bool]:
     """Publish the run's provenance beside the block, which writes, commits and tags it without waiting for provenance.
@@ -814,8 +822,8 @@ def _provenance_beside_the_write(
       stop and waited for, and nothing is deleted, so no provenance outlives its write into the retry. A
       record provenance had already published is harmless, and the retry finds it and does not run provenance again.
 
-    After a clean block the thread is handed to ``defer``, whose caller must join it before the
-    process ends, or joined here when there is none.
+    After a clean block the thread is handed to ``defer`` with the event that stops its provenance,
+    and that caller must join it before the process ends; it is joined here when there is none.
     """
     if marker is None:
         yield False
@@ -849,7 +857,7 @@ def _provenance_beside_the_write(
     if defer is None:
         thread.join()
     else:
-        defer(thread)
+        defer((thread, stop))
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -1607,7 +1615,7 @@ def assemble_zone_year(
     provenance_copy_workers: int | None = None,
     # Takes the thread running a landed cell's provenance, so this returns without waiting for it.
     # The caller must join it before the process ends. None joins it here.
-    defer_provenance: Callable[[threading.Thread], object] | None = None,
+    defer_provenance: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
     cleanup_staging: bool = True,
     # Delete the zone-year's mosaics too once its provenance record is published. For a caller whose
     # own mosaic delete skips a zone-year with a pending marker (`delete_mosaics_unless_pending`).
