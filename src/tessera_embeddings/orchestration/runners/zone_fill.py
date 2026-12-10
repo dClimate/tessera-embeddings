@@ -653,8 +653,9 @@ def _published(
         _publish_provenance(cell, marker["embedded"], marker["refused"], marker["mosaic_snapshots"], log, **publishing)
     except Exception:
         log.exception(
-            "Provenance FAILED for zone=%s year=%d run_id=%s: the run's marker, staging and mosaics are "
-            "kept until the sweep-pending-provenance flow runs it again.",
+            "Provenance FAILED for zone=%s year=%d run_id=%s: the run's marker, staging and mosaics are kept. "
+            "If a publish-zone-provenance flow run logged this, retry it; otherwise run the "
+            "sweep-pending-provenance flow once no live fill or provenance run lists this zone-year.",
             *(cell.zone, cell.year, cell.run_id),
         )
         return False

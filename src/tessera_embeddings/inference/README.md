@@ -961,7 +961,9 @@ What can go wrong, and what is left behind:
   stay. Retry that flow run once the cause is fixed: a retried fill does not dispatch it again,
   because the idempotency key returns the failed run.
 - **The dispatch fails:** the fill logs `Provenance dispatch FAILED for zone=… year=… run_id=…` and
-  publishes the record itself after its commit.
+  publishes the record itself after its commit. If that publication fails, the fill logs
+  `Provenance FAILED` on its own stream and carries on; no flow run fails. Run the
+  `sweep-pending-provenance` flow once the fill has ended.
 - **The write fails,** before its commit or after it: the fill settles nothing. Its provenance run
   may publish the record all the same, then finds no commit and leaves the run alone. The retry
   resumes from the staging, gets the same provenance run back, finds the record after its commit
