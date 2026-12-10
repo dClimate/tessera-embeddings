@@ -154,8 +154,11 @@ def test_whichever_of_the_commit_and_the_record_lands_second_settles_the_run_onc
 
 @pytest.mark.parametrize("dispatch", ["none", "raises", "record exists"])
 def test_the_fill_settles_on_its_pool_when_no_provenance_run_will(cell, dispatch):
-    """Without a provenance run, or with one whose record landed before the commit, the fill settles the run."""
+    """Without a provenance run, or with one whose record landed before the commit, the fill settles the run:
+    a record it publishes itself on its publication pool, a run with its record on its delete pool.
+    """
     deferred: list = []
+    published: list = []
 
     def dispatched(*_args):
         if dispatch == "raises":
@@ -163,10 +166,14 @@ def test_the_fill_settles_on_its_pool_when_no_provenance_run_will(cell, dispatch
         cell.write_record()
 
     cell.assemble(
-        cell.infer(), dispatch_provenance=None if dispatch == "none" else dispatched, defer_cleanup=deferred.append
+        cell.infer(),
+        dispatch_provenance=None if dispatch == "none" else dispatched,
+        defer_cleanup=deferred.append,
+        defer_provenance=published.append,
     )
     assert cell.kept() == (True, True, True), "the fill settled on its assembly thread"
-    [settle] = deferred
+    [settle] = deferred if dispatch == "record exists" else published
+    assert not (published if dispatch == "record exists" else deferred), "settled on the wrong pool"
     settle()
     assert cell.kept() == (False, False, False) and cell.record.exists()
     assert len(cell.published) == (0 if dispatch == "record exists" else 1)
