@@ -162,3 +162,9 @@ def test_a_listing_run_past_the_first_page_still_makes_the_zone_year_busy(swept,
     late = _run("late", "publish-zone-provenance", mod._PAGE, zone="utm48n", year=2020)
     swept["client"] = _Client([*others, late], others[0] if a_run_ends_between_pages else None)
     assert "late" in mod.live_fill_listing("utm48n", 2020)
+
+
+def test_a_zone_year_is_busy_when_a_full_page_of_live_runs_shares_one_start_time(swept):
+    """Paging by start time cannot reach past such a page, so the runs behind it are assumed to list it."""
+    swept["client"] = _Client([_run(f"p{i}", "fill-zone-year", zone="utm48s", year=2020) for i in range(mod._PAGE + 1)])
+    assert "could not list live runs completely" in str(mod.live_fill_listing("utm48n", 2020))

@@ -931,10 +931,11 @@ says a record is complete (`provenance_published`).
 run's assembly starts, and does not wait for it: the fill's own task only writes, merges, commits
 and tags. The dispatch carries the idempotency key `provenance-<staging_base>/<run_id>`, so a retried
 assembly or a re-dispatched fill gets the existing flow run back, and one record is never published
-by two runs at once. A failed dispatch call is made once more; if that fails too, a flow run already
-carrying the key counts as dispatched. Without a deployment (a library caller, `fill-zone-year`, a
-dev run), or when the dispatch raises with no such run, the fill publishes the record itself after
-its commit, on `provenance_copy_workers` processes. The chained fill runs those publications on a
+by two runs at once. A failed dispatch call is made once more; if that fails too, the fill looks up a
+flow run carrying the key. Every doubt resolves to "a provenance run may be live": a run found, or a
+lookup that itself fails, counts as dispatched. Without a deployment (a library caller,
+`fill-zone-year`, a dev run), or when a lookup that succeeded found no run, the fill publishes the
+record itself after its commit, on `provenance_copy_workers` processes. The chained fill runs those publications on a
 one-worker pool of their own, so two never share the task's cores and none holds up a delete on the
 housekeeping pool. Either way a committed run can be without its record for a while, and what the record is
 copied from has to outlive the cell:
@@ -965,7 +966,9 @@ What can go wrong, and what is left behind:
   stay. Retry that flow run once the cause is fixed: a retried fill does not dispatch it again,
   because the idempotency key returns the failed run.
 - **The dispatch fails:** the fill logs `Provenance dispatch FAILED for zone=… year=… run_id=…` and
-  publishes the record itself after its commit. If that publication fails, the fill logs
+  publishes the record itself after its commit. If the lookup by key failed too, it logs
+  `Could not tell whether provenance flow run … exists` instead and leaves the marker for that run
+  or the sweep. If that publication fails, the fill logs
   `Provenance FAILED` on its own stream and carries on; no flow run fails. Run the
   `sweep-pending-provenance` flow once the fill has ended.
 - **The write fails,** before its commit or after it: the fill settles nothing. Its provenance run
@@ -987,7 +990,8 @@ does, because it acts on a marker only when both of these hold:
    marker, staging and mosaics are deleted without publishing one.
 2. No fill or `publish-zone-provenance` flow run that has not ended lists the zone-year in its
    parameters, which it asks Prefect. Such a run may still be publishing that run's record, and a
-   run's record must never be published twice at once.
+   run's record must never be published twice at once. When the listing cannot be shown complete
+   (a full page of runs sharing one expected start time), every zone-year counts as listed.
 
 Every other marker is left alone and logged with its reason, and stays under the health check's
 alert. The flow run ends FAILED, with `ProvenanceSweepIncompleteError` naming each marker, only

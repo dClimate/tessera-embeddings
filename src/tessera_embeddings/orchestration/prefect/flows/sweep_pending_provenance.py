@@ -42,7 +42,11 @@ class ProvenanceSweepIncompleteError(RuntimeError):
 
 
 def _live_runs(*flow_names: str) -> list[Any]:
-    """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts."""
+    """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts.
+
+    Raises:
+        RuntimeError: Paging cannot prove it reached every such run.
+    """
     ended = [StateType.COMPLETED, StateType.FAILED, StateType.CRASHED, StateType.CANCELLED]
     runs: dict[Any, Any] = {}
     after = None
@@ -62,9 +66,10 @@ def _live_runs(*flow_names: str) -> list[Any]:
             )
             new = [r for r in page if r.id not in runs]
             runs.update((r.id, r) for r in new)
-            # shortcut: stops if a whole page shares one expected start time; never seen at 200 runs.
-            if len(page) < _PAGE or not new:
+            if len(page) < _PAGE:
                 return list(runs.values())
+            if not new:  # a full page sharing one start time: the runs behind it cannot be reached
+                raise RuntimeError(f"could not list live runs completely: {_PAGE} share one expected start time")
             after = page[-1].expected_start_time
 
 
@@ -77,9 +82,14 @@ def live_fill_listing(zone: str, year: int) -> str | None:
 
     A fill names every zone-year it will touch: ``cells``, or ``zone`` and ``year``. One with no
     ``cells`` (an update run by hand takes its plan's) or with parameters that do not parse is
-    taken to list every zone-year, since it cannot be ruled out.
+    taken to list every zone-year, since it cannot be ruled out; so is every run, when they cannot
+    all be listed.
     """
-    for run in _live_runs(*FILL_FLOWS):
+    try:
+        live = _live_runs(*FILL_FLOWS)
+    except RuntimeError as e:
+        return f"{e}; treated as listed"
+    for run in live:
         parameters = run.parameters or {}
         try:
             cells = [(parameters["zone"], parameters["year"])] if "zone" in parameters else parameters["cells"]

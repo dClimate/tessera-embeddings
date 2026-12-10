@@ -9,6 +9,7 @@ role a campaign fill runs under.
 
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import Any
 
@@ -30,7 +31,9 @@ def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchPro
     the run that already exists, so one record is never published by two runs at once. A run that
     FAILED is therefore not dispatched again; it is retried by hand. ``timeout=0`` returns once the
     run exists. The server may create the run and still fail the call, so a failed call is made once
-    more, and if that fails too, a run carrying the key counts as dispatched.
+    more. If that fails too, the fill publishes the record itself (this raises) only when a lookup
+    by key succeeds and finds no run; a lookup that fails counts as dispatched, so the marker waits
+    for that run or the sweep rather than risk two publishers.
     """
 
     def dispatch(zone: str, year: int, staging_base: str, run_id: str) -> None:
@@ -49,7 +52,15 @@ def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchPro
             try:
                 create()
             except Exception:
-                if not _runs_with_key(key):
+                try:
+                    found = _runs_with_key(key)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Could not tell whether provenance flow run %s exists; its marker is left for it or the sweep",
+                        key,
+                    )
+                    return
+                if not found:
                     raise
 
     return dispatch
