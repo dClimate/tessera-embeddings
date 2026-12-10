@@ -6,9 +6,9 @@ is re-run against the catalogue the fill would read: ``--s2-sources`` for a year
 an existing mosaic records, else the default table. Only its decisive verdict (every live-land block
 probed, none intersecting an item) marks it, through ``campaign.mark_zone_year_empty`` with
 ``runs[year].empty_reason`` naming the catalogue and collection, then tags it as any filled cell is
-tagged. A cell already complete, or holding staged or published data, is refused. Safe beside a live
-campaign that is not filling the same cells: the mark goes through the one writer of ``years_complete``
-and ``runs``, which retries on conflict. Dry run unless ``--apply``::
+tagged. A cell already complete, or holding staged tiles, an ingested mosaic or published shards, is
+refused. Safe beside a live campaign that is not filling the same cells: the mark goes through the one
+writer of ``years_complete`` and ``runs``, which retries on conflict. Dry run unless ``--apply``::
 
     uv run python scripts/maintenance/mark_no_optical_imagery_empty.py --store s3://.../x.icechunk \
         --staging-root s3://.../staging --cells utm31s/2021 utm03s/2020 [--apply]
