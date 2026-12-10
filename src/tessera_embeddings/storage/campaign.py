@@ -21,18 +21,20 @@ zone-fill *runner* (inference -> assemble -> tag) lives in
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
+import fsspec
 import icechunk
 import zarr
 
 from tessera_embeddings.config.store_geometry import level0
+from tessera_embeddings.storage.published_store import live_shards
 from tessera_embeddings.storage.shard_writer import HALVES, commit_year_attrs, read_halves_complete
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS, time_index_of, year_timestamp
-from tessera_embeddings.storage.zone_grid import fill_zones, group_and_half, zone_layout_of, zones
+from tessera_embeddings.storage.zone_grid import fill_zones, fill_zones_of, group_and_half, zone_layout_of, zones
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +174,9 @@ def mark_zone_year_empty(
     year: int,
     *,
     run_id: str | None = None,
+    reason: Mapping[str, str] | None = None,
 ) -> str:
-    """Mark a ``(zone, year)`` complete with **no data** — an all-ocean cell.
+    """Mark a ``(zone, year)`` complete with **no data** — an all-ocean cell, or one whose optical source has none.
 
     ``zone`` is a fill zone: a group, or a column half (ADR 038), which marks only its half.
 
@@ -187,6 +190,9 @@ def mark_zone_year_empty(
     its original provenance preserved — the returned id is then the *current* tip, so a tag
     created from it on a crash-resume may point at a later snapshot than the original mark commit
     (which remains a protected ancestor). Returns the snapshot id to tag.
+
+    ``reason`` is recorded as the run's ``empty_reason`` (``shard_writer.run_provenance``); omit it
+    for a cell with no land, give it for a land cell the optical preflight found no imagery over.
     """
     # Axis check on a read-only view: it must fail before any session is opened, so a rejected
     # year cannot leave a writable session dangling.
@@ -199,7 +205,35 @@ def mark_zone_year_empty(
         )
     # Delegated so there is exactly ONE writer of years_complete/runs, with one retry-on-conflict
     # policy — what makes a no-land mark safe to run concurrently with another year of the zone.
-    return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, skip_if_marked=True)
+    return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, empty_reason=reason, skip_if_marked=True)
+
+
+def empty_mark_refusal(
+    repo: icechunk.Repository, zone: str, year: int, staging_base: str, mosaic_base: str
+) -> str | None:
+    """Why ``zone``'s ``year`` may not be marked empty for want of imagery, or ``None`` if it may.
+
+    A catalogue answer can change between runs, so data an earlier run left outranks it: staged tiles
+    under ``staging_base`` (``<staging_root>/<zone>/<year>``), an ingested optical mosaic under
+    ``mosaic_base`` (``<inputs>/mosaics/<zone>/<year>``), or shards published on this zone's side of its
+    group without the completion mark (a fill that died between its two commits).
+    """
+    for base, why in (
+        (staging_base, "has staged tiles"),
+        (f"{mosaic_base}/reflectance.zarr", "has an ingested mosaic"),
+    ):
+        fs, path = fsspec.url_to_fs(base)
+        fs.invalidate_cache()
+        if fs.exists(path):
+            return why
+    group = group_and_half(zone)[0]
+    session = repo.readonly_session("main")
+    node = cast(zarr.Group, zarr.open_group(session.store, mode="r")[group])
+    index = time_index_of(level0(node), year_timestamp(year))
+    # A column's two halves share the group's shards; only rows on this zone's side are its data.
+    if any(fill_zones_of(group, row) == (zone,) for row, _ in live_shards(session, group).get(index, ())):
+        return "has published shards"
+    return None
 
 
 @dataclass(frozen=True)

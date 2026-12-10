@@ -282,6 +282,21 @@ def test_mark_zone_year_empty_advances_completion(seed):
     assert node.attrs["runs"]["2024"] == {**node.attrs["runs"]["2024"], "run_id": "runE", "empty": True}
 
 
+def test_a_no_imagery_mark_on_one_half_records_why_and_leaves_the_work_list(seed):
+    """The reason lands on the half's record, and the tagged half is no longer work."""
+    _, repo = seed(zones=(ZoneSpec("32601", None, 1, (0.0, 5_120.0), (-10_240.0, 10_240.0)),))
+    reason = {"reason": "no_optical_imagery", "provider": "earth-search", "collection": "sentinel-2-c1-l2a"}
+    snapshot = campaign.mark_zone_year_empty(repo, "utm01s", 2023, run_id="south", reason=reason)
+    campaign.tag_zone_year(repo, "utm01s", 2023, snapshot_id=snapshot)
+    runs = zarr.open_group(repo.readonly_session("main").store, mode="r")["utm01"].attrs["runs"]
+    assert runs["2023"]["s"]["empty_reason"] == reason
+    status = campaign.campaign_status(repo, years=_YEARS)
+    work = campaign.campaign_work_list(
+        status, set(repo.list_tags()), expected_zones=("utm01n", "utm01s"), years=(2023,)
+    )
+    assert work == [("utm01n", 2023)]
+
+
 def test_mark_zone_year_empty_idempotent(seed):
     """Re-marking an already-complete year commits nothing new — even with a run_id.
 

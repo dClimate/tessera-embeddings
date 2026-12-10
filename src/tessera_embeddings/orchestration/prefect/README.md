@@ -87,8 +87,12 @@ size-balanced share of the batch's zones — strictly ordered, with the next
   (the next zones' mosaics ingest while the current one infers) and **trailing
   assembly** (a zone's shard write runs on a background thread — assembly is
   ~10-15% of a zone's inference wall — while the next zone's inference keeps the
-  GPUs busy). Retag-only and all-ocean cells settle before the cluster exists,
-  and all-ocean cells are never ingested at all.
+  GPUs busy). Retag-only, all-ocean and no-optical-imagery cells settle before the
+  cluster exists, and the last two are never ingested at all. A no-optical-imagery cell
+  is one whose optical preflight (`ingest/source_coverage.py`) found the catalogue holds
+  no item over any of its live land for the year; it is marked complete with no data,
+  like an all-ocean cell, with `runs[year].empty_reason` naming the reason, catalogue and
+  collection.
 
 `fill_zone_year` fills ONE cell on its own short-lived Ray cluster. The campaign
 never dispatches it; it is the single-cell flow an operator runs by hand — a
@@ -406,7 +410,7 @@ override.
 | `build_land_mask.py` | Global campaign: build per-zone coverage bitmaps from the partner delivery registry (ADR-010). Optional pre-build delivery verification + post-build validation. No cluster. |
 | `seed_global_store.py` | Global campaign: create the global-store repo and seed every unseeded UTM-zone group (metadata-only, ADR-008 D1). Idempotent. No cluster. |
 | `fill_zone_year.py` | Global campaign, single cell by hand: fill one `(zone, year)` on its own Ray cluster (coverage mask → inference → shard assembly → tag → registry master). Commits are ungated. Not dispatched by the campaign. |
-| `fill_zones_sequential.py` | Global campaign: fill one cluster's zones sequentially on a SINGLE shared Ray cluster (densest-first, ingest look-ahead, trailing assembly, idle-retirement gated until the final zone). Requests GPUs as soon as its first mosaic lands. Pre-cluster triage settles retag/all-ocean cells. |
+| `fill_zones_sequential.py` | Global campaign: fill one cluster's zones sequentially on a SINGLE shared Ray cluster (densest-first, ingest look-ahead, trailing assembly, idle-retirement gated until the final zone). Requests GPUs as soon as its first mosaic lands. Pre-cluster triage settles retag, all-ocean and no-optical-imagery cells. |
 | `ingest_zone_year.py` | Global campaign: build one cell's S1/S2 mosaics on the fixed zone grid by dispatching the ROI ingest deployments onto a synthesised zone-shaped ROI. Marker-gated and crash-safe: a stale or half-written mosaic is cleared and rebuilt, never appended onto. |
 | `sweep_pending_provenance.py` | Global campaign, by hand: publish the provenance record of every committed run that still has a pending marker, then delete the staging and mosaics the record was copied from (`zone_fill.settle_provenance`). Safe beside a running campaign: it acts only on a zone-year the store records complete and no live fill lists, and its run ends FAILED only when settling a marker failed, naming each. Deletes staging and mosaics only where the marker says its fill was allowed to. No cluster, no schedule; see the inference README's provenance section. |
 | `run_global_campaign.py` | Global campaign driver: dispatch every pending `(zone, year)` as size-balanced `fill-zones-sequential` runs on long-lived clusters, with bounded re-dispatch rounds. |

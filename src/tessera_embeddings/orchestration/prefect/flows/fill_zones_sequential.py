@@ -26,9 +26,10 @@ solar-day convention, all cleanly empty — a condition under which even the
 ``allow_partial_window``-relaxed gate must fail. A pass does not mean buildable (a catalogue
 hit is provisional; the fill's gates remain the authority), and an inconclusive probe passes
 the cell through: losing a buildable cell to a flaky check costs campaign coverage, which is
-worse than the cluster time it saves. Refused cells are reported as ``no_optical`` and left
-unfilled; ``ingest=False`` skips the preflight, since pre-built mosaics, not the catalogue,
-are then the source of truth.
+worse than the cluster time it saves. Refused cells are reported as ``no_optical`` and, outside
+an update, marked complete with no data, ``runs[year].empty_reason`` saying why;
+``ingest=False`` skips the preflight, since pre-built mosaics, not the catalogue, are then the
+source of truth.
 """
 
 from __future__ import annotations
@@ -105,6 +106,7 @@ from tessera_embeddings.orchestration.runners.zone_fill import (
     zone_year_complete,
     zone_year_on_axis,
 )
+from tessera_embeddings.storage.campaign import empty_mark_refusal
 from tessera_embeddings.storage.global_store import open_global_repo, store_model_version
 from tessera_embeddings.storage.update import (
     applied_optical_min_obs,
@@ -118,6 +120,8 @@ from tessera_embeddings.storage.zarr_store import get_root_attr
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
 if TYPE_CHECKING:
+    import icechunk
+
     from tessera_embeddings.config.inference import InferenceConfig
     from tessera_embeddings.orchestration.runners.zone_fill import ZoneFillHandoff
 
@@ -691,6 +695,15 @@ def _ingest_width(
 _cancel_child_ingests_on_cancellation = make_child_cancel_hook(_INGEST_TAG_PREFIX, "child ingest run")
 
 
+def _holds_data(repo: icechunk.Repository, zone: str, year: int, staging_base: str, mosaic_base: str) -> bool:
+    """Whether a cell the catalogue now says has no imagery holds data an earlier run left; logs it if so."""
+    if why := empty_mark_refusal(repo, zone, year, staging_base, mosaic_base):
+        get_run_logger().error(
+            "%s-%d %s, so it is NOT marked empty; resolve it by hand before the next run", zone, year, why
+        )
+    return why is not None
+
+
 @flow(
     name="fill-zones-sequential",
     # Both lists hold the SAME function: a crashed run leaks exactly like a
@@ -1156,13 +1169,13 @@ def fill_zones_sequential_flow(
         )
         return summary
 
-    def _fill_no_cluster(zone: str, year: int, run_id: str) -> dict[str, Any]:
+    def _fill_no_cluster(zone: str, year: int, run_id: str, empty_reason: dict | None = None) -> dict[str, Any]:
         # fill_zone_year's no-Ray paths: repo metadata + coverage bitmap only. s1_orbit is
         # never resolved against a mosaic here, so the unresolved value is fine. Validated like
-        # any other cell (`_validate` returns the summary unchanged); both callers reach a
+        # any other cell (`_validate` returns the summary unchanged); every caller reaches a
         # TAGGED cell — a retag-only recovery whose data landed under some earlier run that may
-        # never have been checked, and an all-ocean mark, which `_validate` declines for having
-        # nothing embedded.
+        # never have been checked, or an empty mark (all-ocean, or no optical imagery), which
+        # `_validate` declines for having nothing embedded.
         return _validate(
             zone,
             year,
@@ -1181,6 +1194,7 @@ def fill_zones_sequential_flow(
                 s3_region=s3_region,
                 # A retagged cell's master is caught up in planning, in case its fill died before that.
                 registry_root=paths.optical_registry(store_path),
+                empty_reason=empty_reason,
             ),
         )
 
@@ -1245,8 +1259,10 @@ def fill_zones_sequential_flow(
         # Optical preflight, only when THIS flow produces the mosaics: a cell whose source
         # confirmably publishes nothing for its live land would otherwise pay for its ingest
         # and a share of the fleet before failing its coverage gate. Only CONFIRMED_ABSENT
-        # refuses (see the module docstring's guarantees). With ingest=False the mosaics
-        # already exist upstream and are the source of truth, so no preflight runs.
+        # refuses (see the module docstring's guarantees), and the refused cell is marked
+        # complete empty here, in its own fill, with the reason on its run record. With
+        # ingest=False the mosaics already exist upstream and are the source of truth, so no
+        # preflight runs.
         if ingest:
             pre = preflight_optical_source(
                 zone,
@@ -1268,15 +1284,32 @@ def fill_zones_sequential_flow(
             )
             if pre.finding is SourceFinding.CONFIRMED_ABSENT:
                 log.warning(
-                    "Optical preflight refused %s-%d after %d probe(s): %s — the cell is left "
-                    "unfilled (no ingest, no fleet share); it will keep appearing in the campaign's "
-                    "unfilled report until the source publishes it or it is dropped from the ask.",
+                    "Optical preflight refused %s-%d after %d probe(s): %s — no ingest, no fleet share; "
+                    "a fill marks it complete with no data (runs[%d].empty_reason records why).",
                     zone,
                     year,
                     pre.probes,
                     pre.reason,
+                    year,
                 )
                 no_optical.append({"zone": zone, "year": year, "reason": pre.reason})
+                # An update never marks a cell empty, only itself done; nor does a fill whose cell holds data.
+                empty += (
+                    [
+                        _fill_no_cluster(
+                            zone, year, run_id_prefix(model_version) + f"{zone}-{year}-empty", pre.empty_reason
+                        )
+                    ]
+                    if plan is None
+                    and not _holds_data(
+                        open_global_repo(store_path, get_credentials=store_credentials, region=s3_region),
+                        zone,
+                        year,
+                        f"{staging_root}/{zone}/{year}",
+                        f"{mosaic_root.rstrip('/')}/mosaics/{zone}/{year}",
+                    )
+                    else []
+                )
                 continue
         live.append(SequentialCell(zone=zone, year=year, num_actors=min(num_actors, n_tiles), n_tiles=n_tiles))
 
@@ -1289,12 +1322,12 @@ def fill_zones_sequential_flow(
     # this ordering is for — in arbitrary order.
     live.sort(key=lambda c: c.n_tiles, reverse=True)
     log.info(
-        "Triage for year(s) %s: %d retagged, %d empty, %d live cell(s), %d refused (no optical) — order: %s",
+        "Triage for year(s) %s: %d retagged, %d empty, %d refused for no optical imagery, %d live cell(s) — order: %s",
         cell_years,
         len(retagged),
         len(empty),
-        len(live),
         len(no_optical),
+        len(live),
         [f"{c.zone}-{c.year}" for c in live],
     )
     if plan is not None:

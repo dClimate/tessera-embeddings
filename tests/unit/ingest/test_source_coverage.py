@@ -81,6 +81,12 @@ def test_every_block_missing_is_confirmed_absent(coverage):
     assert result.finding is SourceFinding.CONFIRMED_ABSENT
     assert result.probes == 2
     assert len(probe.calls) == 2
+    # What the run record carries when the cell is marked complete empty for it.
+    assert result.empty_reason == {
+        "reason": "no_optical_imagery",
+        "provider": "earth-search",
+        "collection": "sentinel-2-c1-l2a",
+    }
 
 
 def test_first_block_hit_is_provisional_present_in_one_probe(coverage):
