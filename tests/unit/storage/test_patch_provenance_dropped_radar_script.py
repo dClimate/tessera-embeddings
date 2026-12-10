@@ -164,10 +164,13 @@ def test_refuses_a_capture_naming_another_granule(script: Any, cell: tuple[Any, 
     assert cell[0].lookup_branch("main") == tip
 
 
-def test_refuses_a_run_that_staged_an_orbit_the_capture_lacks(script: Any, cell: tuple[Any, str]) -> None:
-    descending_only = {(tile, "s1_desc"): loaders for (tile, _), loaders in _capture(script).indices.items()}
+@pytest.mark.parametrize("records", [True, False], ids=["with-records", "complete-but-empty"])
+def test_refuses_a_run_that_staged_an_orbit_the_capture_lacks(
+    script: Any, cell: tuple[Any, str], records: bool
+) -> None:
+    descending = {(tile, "s1_desc"): loaders for (tile, _), loaders in _capture(script).indices.items()}
     with pytest.raises(script.CaptureIncompleteError, match="s1_asc"):
-        _patch(script, cell, script.Capture({"s1_desc": SNAP}, descending_only), apply=True)
+        _patch(script, cell, script.Capture({"s1_desc": SNAP}, descending if records else {}), apply=True)
 
 
 def test_skips_a_run_that_read_another_snapshot(script: Any, cell: tuple[Any, str]) -> None:

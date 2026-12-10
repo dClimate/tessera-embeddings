@@ -204,10 +204,12 @@ def patch_cell(
     for run in _runs(session, registry, group, year, region):
         px = int(cast(int, run.group.attrs["shard_px"]))
         staged = {(r["tile"], r["sensor"]) for r in run.rows}
-        if not {t for t, _ in staged} & {t for t, _ in capture.indices}:
-            continue  # the other half's run, or one the capture names nothing in
+        if not any(zone in zone_grid.fill_zones_of(group, parse_chunk_label(t)[0]) for t, _ in staged):
+            continue  # the other half's run
         if missing := sorted({s for _, s in staged if s in ("s1_asc", "s1_desc")} - set(capture.snapshots)):
             raise CaptureIncompleteError(f"{run.run_id} staged {missing} but the capture has no such orbit")
+        if not {t for t, _ in staged} & {t for t, _ in capture.indices}:
+            continue  # the capture names nothing in this run
         snaps = capture.snapshots
         if other := [s for s in snaps if run.group.attrs.get(f"snapshot_{s}") not in (None, snaps[s])]:
             print(f"  {run.run_id}: {other} skipped, read another mosaic snapshot than the capture's")
