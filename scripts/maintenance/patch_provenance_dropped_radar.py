@@ -36,7 +36,6 @@ from tessera_embeddings.storage.provenance import (
     shard_date_rows,
     shard_dates_schema,
     shard_dates_uri,
-    update_pixels_uri,
     write_table,
 )
 from tessera_embeddings.storage.shard_writer import commit_with_rebase
@@ -74,7 +73,6 @@ class _Run:
     group: zarr.Group
     rows: list[dict[str, Any]]
     metadata: dict[bytes, bytes]
-    masks: dict[str, zarr.Array]
 
 
 def read_capture(capture_root: str, zone: str, year: int) -> Capture:
@@ -94,8 +92,11 @@ def read_capture(capture_root: str, zone: str, year: int) -> Capture:
         names = [p.rsplit("/", 1)[-1] for p in fs.ls(base, detail=False)]
         parts = [n for n in names if n.startswith("part_")]
         shards = [n for n in names if n.startswith("shard_")]
-        nparts = {int(n.split("of")[1].removesuffix(".json")) for n in parts}
-        if meta["tile_px"] != SHARD_PX or len(nparts) != 1 or len(parts) != nparts.pop():
+        if (
+            meta["tile_px"] != SHARD_PX
+            or not parts
+            or set(parts) != {f"part_{i}of{len(parts)}.json" for i in range(len(parts))}
+        ):
             raise CaptureIncompleteError(f"{base}: tile_px {meta['tile_px']}, parts {sorted(parts)}")
         if len(shards) != meta["shards_with_index"]:
             raise CaptureIncompleteError(f"{base}: {len(shards)} shard files of {meta['shards_with_index']}")
@@ -127,17 +128,14 @@ def _options(uri: str, region: str | None) -> dict | None:
 
 
 def _runs(session: icechunk.Session, registry: str, group: str, year: int, region: str | None) -> Iterator[_Run]:
-    """Each run group of the zone-year, with its ``shard_dates`` rows and, for a holes run, its mask arrays."""
+    """Each run group of the zone-year, with its ``shard_dates`` rows. Refuses a holes update: it patches fills."""
     cell = zarr.open_group(session.store, path=f"{group}/{year}", mode="r")
     for run_id, node in sorted(cell.groups()):
         uri = shard_dates_uri(registry, group, year, run_id)
         table = pq.read_table(_fs_for(uri, _options(uri, region)).open(uri, "rb"))
-        masks: dict[str, zarr.Array] = {}
         if node.attrs.get("mode") == "holes":
-            holes = update_pixels_uri(registry, group, year, run_id)
-            store = zarr.open_group(holes, mode="r", storage_options=_options(holes, region))
-            masks = dict(store.arrays())  # read one tile's mask at a time: each is 4 MiB
-        yield _Run(run_id, node, table.to_pylist(), dict(table.schema.metadata or {}), masks)
+            raise ValueError(f"{group}/{year}/{run_id} is a holes update, which this patch does not handle")
+        yield _Run(run_id, node, table.to_pylist(), dict(table.schema.metadata or {}))
 
 
 def _window(tile: str, shape: tuple[int, ...], shard_px: int) -> tuple[slice, slice]:
@@ -145,12 +143,12 @@ def _window(tile: str, shape: tuple[int, ...], shard_px: int) -> tuple[slice, sl
     return slice(row * shard_px, row * shard_px + shape[0]), slice(col * shard_px, col * shard_px + shape[1])
 
 
-def _patched(plane: np.ndarray, index: np.ndarray, mask: np.ndarray | None, where: str) -> np.ndarray:
-    """``plane`` with minus ``index`` wherever it is 0 and the index is above 0, inside ``mask``."""
+def _patched(plane: np.ndarray, index: np.ndarray, where: str) -> np.ndarray:
+    """``plane`` with minus ``index`` wherever it is 0 and the index is above 0."""
     named = index > 0
     if (clash := named & (plane != 0) & (np.abs(plane) != index)).any():
         raise CaptureMismatchError(f"{where}: {int(clash.sum())} pixel(s) where the capture names another granule")
-    target = named & (plane == 0) & (True if mask is None else mask)
+    target = named & (plane == 0)
     if (index[target] > np.iinfo(np.int16).max).any():  # minus it would wrap in the int16 plane
         raise CaptureMismatchError(f"{where}: a captured index above {np.iinfo(np.int16).max}")
     return np.where(target, -index.astype(np.int16), plane)
@@ -229,9 +227,8 @@ def patch_cell(
                 new = np.asarray(cast(zarr.Array, old_group[sensor])[(slice(None), *window)])
             else:
                 new = block.copy()
-                mask = np.asarray(run.masks[tile][:]) if tile in run.masks else None
                 for slot, index in slots.items():
-                    new[slot] = _patched(block[slot], index, mask, f"{run.run_id} {tile} {sensor} {slot}")
+                    new[slot] = _patched(block[slot], index, f"{run.run_id} {tile} {sensor} {slot}")
             for slot in sorted(slots):
                 if n := int(np.count_nonzero(new[slot] != block[slot])):
                     changed[(run.run_id, tile, sensor, slot)] = n

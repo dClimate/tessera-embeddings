@@ -24,7 +24,6 @@ from tessera_embeddings.storage.provenance import (
     pixel_sources_uri,
     shard_dates_schema,
     shard_dates_uri,
-    update_pixels_uri,
     write_table,
 )
 from tessera_embeddings.storage.zarr_store import open_or_create_repo
@@ -86,19 +85,13 @@ def _publish(repo: Any, registry: str, run: str, mode: str = "fill") -> None:
 
 @pytest.fixture
 def cell(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Any, str]:
-    """A published zone-year; ``holes`` (indirect param) makes the run a holes update embedding rows 0-2."""
+    """A published zone-year; ``holes`` (indirect param) makes the run a holes update."""
     holes = getattr(request, "param", False)
     registry = str(tmp_path / "registry")
     config = icechunk.RepositoryConfig(inline_chunk_threshold_bytes=0)  # chunks as objects, as in production
     icechunk.Repository.create(icechunk.local_filesystem_storage(pixel_sources_uri(registry)), config)
     repo, _ = open_or_create_repo(pixel_sources_uri(registry))
     _publish(repo, registry, RUN, "holes" if holes else "fill")
-    if holes:
-        mask = np.zeros((PX, PX), dtype=bool)
-        mask[:3] = True
-        zarr.open_group(update_pixels_uri(registry, GROUP, YEAR, RUN), mode="w").create_array(
-            "chunk_0_0", shape=mask.shape, dtype=bool
-        )[:] = mask
     return repo, registry
 
 
@@ -178,11 +171,10 @@ def test_skips_a_run_that_read_another_snapshot(script: Any, cell: tuple[Any, st
 
 
 @pytest.mark.parametrize("cell", [True], indirect=True)
-def test_holes_run_changes_only_its_embedded_pixels(script: Any, cell: tuple[Any, str]) -> None:
-    _patch(script, cell, apply=True)
-    expected = _expected()
-    expected[:2, 3, :PX] = _before()[:2, 3, :PX]
-    np.testing.assert_array_equal(_plane(cell[0]), expected)
+def test_refuses_a_holes_run(script: Any, cell: tuple[Any, str]) -> None:
+    with pytest.raises(ValueError, match="holes update"):
+        _patch(script, cell, apply=True)
+    np.testing.assert_array_equal(_plane(cell[0]), _before())
 
 
 def test_rollback_restores_the_tagged_values(script: Any, cell: tuple[Any, str]) -> None:
@@ -200,16 +192,15 @@ def test_rollback_leaves_a_run_published_after_the_tag(script: Any, cell: tuple[
     np.testing.assert_array_equal(_plane(cell[0], "fill-2"), _before())
 
 
-def _write_capture(root: Path, script: Any, parts: int = 1) -> np.ndarray:
+def _write_capture(root: Path, script: Any, parts: tuple[str, ...] = ("part_0of2", "part_1of2")) -> np.ndarray:
     """One ascending orbit captured as ``capture.py`` writes it: a 2020 and a 2021 slot of ``chunk_0_0``."""
     base = root / ZONE / str(YEAR) / "ascending"
     base.mkdir(parents=True)
     days = ["2020-01-01", "2021-01-01"]
     meta = {"snapshot": SNAP, "tile_px": 2048, "shards_with_index": 1, "slot_day": days}
     (base / "meta.json").write_text(json.dumps(meta))
-    (base / "part_0of2.json").write_text("{}")
-    if parts == 2:
-        (base / "part_1of2.json").write_text("{}")
+    for part in parts:
+        (base / f"{part}.json").write_text("{}")
     index = np.arange(PX * PX, dtype=np.uint16).reshape(PX, PX)
     blob = np.frombuffer(script._CODEC.encode(index), np.uint8)
     np.savez(
@@ -223,17 +214,20 @@ def _write_capture(root: Path, script: Any, parts: int = 1) -> np.ndarray:
     return index
 
 
-def test_read_capture_keeps_the_years_slots_and_refuses_an_incomplete_orbit(script: Any, tmp_path: Path) -> None:
-    index = _write_capture(tmp_path / "complete", script, parts=2)
+@pytest.mark.parametrize("parts", [("part_0of2",), ("part_0of2", "part_2of2")], ids=["missing", "gap"])
+def test_read_capture_keeps_the_years_slots_and_refuses_an_incomplete_orbit(
+    script: Any, tmp_path: Path, parts: tuple[str, ...]
+) -> None:
+    index = _write_capture(tmp_path / "complete", script)
     capture = script.read_capture(str(tmp_path / "complete"), ZONE, YEAR)
     assert capture.snapshots == {"s1_asc": SNAP}
     assert list(capture.indices[("chunk_0_0", "s1_asc")]) == [0]
     np.testing.assert_array_equal(capture.indices[("chunk_0_0", "s1_asc")][0](), index)
-    _write_capture(tmp_path / "partial", script, parts=1)
+    _write_capture(tmp_path / "partial", script, parts)
     with pytest.raises(script.CaptureIncompleteError):
         script.read_capture(str(tmp_path / "partial"), ZONE, YEAR)
 
 
 def test_refuses_an_index_the_int16_plane_cannot_negate(script: Any) -> None:
     with pytest.raises(script.CaptureMismatchError, match="above 32767"):
-        script._patched(np.zeros((1, 1), np.int16), np.full((1, 1), 32769, np.uint16), None, "t")
+        script._patched(np.zeros((1, 1), np.int16), np.full((1, 1), 32769, np.uint16), "t")

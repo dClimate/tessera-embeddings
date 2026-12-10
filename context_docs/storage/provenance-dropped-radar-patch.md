@@ -41,8 +41,9 @@ rewritten only if all of the following hold:
 1. it is currently 0;
 2. the captured `source_index` at that pixel is above 0;
 3. the run staged a record for that tile and orbit, meaning its `shard_dates` table has rows for
-   them;
-4. for a holes update, the pixel is inside the run's `update_pixels` mask.
+   them.
+
+It refuses a holes update: the runs it is for are v2 campaign fills.
 
 The new value is minus the captured index. Nothing else changes: positive and negative values, 0s
 where the capture names no granule, other sensors, other tiles, and other zone-years all stay as
@@ -148,8 +149,7 @@ A radar plane shard holds every slot of the year for one 2048 × 2048 tile: 0.07
 for each orbit ([provenance-dev-verification.md](provenance-dev-verification.md)). Decompressed,
 it is about 8 MiB per slot, so 0.5–1 GiB for a year of 60–120 slots. One tile is in memory at a
 time: the capture is held compressed and each tile's index arrays are decoded only when the
-script reaches that tile, and a holes run's 4 MiB `update_pixels` mask is read for one tile at a
-time too, so a host with 8 GiB is enough.
+script reaches that tile, so a host with 8 GiB is enough.
 
 Time scales with the number of captured tile-orbits, which only the capture's manifest will show.
 A tile-orbit costs one object read, decoding, re-encoding and one write. In the dev rehearsal, a
