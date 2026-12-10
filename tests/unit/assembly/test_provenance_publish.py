@@ -579,11 +579,15 @@ def test_a_pixel_is_read_from_the_run_that_claims_it(updated, row: int, col: int
     assert sorted(rows) == sorted(expected)
 
 
-@pytest.mark.parametrize("complete", [True, False], ids=["embedded-nothing", "record-pending"])
-def test_a_holes_update_without_masks_claims_nothing_once_complete_and_is_pending_before(updated, complete) -> None:
-    """The masks are published after the planes, so their absence means nothing until the record's last table exists."""
+@pytest.mark.parametrize(
+    ("missing", "complete"),
+    [("", True), ("", False), ("chunk_0_1", False)],
+    ids=["embedded-nothing", "no-masks-yet", "this-shards-mask-not-yet"],
+)
+def test_a_holes_updates_masks_are_trusted_only_once_its_record_is_complete(updated, missing, complete) -> None:
+    """The masks are published after the planes, shard by shard; the record's last table says they are all there."""
     registry, _ = updated
-    shutil.rmtree(update_pixels_uri(registry, ZONE, YEAR, UPDATE))
+    shutil.rmtree(Path(update_pixels_uri(registry, ZONE, YEAR, UPDATE)) / missing)
     if not complete:
         Path(shard_dates_uri(registry, ZONE, YEAR, UPDATE)).unlink()
     where = PixelLocation(ZONE, "chunk_0_1", 0, 0)
