@@ -970,3 +970,31 @@ class TestWedgedDrainEndsTheProcess:
         finally:
             hold.set()
         assert exited == [mod.WEDGED_DRAIN_EXIT_STATUS], "the hung delete kept the process alive"
+
+
+def test_publications_the_fill_makes_itself_run_one_at_a_time_and_never_hold_a_delete(wired, monkeypatch):
+    """Each takes most of the task's cores for hours; a staging delete must not wait one out."""
+    order: list[str] = []
+    release = threading.Event()
+
+    def publication(name):
+        return lambda: (order.append(f"{name} start"), release.wait(5), order.append(f"{name} end"))
+
+    def assemble(handoff, **kwargs):
+        kwargs["defer_provenance"](publication("a"))
+        kwargs["defer_provenance"](publication("b"))
+        kwargs["defer_cleanup"](lambda: order.append("delete")).result(timeout=5)
+        release.set()
+        return {}
+
+    def sequential(**kwargs):
+        kwargs["assemble"](
+            SimpleNamespace(zone="33N", year=2025), SimpleNamespace(staging_base="s3://o", input_coverage=None)
+        )
+        return {"cells": 1, "succeeded": 1, "failed": 0}
+
+    monkeypatch.setattr(mod, "assemble_zone_year", assemble)
+    monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
+    _run(zones=["33N"])  # returns once both pools are joined
+    assert [step for step in order if step != "delete"] == ["a start", "a end", "b start", "b end"]
+    assert order.index("delete") < order.index("a end")

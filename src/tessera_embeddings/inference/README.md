@@ -933,8 +933,10 @@ and tags. The dispatch carries the idempotency key `provenance-<staging_base>/<r
 assembly or a re-dispatched fill gets the existing flow run back, and one record is never published
 by two runs at once. A failed dispatch call is made once more; if that fails too, a flow run already
 carrying the key counts as dispatched. Without a deployment (a library caller, `fill-zone-year`, a
-dev run), or when the dispatch raises with no such run, the fill publishes the record itself after its commit, on `provenance_copy_workers`
-processes. Either way a committed run can be without its record for a while, and what the record is
+dev run), or when the dispatch raises with no such run, the fill publishes the record itself after
+its commit, on `provenance_copy_workers` processes. The chained fill runs those publications on a
+one-worker pool of their own, so two never share the task's cores and none holds up a delete on the
+housekeeping pool. Either way a committed run can be without its record for a while, and what the record is
 copied from has to outlive the cell:
 
 - **The pending marker.** Before the dispatch and the write, the run writes
@@ -953,7 +955,8 @@ copied from has to outlive the cell:
   (`publish_marked_run`); the fill commits, then looks for the record. Whichever ends second
   therefore sees both and settles the run; the one that ends first leaves it. When they end
   together both may see both, and the second to settle finds the marker gone and stops there. The
-  fill settles on its housekeeping pool, never on the trailing-assembly thread.
+  fill settles on its housekeeping pool, or publishes on its publication pool, never on the
+  trailing-assembly thread.
 
 What can go wrong, and what is left behind:
 

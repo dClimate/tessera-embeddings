@@ -823,16 +823,17 @@ def _provenance_beside_the_write(
     *,
     dispatch: DispatchProvenance | None,
     settle: Callable[[Callable[[], object]], object],
+    publish: Callable[[Callable[[], object]], object],
     copy_workers: int | None = None,
 ) -> Generator[bool]:
     """Start the marked run's provenance on its own flow run, then let the block write, commit and tag.
 
     Yields whether a record is owed: ``False`` when ``marker`` is ``None``. After a clean block the
     commit has landed, and the fill settles the run (:func:`_settle_run`, which publishes a missing
-    record first) through ``settle`` when nothing was dispatched, the dispatch raised, or the record
-    already exists. Otherwise the provenance run settles it when it ends (:func:`publish_marked_run`):
-    each side writes before it looks for the other's write, so whichever ends second sees both. A
-    failed block settles nothing.
+    record first) when nothing was dispatched or the dispatch raised, through ``publish``, or when the
+    record already exists, through ``settle``. Otherwise the provenance run settles it when it ends
+    (:func:`publish_marked_run`): each side writes before it looks for the other's write, so
+    whichever ends second sees both. A failed block settles nothing.
     """
     if marker is None:
         yield False
@@ -858,7 +859,7 @@ def _provenance_beside_the_write(
             *(cell.zone, cell.year, cell.run_id),
         )
         return
-    settle(lambda: _settle_run(cell, marker, log, copy_workers=copy_workers))
+    (settle if dispatched else publish)(lambda: _settle_run(cell, marker, log, copy_workers=copy_workers))
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -1624,6 +1625,9 @@ def assemble_zone_year(
     # cell in production. A caller with a pool passes its `submit` here and gets its assembly
     # thread back the moment the cell has landed.
     defer_cleanup: Callable[[Callable[[], object]], object] | None = None,
+    # How to run a record this fill publishes itself; None takes `defer_cleanup`'s route. A caller
+    # passes a one-worker pool's `submit`, so publications never overlap or hold up its deletes.
+    defer_provenance: Callable[[Callable[[], object]], object] | None = None,
     get_credentials: Callable[[], icechunk.S3StaticCredentials] | None = None,
     s3_region: str | None = None,
     fault: ArmedFault | None = None,
@@ -1669,7 +1673,13 @@ def assemble_zone_year(
             cell, embedded, refused, snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
         )
         return _provenance_beside_the_write(
-            cell, marker, log, dispatch=dispatch_provenance, settle=_run_later, copy_workers=provenance_copy_workers
+            cell,
+            marker,
+            log,
+            dispatch=dispatch_provenance,
+            settle=_run_later,
+            publish=defer_provenance or _run_later,
+            copy_workers=provenance_copy_workers,
         )
 
     summary, live, results = handoff.summary, handoff.live, handoff.results

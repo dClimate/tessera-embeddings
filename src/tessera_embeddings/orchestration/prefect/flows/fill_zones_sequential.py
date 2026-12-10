@@ -1510,6 +1510,9 @@ def fill_zones_sequential_flow(
     #: cell are multi-terabyte and neither may hold the single assembly thread — that cost 91-117
     #: minutes of idle assembly slot per cluster on 2026-08-31.
     housekeeping = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cell-housekeeping")
+    #: A record this fill publishes itself (no provenance deployment, or its dispatch failed): one at
+    #: a time, as each takes most of the task's cores for hours, and never ahead of a delete.
+    publications = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cell-provenance")
 
     def _assemble(handoff: ZoneFillHandoff, prep: PreparedCell) -> dict[str, Any]:
         # The validation dispatch rides HERE, on the trailing assembly thread, immediately after
@@ -1544,6 +1547,7 @@ def fill_zones_sequential_flow(
                 # next cell's assembly could not start even with its tiles fully staged.
                 # Executor.submit takes *args, which ty does not match to a one-argument callable.
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
+                defer_provenance=publications.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
                 provenance_copy_workers=provenance_copy_workers,
                 dispatch_provenance=provenance_dispatcher(provenance_deployment, s3_region)
@@ -1683,6 +1687,7 @@ def fill_zones_sequential_flow(
             inputs.shutdown()
         if wedged is None:
             housekeeping.shutdown(wait=True)
+            publications.shutdown(wait=True)
         else:
             # ON THE WEDGED PATH THERE IS NO JOIN. This join has THREE unbounded legs — the
             # `s5cmd` subprocess, the `fsspec` recursive `rm` it falls back to, and the
@@ -1692,6 +1697,7 @@ def fill_zones_sequential_flow(
             # cluster the campaign driver may read as quiescent and dispatch a second writer
             # onto, which is the outcome the exit exists to prevent. Dying wins.
             housekeeping.shutdown(wait=False, cancel_futures=True)
+            publications.shutdown(wait=False, cancel_futures=True)
         # The context manager has already torn the cluster down (or the hook will, on
         # cancellation) — clear the hook state even when the runner raises (its partial-failure
         # RuntimeError is a NORMAL exit path).
