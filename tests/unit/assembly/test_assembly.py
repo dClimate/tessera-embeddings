@@ -14,6 +14,7 @@ import itertools
 import json
 import logging
 import multiprocessing
+import threading
 from importlib.metadata import version as _dist_version
 from pathlib import Path
 from unittest.mock import patch
@@ -1446,9 +1447,44 @@ class TestScanExistingStagedChunks:
 
         with pytest.raises(RuntimeError, match="2 invalid staged chunk") as exc_info:
             writer.scan_existing_staged_chunks("run1", self.CHUNKS)
-        # Both chunk labels mentioned in the error
-        assert self.CHUNKS[0].label in str(exc_info.value)
-        assert self.CHUNKS[1].label in str(exc_info.value)
+        # Both chunk labels mentioned in the error, in label order however the checks interleave
+        msg = str(exc_info.value)
+        assert 0 <= msg.index(self.CHUNKS[0].label) < msg.index(self.CHUNKS[1].label)
+
+    def test_tiles_are_validated_concurrently(self, writer, monkeypatch):
+        """Every tile's check is in flight at once: a serial scan would break the barrier."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        barrier = threading.Barrier(len(self.CHUNKS), timeout=5)
+
+        def valid_once_all_arrive(*_):
+            barrier.wait()
+
+        monkeypatch.setattr(writer, "_validate_staged_chunk", valid_once_all_arrive)
+        assert writer.scan_existing_staged_chunks("run1", self.CHUNKS) == {c.label for c in self.CHUNKS}
+
+    def test_each_verdict_stays_with_its_own_tile(self, writer):
+        """One unfinished tile among finished ones: it alone is excluded, whichever check returns first."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        del zarr.open_group(writer._staging_path("run1", self.CHUNKS[0]), mode="a").attrs["staged_complete"]
+        assert writer.scan_existing_staged_chunks("run1", self.CHUNKS) == {c.label for c in self.CHUNKS[1:]}
+
+    def test_a_read_error_fails_the_scan(self, writer, monkeypatch):
+        """A tile that cannot be read is neither reused nor re-inferred: the error reaches the caller."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        unreadable = writer._staging_path("run1", self.CHUNKS[1])
+        opener = _assembly_mod._open_staged_tile
+
+        def refuse_one(path, **kwargs):
+            if path == unreadable:
+                raise PermissionError(path)
+            return opener(path, **kwargs)
+
+        monkeypatch.setattr(_assembly_mod, "_open_staged_tile", refuse_one)
+        with pytest.raises(PermissionError):
+            writer.scan_existing_staged_chunks("run1", self.CHUNKS)
 
 
 class TestVerifyStagedCompleteness:

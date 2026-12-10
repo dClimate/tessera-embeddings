@@ -856,6 +856,11 @@ disagree:
 | **interrupted** | one of the pair only | a crash caught it part-way | re-infer (`mode="w"` overwrites; no cleanup needed) |
 | **skipped** | `.skipped` | no valid pixels at all | skip, and report it as a skip rather than a success |
 
+The resume scan checks complete tiles concurrently, a fixed number at a time, and reports
+them in label order, so its verdicts, warnings and error listing are those of a one-at-a-time
+check. A complete tile that is structurally wrong (a missing array, the wrong shape or dtype)
+raises, naming every such path, before any of the zone-year's tiles are queued for inference.
+
 Interrupted tiles are excluded from the resume set rather than raising. The `run_id` is
 derived from the inputs, so a raise would re-fire on the same artefact on every retry and
 wedge the cell until someone deleted it by hand. `verify_staged_completeness` *does* raise
