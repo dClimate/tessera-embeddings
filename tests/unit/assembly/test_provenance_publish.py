@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import shutil
+import threading
 from pathlib import Path
 
 import dask.array as da
@@ -25,6 +27,7 @@ import xarray as xr
 import zarr
 from affine import Affine
 from odc.geo.geobox import GeoBox
+from tenacity import wait_none
 
 from tessera_embeddings.config.inference import ZoneLayout
 from tessera_embeddings.config.ingest import PROVENANCE_VERSION, SOURCE_INDEX_VAR
@@ -32,7 +35,12 @@ from tessera_embeddings.inference import provenance_publish
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.chunk_spec import ChunkSpec
 from tessera_embeddings.inference.provenance import PROVENANCE_ATTR, SNAPSHOTS_ATTR, SourcePlanes, read_source_pieces
-from tessera_embeddings.inference.provenance_publish import ProvenanceCheckError, ProvenanceRun, publish_provenance
+from tessera_embeddings.inference.provenance_publish import (
+    ProvenanceCheckError,
+    ProvenanceRun,
+    provenance_published,
+    publish_provenance,
+)
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.provenance import (
     granules_uri,
@@ -197,8 +205,10 @@ def _stage(
     return embedded, [refused.label]
 
 
-def _publish(tmp_path: Path, pins: dict[str, str], embedded: list[str], refused: list[str], **run) -> dict | None:
-    """Publish one run's record; ``run`` overrides the fill's ``run_id`` or ``mode``."""
+def _publish(
+    tmp_path: Path, pins: dict[str, str], embedded: list[str], refused: list[str], publish: dict | None = None, **run
+) -> dict | None:
+    """Publish one run's record; ``run`` overrides the fill's ``run_id`` or ``mode``, ``publish`` the call's options."""
     run = {"run_id": RUN, "mode": "fill"} | run
     return publish_provenance(
         ProvenanceRun(
@@ -212,7 +222,8 @@ def _publish(tmp_path: Path, pins: dict[str, str], embedded: list[str], refused:
             grid_shape=(SIZE, SIZE),
             shard_px=SHARD,
             **run,
-        )
+        ),
+        **(publish or {}),
     )
 
 
@@ -310,6 +321,90 @@ def test_every_file_written_after_the_shard_copy_asks_for_credentials_again(tmp_
     assert "credentials" in events[len(events) - events[::-1].index("copy") :], "shard_dates reused an old token"
 
 
+def _flaky_copy(monkeypatch, fails: int) -> list[str]:
+    """Make ``_copy_shard`` fail its first ``fails`` calls per shard, with no wait between attempts."""
+    copies: list[str] = []
+    real_copy, real_retrying = provenance_publish._copy_shard, provenance_publish.store_write_retrying
+    monkeypatch.setattr(
+        provenance_publish, "store_write_retrying", lambda log: real_retrying(log).copy(wait=wait_none())
+    )
+
+    def flaky(copy, label, *staged):
+        copies.append(label)
+        if label == "chunk_0_0" and copies.count(label) <= fails:
+            raise OSError("a transient read failure")
+        return real_copy(copy, label, *staged)
+
+    monkeypatch.setattr(provenance_publish, "_copy_shard", flaky)
+    return copies
+
+
+def test_a_transient_failure_is_retried_for_its_shard_alone(published, monkeypatch) -> None:
+    tmp_path, pins, _ = published
+    before, copies = _shard_dates(tmp_path), _flaky_copy(monkeypatch, fails=1)
+    _publish(tmp_path, pins, ["chunk_0_0", "chunk_0_1", "chunk_1_0"], ["chunk_1_1"], publish={"copy_workers": 2})
+    assert sorted(copies) == ["chunk_0_0", "chunk_0_0", "chunk_0_1", "chunk_1_0", "chunk_1_1"]
+    assert _shard_dates(tmp_path).equals(before)
+
+
+def test_a_shard_that_fails_every_attempt_fails_the_publication_without_retrying_it(tmp_path, monkeypatch) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    embedded, refused = _stage(tmp_path / "staging", pins)
+    copies, publications = _flaky_copy(monkeypatch, fails=99), []
+    with pytest.raises(provenance_publish.ProvenanceCopyFailedError, match="chunk_0_0"):
+        for attempt in provenance_publish.provenance_retrying(provenance_publish.logger):
+            with attempt:
+                publications.append(1)
+                _publish(tmp_path, pins, embedded, refused, publish={"copy_workers": 1})
+    assert len(publications) == 1, "a shard's spent retries were retried again"
+    assert copies.count("chunk_0_0") > 1, "the shard was not retried on its own"
+
+
+@pytest.mark.parametrize(("asked", "width"), [(2, 2), (0, 1)], ids=["as-asked", "zero"])
+def test_provenance_runs_on_as_many_processes_as_asked_within_one_per_shard(
+    tmp_path, monkeypatch, asked, width
+) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    widths, real = [], provenance_publish.run_forked
+    monkeypatch.setattr(
+        provenance_publish, "run_forked", lambda s, f, p, **k: widths.append(len(p)) or real(s, f, p, **k)
+    )
+    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": asked})
+    assert widths == [width]
+
+
+def test_the_forked_copy_asks_icechunk_to_cache_the_credential(tmp_path, monkeypatch) -> None:
+    """The session is pickled to spawned children, which otherwise call back on every S3 request (icechunk#2077)."""
+    requested, real_open = [], provenance_publish.open_or_create_repo
+    monkeypatch.setattr(
+        provenance_publish,
+        "open_or_create_repo",
+        lambda path, **k: requested.append(k.get("scatter_initial_credentials")) or real_open(path, **k),
+    )
+    pins = _mosaics(tmp_path / "mosaics")
+    _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins))
+    assert requested == [True]
+
+
+def test_provenance_states_its_size_as_it_starts_naming_its_fill_zone_and_run(tmp_path: Path, caplog) -> None:
+    """By the fill zone, not the group two halves share: provenance logs after its fill has moved to another cell."""
+    pins = _mosaics(tmp_path / "mosaics")
+    with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
+        _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1}, fill_zone="utm01n")
+    assert f"Publishing provenance utm01n/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in caplog.messages
+
+
+def test_a_stopped_copy_copies_nothing_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:
+    pins = _mosaics(tmp_path / "mosaics")
+    embedded, refused = _stage(tmp_path / "staging", pins)
+    stop, copies = threading.Event(), []
+    stop.set()
+    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: copies.append(a[1]) or [])
+    with pytest.raises(provenance_publish.ProvenanceCopyStoppedError):
+        _publish(tmp_path, pins, embedded, refused, publish={"stop": stop})
+    assert copies == []
+
+
 def test_publishing_again_rewrites_the_same_record(published) -> None:
     tmp_path, pins, _ = published
     before = _shard_dates(tmp_path)
@@ -376,6 +471,7 @@ def test_a_holes_update_publishes_the_pixels_it_embedded_and_planes_inside_them(
     rows = _shard_dates(tmp_path).to_pylist()
     assert rows and all(r["valid_px"] <= int(EMBEDDED_BY_UPDATE.sum()) for r in rows)
     assert {r["tile"] for r in rows} == set(embedded)
+    assert provenance_published(str(tmp_path / "registry"), ZONE, YEAR, RUN)
 
 
 def test_a_holes_mask_that_is_not_what_the_update_embedded_fails_the_publication(tmp_path: Path) -> None:
@@ -385,6 +481,8 @@ def test_a_holes_mask_that_is_not_what_the_update_embedded_fails_the_publication
     group.attrs["coverage"] = {"embedded_px": int(EMBEDDED_BY_UPDATE.sum()) + 1}
     with pytest.raises(ProvenanceCheckError, match="in its mask"):
         _publish(tmp_path, pins, embedded, refused)
+    # The table that says a record exists is its last write, so a publication that failed left none.
+    assert not provenance_published(str(tmp_path / "registry"), ZONE, YEAR, RUN)
 
 
 @pytest.fixture
@@ -462,6 +560,25 @@ def test_a_pixel_is_read_from_the_run_that_claims_it(updated, row: int, col: int
     assert set(got["run_id"]) == {run}
     rows = [(r["sensor"], str(r["solar_day"]), r["valid"], r["granule_id"]) for r in got.iter_rows(named=True)]
     assert sorted(rows) == sorted(expected)
+
+
+@pytest.mark.parametrize(
+    ("missing", "complete"),
+    [("", True), ("", False), ("chunk_0_1", False)],
+    ids=["embedded-nothing", "no-masks-yet", "this-shards-mask-not-yet"],
+)
+def test_a_holes_updates_masks_are_trusted_only_once_its_record_is_complete(updated, missing, complete) -> None:
+    """The masks are published after the planes, shard by shard; the record's last table says they are all there."""
+    registry, _ = updated
+    shutil.rmtree(Path(update_pixels_uri(registry, ZONE, YEAR, UPDATE)) / missing)
+    if not complete:
+        Path(shard_dates_uri(registry, ZONE, YEAR, UPDATE)).unlink()
+    where = PixelLocation(ZONE, "chunk_0_1", 0, 0)
+    if complete:
+        assert set(ProvenanceRecord(registry).pixel_granules_at(where, YEAR)["run_id"]) == {RUN}
+    else:
+        with pytest.raises(LookupError, match=f"run {UPDATE}'s provenance record is pending"):
+            ProvenanceRecord(registry).pixel_granules_at(where, YEAR)
 
 
 def test_a_rejected_observation_names_its_granule_and_says_so(tmp_path: Path) -> None:

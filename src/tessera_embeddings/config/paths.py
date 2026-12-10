@@ -190,6 +190,12 @@ class BucketPaths(BaseModel):
         """
         return posixpath.join(self.inputs, "updates", check_update_name(name))
 
+    def staging_root(self, store_path: str, update: str | None = None) -> str:
+        """Return the root fills into ``store_path`` stage under: the campaign's, or a targeted update's own."""
+        if update is None:
+            return posixpath.join(self.outputs, "staging")
+        return self.update_staging(update, store_path)
+
     def update_staging(self, name: str, store_path: str) -> str:
         """Return the staging root for a targeted update's inference into one store.
 

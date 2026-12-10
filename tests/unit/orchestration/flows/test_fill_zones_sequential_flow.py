@@ -318,6 +318,29 @@ class TestPerCellValidation:
         assert (call["zone"], call["year"]) == ("33N", 2025)
         assert call["target"].paths == _PATHS
 
+    def test_the_fill_joins_the_provenance_threads_its_assemblies_hand_it(self, wired, monkeypatch):
+        """Provenance outlasts its assembly, at the campaign's width; the fill waits for it before returning."""
+        seen: dict = {}
+
+        def assemble(handoff, *, defer_provenance, **kwargs):
+            seen.update(kwargs)
+            thread = threading.Thread(target=lambda: threading.Event().wait(0.2) or seen.update(published=True))
+            thread.start()
+            defer_provenance((thread, threading.Event()))
+            return {"zone": handoff.zone}
+
+        def sequential(**kwargs):
+            prepared = SimpleNamespace(staging_base="s3://out/staging", input_coverage=None)
+            kwargs["assemble"](SimpleNamespace(zone="33N", year=2025), prepared)
+            return {"cells": 1, "succeeded": 1, "failed": 0}
+
+        monkeypatch.setattr(mod, "assemble_zone_year", assemble)
+        monkeypatch.setattr(mod, "fill_zones_sequential", sequential)
+        _run(zones=["33N"], provenance_copy_workers=24)
+        assert seen.get("published"), "the fill returned with its provenance still running"
+        # Provenance deletes the cell's mosaics itself, since the adapter's delete skips a cell with a marker.
+        assert (seen["provenance_copy_workers"], seen["cleanup_mosaics"]) == (24, True)
+
     def test_the_cell_is_identified_by_the_handoff_not_the_summary(self, wired, monkeypatch):
         """A summary missing its coordinates must not raise inside the assembly thread."""
         handoff = self._landed(monkeypatch, {"tag": "zone-33N-2025"})

@@ -92,7 +92,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 from tessera_embeddings.config.fault_injection import ArmedFault
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.inference.scheduling import WorkItem, ZoneContext
-from tessera_embeddings.orchestration.runners.zone_fill import ZoneFillHandoff, ZonePlan, complete_zone_inference
+from tessera_embeddings.orchestration.runners.zone_fill import (
+    PROVENANCE_STOP_GRACE_S,
+    ZoneFillHandoff,
+    ZonePlan,
+    complete_zone_inference,
+)
 
 if TYPE_CHECKING:
     from tessera_embeddings.config.inference import InferenceConfig
@@ -297,10 +302,14 @@ class _ZoneTally:
 _FEEDER_WAIT_S = 5.0
 
 #: The most wall-clock ONE trailing assembly may take before the backlog drain gives up on it.
-#: One-sided: the longest healthy global assembly measured is ~3.5 h, and the fork watchdog
-#: already fails a stalled WRITE in thirty minutes, so only a hang it cannot unwind reaches this.
-#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``.
-TRAILING_ASSEMBLY_CEILING_S = 6 * 3600.0
+#: One-sided: the fork watchdog already fails a stalled WRITE in thirty minutes, so only a hang it
+#: cannot unwind reaches this. A healthy cell that reaches it is abandoned and re-dispatched, so it
+#: must sit above a dense cell's whole assembly, which shares its host with the cell's provenance,
+#: or that cell would be re-dispatched forever. Also the longest a fill waits for one cell's
+#: provenance before it returns (:func:`join_provenance`).
+#: ``context_docs/assembly/assembly-wedges-during-fork-phase-2026-09-04.md``,
+#: ``context_docs/storage/provenance-at-zone-scale.md``.
+TRAILING_ASSEMBLY_CEILING_S = 12 * 3600.0
 
 
 class TrailingAssemblyWedgedError(RuntimeError):
@@ -387,6 +396,35 @@ def drain_trailing_assemblies(
             _diagnose_wedge_off_thread(log, ceiling_s, n)
             raise TrailingAssemblyWedgedError(n)
         pending = [f for f in pending if not f.done()]
+
+
+def join_provenance(
+    threads: Iterable[tuple[threading.Thread, threading.Event]],
+    *,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+) -> None:
+    """Wait for a fill's provenance threads before it returns, for at most :data:`TRAILING_ASSEMBLY_CEILING_S` in all.
+
+    ``threads`` pairs each with the event that stops its provenance. One still running at the
+    ceiling is stopped with every one behind it, and each is given :data:`PROVENANCE_STOP_GRACE_S`
+    to end, so no worker processes run on after the fill returns. Their runs keep their markers,
+    staging and mosaics until the ``sweep-pending-provenance`` flow runs them again.
+    """
+    waiting, deadline = list(threads), time.monotonic() + TRAILING_ASSEMBLY_CEILING_S
+    for n, (thread, _stop) in enumerate(waiting):
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            log.error(
+                "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill stops it and any behind "
+                "it; their runs keep their markers until the sweep-pending-provenance flow runs them.",
+                thread.name,
+                TRAILING_ASSEMBLY_CEILING_S / 3600.0,
+            )
+            for _thread, stop in waiting[n:]:
+                stop.set()
+            for late, _stop in waiting[n:]:
+                late.join(PROVENANCE_STOP_GRACE_S)
+            return
 
 
 def fill_zones_sequential(
@@ -716,7 +754,11 @@ def fill_zones_sequential(
         failures itself. A zone that fails to ASSEMBLE keeps its mosaic: the retry re-derives
         its fingerprinted run_id from the mosaic's ingest marker and resumes its staged tiles.
         """
+        nonlocal assembly_pending
         cell, prep = tally.cell, tally.prep
+        with lock:
+            waiting = assembly_pending - 1
+        log.info("Trailing assembly of %s-%d starting: %d cell(s) waiting behind it", cell.zone, cell.year, waiting)
         try:
             handoff = complete_zone_inference(tally.plan, results=tally.results)
             _record_outcome(assemble(handoff, prep))
@@ -737,7 +779,6 @@ def fill_zones_sequential(
                 mosaic_cleaner.submit(_delete_mosaic, cell)
         finally:
             with lock:
-                nonlocal assembly_pending
                 assembly_pending -= 1
 
     def _delete_mosaic(cell: SequentialCell) -> None:
@@ -802,6 +843,13 @@ def fill_zones_sequential(
         with lock:
             assembly_pending += 1
             assembly_futures.append(finalizer.submit(_finalize, tally))
+            # Under the lock, so it precedes the finalizer's own "starting" line for this cell.
+            log.info(
+                "Cell %s-%d queued for trailing assembly: %d cell(s) pending",
+                tally.cell.zone,
+                tally.cell.year,
+                assembly_pending,
+            )
 
     def _settle(cell: SequentialCell, *, requeue: tuple[SequentialCell, int] | None = None) -> None:
         """One taken cell's inference outcome is decided — landed, failed, or re-queued. The ONLY

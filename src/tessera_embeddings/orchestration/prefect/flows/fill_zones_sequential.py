@@ -92,11 +92,13 @@ from tessera_embeddings.orchestration.runners.sequential_fill import (
     SequentialCell,
     TrailingAssemblyWedgedError,
     fill_zones_sequential,
+    join_provenance,
 )
 from tessera_embeddings.orchestration.runners.zone_fill import (
     ZonePlan,
     assemble_zone_year,
     assert_calendar_year_window,
+    delete_mosaics_unless_pending,
     fill_zone_year,
     plan_zone_inference,
     zone_live_tile_count,
@@ -104,7 +106,6 @@ from tessera_embeddings.orchestration.runners.zone_fill import (
     zone_year_on_axis,
 )
 from tessera_embeddings.storage.global_store import open_global_repo, store_model_version
-from tessera_embeddings.storage.object_store import delete_prefix
 from tessera_embeddings.storage.update import (
     applied_optical_min_obs,
     check_no_tightening,
@@ -163,6 +164,7 @@ class _DeploymentCellInputs:
         deployment: str,
         params_for: Callable[[str, int], dict[str, Any]],
         inputs_bucket: str,
+        staging_root: str,
         cleanup_mosaics: bool,
         width: Callable[[], int],
         log: logging.Logger | logging.LoggerAdapter[logging.Logger],
@@ -172,6 +174,7 @@ class _DeploymentCellInputs:
         self._deployment = deployment
         self._params_for = params_for
         self._inputs_bucket = inputs_bucket
+        self._staging_root = staging_root
         self._cleanup_mosaics = cleanup_mosaics
         self._log = log
         self._ingest_limit_name = ingest_limit_name
@@ -445,17 +448,21 @@ class _DeploymentCellInputs:
         failures accumulate every cluster's mosaic off-budget. The runner catches this and
         leaks the cell loudly rather than failing it — the cell has already landed — but only
         if the failure reaches it.
+
+        A cell with a run still owing its provenance record keeps its mosaics and returns cleanly
+        (``zone_fill._settle_run`` deletes them), so they can outlive the budget slot the runner
+        then frees; accepted, because provenance takes less time than a cell's inference.
         """
         if (zone, year) not in self._futures or not self._cleanup_mosaics:
             return
-        delete_prefix(
+        # Versioning is OFF on the campaign buckets, which is what makes the strict read-back
+        # trustworthy: on a versioned bucket it would report a clean prefix from delete markers
+        # alone and release the retention slot.
+        delete_mosaics_unless_pending(
             f"{self._inputs_bucket.rstrip('/')}/mosaics/{zone}/{year}",
+            f"{self._staging_root}/{zone}/{year}",
             log=self._log,
             strict=True,
-            # Versioning is OFF on the campaign buckets, which is what makes the strict
-            # read-back trustworthy: on a versioned bucket this combination would report a
-            # clean prefix from delete markers alone and release the retention slot.
-            all_versions=False,
         )
 
     def discard(self, zone: str, year: int) -> None:
@@ -715,6 +722,7 @@ def fill_zones_sequential_flow(
     s3_region: str | None = None,
     cleanup_staging: bool = True,
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
     allow_partial_window: bool = False,
     allow_s2_only: bool = False,
     allow_ingest_code_mismatch: bool = False,
@@ -791,6 +799,9 @@ def fill_zones_sequential_flow(
         n_assembly_workers: Override the assembly process-pool size for every cell in this run;
             ``None`` uses ``AssemblyConfig``'s sizing. Per cell, not per run — assemblies here
             run one at a time on the trailing thread, so each gets the whole pool.
+        provenance_copy_workers: Processes for each cell's provenance, which runs beside its
+            shard write without holding its commit (``zone_fill.assemble_zone_year``); ``None``
+            takes the publication's default.
         allow_partial_window: Relax each cell's temporal-coverage gate to "non-empty".
         allow_s2_only: Embed S2-valid pixels with ZERO S1 observations (sub-zone SAR coverage
             gaps) via the upstream v1.1 missing-S1 convention instead of skipping them.
@@ -999,9 +1010,7 @@ def fill_zones_sequential_flow(
     # Where this run's mosaics and staging live: the campaign's, or the update's own.
     update_root = paths.update_root(update) if update is not None else None
     mosaic_root = update_root or paths.inputs
-    staging_root = (
-        paths.update_staging(update, store_path) if update is not None else f"{paths.outputs.rstrip('/')}/staging"
-    )
+    staging_root = paths.staging_root(store_path, update)
     cell_years = sorted({y for _, y in cells})
     if time_window_end is not None and len(cell_years) > 1:
         raise ValueError(
@@ -1310,6 +1319,11 @@ def fill_zones_sequential_flow(
             else {}
         ),
     }
+    #: One thread per cell that lands owing its provenance record, each publishing it and then deleting
+    #: what provenance read. Joined before the fill returns.
+    provenance_threads: list[tuple[threading.Thread, threading.Event]] = []
+    # Only mosaics this fill ingests are its to delete.
+    delete_mosaics = ingest and cleanup_mosaics
     if not live:
         log.info("No live cells — no Ray cluster needed")
         return _finish({**summary, "sequential": None})
@@ -1332,6 +1346,7 @@ def fill_zones_sequential_flow(
             deployment=ingest_deployment,
             params_for=_ingest_params,
             inputs_bucket=mosaic_root,
+            staging_root=staging_root,
             cleanup_mosaics=cleanup_mosaics,
             # Also the width the flow PRIMES at: at one cell the opening window's siblings queue
             # behind the head cell, so "whichever mosaic lands first" is always the slowest.
@@ -1527,6 +1542,11 @@ def fill_zones_sequential_flow(
                 # Executor.submit takes *args, which ty does not match to a one-argument callable.
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
+                provenance_copy_workers=provenance_copy_workers,
+                # Provenance outlasts the assembly thread's use of the cell, and deletes the cell's
+                # staging and mosaics itself once its record exists.
+                defer_provenance=provenance_threads.append,
+                cleanup_mosaics=delete_mosaics,
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
             ),
@@ -1660,6 +1680,8 @@ def fill_zones_sequential_flow(
             inputs.shutdown()
         if wedged is None:
             housekeeping.shutdown(wait=True)
+            # After the fleet is down: provenance needs no GPU, and may outlast the last assembly.
+            join_provenance(provenance_threads, log=log)
         else:
             # ON THE WEDGED PATH THERE IS NO JOIN. This join has THREE unbounded legs — the
             # `s5cmd` subprocess, the `fsspec` recursive `rm` it falls back to, and the
