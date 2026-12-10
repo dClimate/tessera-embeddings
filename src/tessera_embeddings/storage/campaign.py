@@ -26,13 +26,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
+import fsspec
 import icechunk
 import zarr
 
 from tessera_embeddings.config.store_geometry import level0
+from tessera_embeddings.storage.published_store import live_shards
 from tessera_embeddings.storage.shard_writer import HALVES, commit_year_attrs, read_halves_complete
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS, time_index_of, year_timestamp
-from tessera_embeddings.storage.zone_grid import fill_zones, group_and_half, zone_layout_of, zones
+from tessera_embeddings.storage.zone_grid import fill_zones, fill_zones_of, group_and_half, zone_layout_of, zones
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +206,27 @@ def mark_zone_year_empty(
     # Delegated so there is exactly ONE writer of years_complete/runs, with one retry-on-conflict
     # policy — what makes a no-land mark safe to run concurrently with another year of the zone.
     return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, empty_reason=reason, skip_if_marked=True)
+
+
+def empty_mark_refusal(repo: icechunk.Repository, zone: str, year: int, staging_base: str) -> str | None:
+    """Why ``zone``'s ``year`` may not be marked empty for want of imagery, or ``None`` if it may.
+
+    A catalogue answer can change between runs, so data an earlier run left outranks it: staged tiles
+    under ``staging_base`` (``<staging_root>/<zone>/<year>``), or shards published on this zone's side
+    of its group without the completion mark (a fill that died between its two commits).
+    """
+    fs, path = fsspec.url_to_fs(staging_base)
+    fs.invalidate_cache()
+    if fs.exists(path):
+        return "has staged tiles"
+    group = group_and_half(zone)[0]
+    session = repo.readonly_session("main")
+    node = cast(zarr.Group, zarr.open_group(session.store, mode="r")[group])
+    index = time_index_of(level0(node), year_timestamp(year))
+    # A column's two halves share the group's shards; only rows on this zone's side are its data.
+    if any(fill_zones_of(group, row) == (zone,) for row, _ in live_shards(session, group).get(index, ())):
+        return "has published shards"
+    return None
 
 
 @dataclass(frozen=True)

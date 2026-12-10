@@ -71,6 +71,7 @@ def wired(monkeypatch):
         return SimpleNamespace(finding=mod.SourceFinding.PRESENT, reason="test default", probes=1)
 
     monkeypatch.setattr(mod, "preflight_optical_source", fake_preflight)
+    monkeypatch.setattr(mod, "_holds_data", lambda *a: False)
     monkeypatch.setattr(mod, "get_root_attr", lambda *a, **k: None)  # no mosaic recorded yet
 
     def fake_no_cluster_fill(**kwargs):
@@ -388,6 +389,17 @@ def test_confirmed_absent_optical_marks_the_cell_empty_before_any_dispatch(wired
         "01N-2025-empty",
         {"reason": "no_optical_imagery"},
     )
+
+
+def test_a_refused_cell_holding_earlier_data_is_not_marked_empty(wired, monkeypatch):
+    """A catalogue answer can change between runs; staged tiles or published shards outrank it."""
+    monkeypatch.setattr(
+        mod, "preflight_optical_source", lambda zone, window, **k: _finding(mod.SourceFinding.CONFIRMED_ABSENT)
+    )
+    monkeypatch.setattr(mod, "_holds_data", lambda *a: True)
+    result = _run(zones=["01N"])
+    assert result["no_optical"] == [["01N", 2025]]
+    assert (result["empty"], wired["no_cluster_fills"]) == (0, [])
 
 
 def test_inconclusive_preflight_passes_the_cell_through(wired, monkeypatch):

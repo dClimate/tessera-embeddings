@@ -27,18 +27,19 @@ import zarr
 
 from tessera_embeddings.config.inference import run_id_prefix
 from tessera_embeddings.config.ingest import IngestSettings
-from tessera_embeddings.config.store_geometry import level0
 from tessera_embeddings.config.time_windows import parse_time_window
 from tessera_embeddings.ingest.source_coverage import SourceFinding, preflight_optical_source
-from tessera_embeddings.orchestration.prefect.flows.sweep_pending_provenance import staged_zone_years
 from tessera_embeddings.providers.aws.credentials import icechunk_credentials_for
-from tessera_embeddings.storage.campaign import campaign_status, mark_zone_year_empty, tag_zone_year
+from tessera_embeddings.storage.campaign import (
+    campaign_status,
+    empty_mark_refusal,
+    mark_zone_year_empty,
+    tag_zone_year,
+)
 from tessera_embeddings.storage.global_store import store_model_version
-from tessera_embeddings.storage.published_store import live_shards
 from tessera_embeddings.storage.shard_writer import cell_complete
-from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
 from tessera_embeddings.storage.zarr_store import get_root_attr, open_repo
-from tessera_embeddings.storage.zone_grid import fill_zones_of, group_and_half
+from tessera_embeddings.storage.zone_grid import group_and_half
 
 DEFAULT_LAND_MASK = "s3://global-tessera-inputs/masks/global.icechunk"
 
@@ -46,17 +47,10 @@ DEFAULT_LAND_MASK = "s3://global-tessera-inputs/masks/global.icechunk"
 def refusal(repo: icechunk.Repository, staging_root: str, zone: str, year: int) -> str | None:
     """Why ``zone``/``year`` may not be marked empty, or ``None`` if it may."""
     group, half = group_and_half(zone)
-    session = repo.readonly_session("main")
-    node = cast(zarr.Group, zarr.open_group(session.store, mode="r")[group])
+    node = cast(zarr.Group, zarr.open_group(repo.readonly_session("main").store, mode="r")[group])
     if cell_complete(node, year, half):
         return "already complete"
-    if staged_zone_years(staging_root, [zone], [year]):
-        return "has staged tiles"
-    index = time_index_of(level0(node), year_timestamp(year))
-    # A column's two halves share the group's shards; only rows on this zone's side are its data.
-    if any(fill_zones_of(group, row) == (zone,) for row, _ in live_shards(session, group).get(index, ())):
-        return "has published shards"
-    return None
+    return empty_mark_refusal(repo, zone, year, f"{staging_root.rstrip('/')}/{zone}/{year}")
 
 
 def main(argv: list[str] | None = None) -> int:

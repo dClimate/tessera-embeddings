@@ -106,6 +106,7 @@ from tessera_embeddings.orchestration.runners.zone_fill import (
     zone_year_complete,
     zone_year_on_axis,
 )
+from tessera_embeddings.storage.campaign import empty_mark_refusal
 from tessera_embeddings.storage.global_store import open_global_repo, store_model_version
 from tessera_embeddings.storage.update import (
     applied_optical_min_obs,
@@ -690,6 +691,18 @@ def _ingest_width(
 #: flow is killed before its ``finally`` runs, and its child ingests keep writing the mosaic prefix
 #: a retry will race: their subflow link gets no server-side cancellation when the parent crashed.
 _cancel_child_ingests_on_cancellation = make_child_cancel_hook(_INGEST_TAG_PREFIX, "child ingest run")
+
+
+def _holds_data(store_path: str, zone: str, year: int, staging_base: str, s3_region: str | None) -> bool:
+    """Whether a cell the catalogue now says has no imagery holds data an earlier run left; logs it if so."""
+    from tessera_embeddings.providers.aws.credentials import iam_icechunk_credentials  # TID253
+
+    repo = open_global_repo(store_path, get_credentials=iam_icechunk_credentials, region=s3_region)
+    if why := empty_mark_refusal(repo, zone, year, staging_base):
+        get_run_logger().error(
+            "%s-%d %s, so it is NOT marked empty; resolve it by hand before the next run", zone, year, why
+        )
+    return why is not None
 
 
 @flow(
@@ -1281,7 +1294,7 @@ def fill_zones_sequential_flow(
                     year,
                 )
                 no_optical.append({"zone": zone, "year": year, "reason": pre.reason})
-                # An update never marks a cell empty, only itself done.
+                # An update never marks a cell empty, only itself done; nor does a fill whose cell holds data.
                 empty += (
                     [
                         _fill_no_cluster(
@@ -1289,6 +1302,7 @@ def fill_zones_sequential_flow(
                         )
                     ]
                     if plan is None
+                    and not _holds_data(store_path, zone, year, f"{staging_root}/{zone}/{year}", s3_region)
                     else []
                 )
                 continue
