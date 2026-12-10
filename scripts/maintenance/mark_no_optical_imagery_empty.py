@@ -2,7 +2,8 @@
 
 A global fill marks such a cell itself at triage. This backfills the cells refused before it did, which
 were left out of ``years_complete`` and so read as work that never landed. Each cell's optical preflight
-is re-run, and only its decisive verdict — every live-land block probed, none intersecting an item —
+is re-run against the catalogue the fill would read — the run's ``--s2-sources``, else the default table,
+and a source an existing mosaic records wins as it does on a resume — and only its decisive verdict — every live-land block probed, none intersecting an item —
 marks it, through ``campaign.mark_zone_year_empty`` with ``runs[year].empty_reason`` naming the catalogue
 and collection, then tags it as any filled cell is tagged. A cell already complete, or holding staged or
 published data, is refused. Safe beside a live campaign that is not filling the same cells: the mark
@@ -11,7 +12,7 @@ goes through the one writer of ``years_complete`` and ``runs``, which retries on
     uv run python scripts/maintenance/mark_no_optical_imagery_empty.py --store s3://.../x.icechunk \
         --staging-root s3://.../staging --cells utm31s/2021 utm03s/2020 [--apply]
     uv run python scripts/maintenance/mark_no_optical_imagery_empty.py --store ... --staging-root ... \
-        --find --years 2019 2020 2021
+        --find --years 2019 2020 2021 [--s2-sources '{"2019": ["planetary-computer", "sentinel-2-l2a"]}']
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import icechunk
 import zarr
 
 from tessera_embeddings.config.inference import run_id_prefix
+from tessera_embeddings.config.ingest import IngestSettings
 from tessera_embeddings.config.store_geometry import level0
 from tessera_embeddings.config.time_windows import parse_time_window
 from tessera_embeddings.ingest.source_coverage import SourceFinding, preflight_optical_source
@@ -34,7 +36,7 @@ from tessera_embeddings.storage.global_store import store_model_version
 from tessera_embeddings.storage.published_store import live_shards
 from tessera_embeddings.storage.shard_writer import cell_complete
 from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
-from tessera_embeddings.storage.zarr_store import open_repo
+from tessera_embeddings.storage.zarr_store import get_root_attr, open_repo
 from tessera_embeddings.storage.zone_grid import fill_zones_of, group_and_half
 
 DEFAULT_LAND_MASK = "s3://global-tessera-inputs/masks/global.icechunk"
@@ -63,6 +65,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staging-root", required=True, help="where its fills stage, holding <zone>/<year>/")
     parser.add_argument("--land-mask", default=DEFAULT_LAND_MASK, help="the coverage mask the campaign fills under")
     parser.add_argument("--region", default="us-west-2")
+    parser.add_argument("--mosaic-root", default="s3://global-tessera-inputs", help="holds mosaics/<zone>/<year>/")
+    parser.add_argument(
+        "--s2-sources",
+        type=lambda text: IngestSettings.model_validate_json(f'{{"s2_sources": {text}}}').s2_sources,
+        help='the campaign\'s per-year Sentinel-2 sources as JSON, {"<year>": ["<provider>", "<collection>"]}',
+    )
     cells = parser.add_mutually_exclusive_group(required=True)
     cells.add_argument("--cells", nargs="+", help="fill zone/year, e.g. utm31s/2021")
     cells.add_argument("--find", action="store_true", help="check every incomplete cell of --years")
@@ -90,6 +98,16 @@ def main(argv: list[str] | None = None) -> int:
             zone,
             parse_time_window(f"December {year}"),
             land_mask_path=args.land_mask,
+            s2_sources=args.s2_sources,
+            recorded=(
+                get_root_attr(
+                    f"{args.mosaic_root.rstrip('/')}/mosaics/{zone}/{year}/reflectance.zarr",
+                    "_manifest",
+                    get_credentials=icechunk_credentials_for(args.mosaic_root),
+                    s3_region=args.region,
+                )
+                or {}
+            ).get("s2_source"),
             get_credentials=mask_credentials,
             s3_region=args.region,
         )

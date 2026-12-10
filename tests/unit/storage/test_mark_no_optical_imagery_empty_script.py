@@ -16,6 +16,7 @@ import pytest
 import zarr
 
 from tessera_embeddings.ingest.source_coverage import OpticalPreflight, SourceFinding
+from tessera_embeddings.ingest.stac import s2_source_for_window
 from tessera_embeddings.storage import campaign, global_store
 from tessera_embeddings.storage.shard_writer import write_year_shards
 from tessera_embeddings.storage.zone_grid import ZoneSpec
@@ -23,7 +24,7 @@ from tests.unit.storage.test_campaign import _SHARD, SMALL, _OneInnerChunkSource
 
 _SCRIPT = Path(__file__).parents[3] / "scripts" / "maintenance" / "mark_no_optical_imagery_empty.py"
 _COLUMN = ZoneSpec("32601", None, 1, (0.0, 5_120.0), (-10_240.0, 10_240.0))
-_SOURCE = ("earth-search", "sentinel-2-c1-l2a")
+_SOURCE = ("earth-search", "sentinel-2-c1-l2a")  # the default table's source for 2023
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +40,11 @@ def script() -> Any:
 
 @pytest.fixture
 def run(script, seeded_store, tmp_path, monkeypatch):
-    """``run(*args)`` -> (exit code, repo) of the script over a seeded one-column store."""
+    """``run(*args)`` -> (exit code, repo) of the script over a seeded one-column store.
+
+    The scripted verdict names the source the preflight would ask, resolved from what the script
+    passes it exactly as the real preflight resolves it.
+    """
     store = seeded_store((_COLUMN,), years=(2023, 2024), layout=SMALL)
     monkeypatch.setattr(script, "icechunk_credentials_for", lambda uri: None)
     absent = {"utm01s"}
@@ -51,12 +56,13 @@ def run(script, seeded_store, tmp_path, monkeypatch):
             SourceFinding.CONFIRMED_ABSENT if zone in absent else SourceFinding.PRESENT,
             "scripted",
             2,
-            _SOURCE,
+            s2_source_for_window(*window.to_date_range(), s2_sources=k["s2_sources"], recorded=k["recorded"]),
         ),
     )
 
     def run(*args: str) -> tuple[int, Any]:
-        code = script.main(["--store", store, "--staging-root", str(tmp_path / "staging"), *args])
+        roots = ["--staging-root", str(tmp_path / "staging"), "--mosaic-root", str(tmp_path / "inputs")]
+        code = script.main(["--store", store, *roots, *args])
         return code, global_store.open_global_repo(store)
 
     run.absent = absent
@@ -108,3 +114,9 @@ def test_published_shards_refuse_only_their_own_half(run, capsys):
     code, repo = run("--cells", "utm01n/2023", "utm01s/2023", "--apply")
     assert code == 1 and _done(repo)
     assert "utm01n/2023: NOT MARKED, has published shards" in capsys.readouterr().out
+
+
+def test_the_campaigns_source_override_is_the_catalogue_asked(run, capsys):
+    """A year the campaign reads from another catalogue is judged, and recorded, against that one."""
+    run("--cells", "utm01s/2023", "--s2-sources", '{"2023": ["planetary-computer", "sentinel-2-l2a"]}')
+    assert "'provider': 'planetary-computer', 'collection': 'sentinel-2-l2a'" in capsys.readouterr().out
