@@ -34,12 +34,26 @@ def _adapter(**over):
         deployment="ingest-zone-year/ingest-zone-year",
         params_for=lambda z, y: {"zone": z, "year": y},
         inputs_bucket="s3://in",
+        staging_root="s3://out/staging",
         cleanup_mosaics=True,
-        max_parallel=2,
+        width=lambda: 2,
         log=logging.getLogger("test-adapter"),
     )
     kwargs.update(over)
     return mod._DeploymentCellInputs(**kwargs)
+
+
+def test_cleanup_deletes_a_cells_mosaics_unless_a_run_of_it_still_owes_its_provenance(monkeypatch):
+    """The check is `delete_mosaics_unless_pending`'s, against the cell's own staging prefix."""
+    seen: list = []
+    monkeypatch.setattr(
+        mod, "delete_mosaics_unless_pending", lambda mosaics, staging, **k: seen.append((mosaics, staging, k["strict"]))
+    )
+    adapter = _adapter()
+    adapter._futures[("33N", 2025)] = Future()
+    adapter.cleanup("33N", 2025)
+    adapter.cleanup("34N", 2025)  # never ingested here, so not this adapter's to delete
+    assert seen == [("s3://in/mosaics/33N/2025", "s3://out/staging/33N/2025", True)]
 
 
 class _FakeClient:
@@ -435,6 +449,13 @@ def _settled(exc: BaseException | None):
     return fut
 
 
+def _admitted() -> Future:
+    """A ``Future`` the pool has admitted and that is still running (a queued one is pending)."""
+    fut: Future = Future()
+    fut.set_running_or_notify_cancel()
+    return fut
+
+
 def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
     """A fast failure must not be mistaken for a mosaic and boot a GPU fleet.
 
@@ -445,7 +466,7 @@ def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
     """
     adapter = _adapter()
     try:
-        pending: Future = Future()
+        pending = _admitted()
         adapter._futures = {("01N", 2024): _settled(RuntimeError("bad credentials")), ("02N", 2024): pending}
         threading.Timer(0.05, lambda: pending.set_result(None)).start()
 
@@ -457,7 +478,7 @@ def test_wait_first_skips_a_failed_cell_while_a_sibling_is_still_ingesting():
 @contextmanager
 def _one_running_four_queued():
     """An adapter with one worker busy on 01N while 02N-05N queue behind it."""
-    adapter = _adapter(max_parallel=1)
+    adapter = _adapter(width=lambda: 1)
     started = threading.Event()
     release = threading.Event()
 
@@ -513,15 +534,8 @@ def test_cancel_unstarted_can_be_restricted_to_named_cells():
 
 
 def test_the_priming_abort_quorum_is_the_first_wave():
-    """Abort when the opening pool has all failed — not the whole list, not a running count.
-
-    The list would hold a doomed cluster through wave after wave. A running count is the
-    subtler trap: the pool starts a queued cell as soon as a worker frees, so fast failures
-    accumulate across waves while a slow first-wave cell is still running and about to
-    succeed, and aborting there cancels it.
-    """
-    # (a) first wave all failed, four cells still ingesting -> raise (pre-change: None).
-    adapter = _adapter(max_parallel=2)
+    """Abort once every cell the pool had admitted has failed, naming only those cells."""
+    adapter = _adapter(width=lambda: 2)
     try:
         adapter._futures = {
             ("01N", 2024): _settled(RuntimeError("bad credentials")),
@@ -532,26 +546,131 @@ def test_the_priming_abort_quorum_is_the_first_wave():
             adapter.wait_first([(f"{i:02d}N", 2024) for i in range(1, 7)], timeout=2.0)
         assert "01N-2024" in str(caught.value) and "02N-2024" in str(caught.value)
         assert "03N-2024" not in str(caught.value), "a cell that never settled is not a failure"
-        # Raising rather than nominating a failure as "landed" keeps the GPUs down; the ingest
-        # error is chained so the cause is not lost.
         assert "bad credentials" in str(caught.value.__cause__), "the ingest error must be chained"
     finally:
         adapter.shutdown()
 
-    # (b) a second-wave failure must NOT complete the quorum while 02N can still land.
-    adapter = _adapter(max_parallel=2)
-    slow_but_good: Future = Future()
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_a_systemic_failure_aborts_after_about_one_wave_of_the_real_pool(width):
+    """Every ingest failing must surface after the first wave, not after the whole list.
+
+    Driven through the real pool: each failure frees a slot and the pool admits a successor
+    before the waiter looks, so a quorum of "every admitted cell" walked the whole list.
+    """
+    cells = [(f"{i:02d}N", 2024) for i in range(1, 41)]
+    attempted: list[tuple[str, int]] = []
+    adapter = _adapter(width=lambda: width)
+
+    def fail(zone: str, year: int) -> None:
+        attempted.append((zone, year))
+        time.sleep(0.05)
+        raise RuntimeError("bad credentials")
+
+    adapter._run = fail
     try:
-        adapter._futures = {
-            ("01N", 2024): _settled(RuntimeError("fast failure, first wave")),
-            ("02N", 2024): slow_but_good,
-            ("03N", 2024): _settled(RuntimeError("fast failure, second wave")),
-            ("04N", 2024): Future(),
-        }
-        threading.Timer(0.3, lambda: slow_but_good.set_result(None)).start()
-        got = adapter.wait_first([(f"{i:02d}N", 2024) for i in range(1, 5)], timeout=5.0)
-        assert got == ("02N", 2024), f"a still-running first-wave cell must be allowed to land, got {got}"
+        for cell in cells:
+            adapter.start(*cell)
+        with pytest.raises(RuntimeError, match="none landing"):
+            adapter.wait_first(cells, timeout=10.0)
+        at_abort = len(attempted)
     finally:
+        adapter.shutdown()
+    # Half the list, whatever the width: a rule that walks the list reaches all 40.
+    assert at_abort <= 20, f"aborted only after {at_abort} of {len(cells)} cells at width {width}"
+
+
+@pytest.mark.parametrize("raised", [False, True], ids=["lowered", "raised"])
+def test_the_priming_wave_is_what_was_admitted_at_the_first_failure(raised):
+    """Neither a width reading nor the cells admitted when ``wait_first`` was called.
+
+    Lowered to one with three running, the head failing alone is not a wave failing. Raised
+    with two queued and one admitted before anything settles, that sibling is in the wave.
+    """
+    head, second, third = ("01N", 2024), ("02N", 2024), ("03N", 2024)
+    width = [3]
+    futs = {head: _admitted(), **{c: Future() if raised else _admitted() for c in (second, third)}}
+    lands = second if raised else third
+
+    def timeline() -> None:
+        width[0] = 3 if raised else 1
+        if raised:
+            futs[second].set_running_or_notify_cancel()
+        futs[head].set_exception(RuntimeError("head failed"))
+        threading.Timer(0.2, lambda: futs[lands].set_result(None)).start()
+
+    adapter = _adapter(width=lambda: width[0])
+    adapter._futures = futs
+    threading.Timer(0.05, timeline).start()
+    try:
+        assert adapter.wait_first(list(futs), timeout=5.0) == lands
+    finally:
+        adapter.shutdown()
+
+
+def test_the_priming_abort_is_the_wave_failing_not_a_failure_count():
+    """A later cell failing while a first-wave cell still ingests must not abort the fill."""
+    head, slow, later = ("01N", 2024), ("02N", 2024), ("03N", 2024)
+    futs = {head: _admitted(), slow: _admitted(), later: Future()}
+
+    def later_fails() -> None:
+        futs[later].set_running_or_notify_cancel()
+        futs[later].set_exception(RuntimeError("later failed"))
+        threading.Timer(0.2, lambda: futs[slow].set_result(None)).start()
+
+    adapter = _adapter(width=lambda: 2)
+    adapter._futures = futs
+    threading.Timer(0.05, lambda: futs[head].set_exception(RuntimeError("head failed"))).start()
+    threading.Timer(0.2, later_fails).start()
+    try:
+        assert adapter.wait_first(list(futs), timeout=5.0) == slow
+    finally:
+        adapter.shutdown()
+
+
+def test_shutdown_cancels_the_ingests_still_queued_in_the_pool():
+    with _one_running_four_queued() as adapter:
+        queued = [adapter._futures[(f"{i:02d}N", 2024)] for i in range(2, 6)]
+        adapter.shutdown()
+        assert all(f.cancelled() for f in queued)
+
+
+def test_a_zeroed_limit_holds_one_cell_at_the_gate_and_raising_it_resumes(monkeypatch):
+    """The pause lever end to end: at limit 0 exactly one cell reaches the gate and HOLDS there,
+    the rest wait in the pool, nothing fails, and raising the limit drains them all.
+    """
+    limit = [0]
+    entered: list[int] = []
+
+    class _HoldingGate:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            entered.append(1)
+            while limit[0] == 0:
+                time.sleep(0.01)
+
+        def __exit__(self, *a) -> bool:
+            return False
+
+    monkeypatch.setattr(mod, "FleetGate", _HoldingGate)
+    monkeypatch.setattr(f"{mod.fair_share_width.__module__}.PAUSE_TTL_S", 0.0)
+    width = mod.fair_share_width("g", (0, 2), initial=2, read_limit=lambda name: (limit[0], True))
+    adapter = _adapter(width=width, ingest_limit_name="g")
+    adapter._dispatch_and_wait = lambda zone, year: None
+    try:
+        for i in range(1, 4):
+            adapter.start(f"{i:02d}N", 2024)
+        time.sleep(0.2)
+        assert len(entered) == 1, "at limit 0 one cell per fill reaches the gate, the rest wait in the pool"
+        assert not any(f.done() for f in adapter._futures.values()), "a hold must not fail anything"
+        limit[0] = 4
+        for fut in list(adapter._futures.values()):
+            fut.result(timeout=5.0)
+        assert len(entered) == 3
+    finally:
+        limit[0] = 1
         adapter.shutdown()
 
 
@@ -569,7 +688,7 @@ def test_the_all_failed_report_names_cells_that_failed_in_earlier_waits():
     """
     adapter = _adapter()
     try:
-        late: Future = Future()
+        late = _admitted()
         adapter._futures = {
             ("01N", 2024): _settled(RuntimeError("bad credentials")),  # settles in wait #1
             ("02N", 2024): late,  # settles in wait #2

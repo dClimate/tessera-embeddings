@@ -122,7 +122,12 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(mod, "arun_deployment", fake_arun)
 
-    monkeypatch.setattr(mod, "delete_prefix", lambda uri, **k: rec["deletes"].append(uri))
+    # Each mosaic delete, and the staging prefix whose pending-provenance markers it is conditional on.
+    monkeypatch.setattr(
+        mod,
+        "delete_mosaics_unless_pending",
+        lambda uri, staging, **k: (rec["deletes"].append(uri), rec.setdefault("guards", []).append(staging)),
+    )
     # The fleet-wide caps are real Prefect API writes; record them instead.
     monkeypatch.setattr(
         mod, "_upsert_limit", lambda name, limit, **k: rec.setdefault("limits", []).append((name, limit))
@@ -613,16 +618,16 @@ def test_chained_fill_dispatches_one_run_per_year(wired):
     # inference family that every other caller runs on; only this deployment is the 244 GiB
     # `assembly_large` family that can hold a 32-process pool. See AssemblyConfig.
     assert params["n_assembly_workers"] == mod.ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER == 32
+    assert params["provenance_copy_workers"] == mod.PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER
     # Mosaic lifecycle belongs to the child in this mode.
     assert wired["deletes"] == []
     assert result["dispatched"] == 1
 
 
 class TestIngestBoundAcrossClusters:
-    """A cluster's ingest concurrency is ``1 + look_ahead``, because ``look_ahead``
-    counts the cells kept in flight BEYOND the current one — that is the contract
-    ``fill_zones_sequential`` states and sizes its driver by (``max_parallel=1 +
-    look_ahead``). So the fleet-wide figure is ``(1 + look_ahead) * clusters``.
+    """A cluster's ingest width before its first limit reading is ``1 + look_ahead``, because
+    ``look_ahead`` counts the cells kept in flight BEYOND the current one; after it, the fill runs
+    its slot's exact share of the live limit.
 
     These assert the WIDTH rather than the raw parameter: pinning the parameter is
     what let the two ends of this contract disagree, with the campaign handing over a
@@ -646,6 +651,9 @@ class TestIngestBoundAcrossClusters:
                 max_parallel_ingest=ingest_cap,
             )
         )
+        # Each fill then takes its slot's share of the LIVE cap: one slot per cluster, each once.
+        assert [p["ingest_share_of"] for _d, p in wired["arun"]] == [clusters] * clusters
+        assert sorted(p["ingest_share_slot"] for _d, p in wired["arun"]) == list(range(clusters))
         # The cluster's ingest WIDTH, which is what the cap is expressed in.
         return 1 + wired["arun"][0][1]["look_ahead"]
 
@@ -653,15 +661,15 @@ class TestIngestBoundAcrossClusters:
         ("ingest_cap", "width"),
         [
             (8, 2),
-            # Flooring would hand a cluster less ingest width than was asked for, with nothing in
-            # the logs saying so. The global gate is the hard ceiling, so rounding up overshoots
-            # the intent and never the actual cap.
-            (6, 2),
+            # Rounded DOWN: this is only the width before a fill's first limit reading, and a fill
+            # whose read fails must not run more than its smallest exact share (the remainder is
+            # dealt live, by slot).
+            (6, 1),
             # A cluster with a window of zero could never start a zone, so the floor is one per
             # cluster however low the cap is set; the gate still holds the fleet to the cap.
             (1, 1),
         ],
-        ids=["exact-division", "remainder-rounds-up", "floor-of-one"],
+        ids=["exact-division", "remainder-rounds-down", "floor-of-one"],
     )
     def test_four_clusters_get_the_width_the_cap_divides_to(self, wired, monkeypatch, ingest_cap, width):
         assert self._look_ahead(wired, monkeypatch, zones=4, clusters=4, ingest_cap=ingest_cap) == width
@@ -716,6 +724,8 @@ class TestAnUpdateAcrossClusters:
             mod.run_global_campaign.fn(paths=_PATHS, **_AMI, update="u1", sweep_orphan_mosaics=True, allow_s2_only=True)
         )
         assert "s3://in/updates/u1/mosaics/01N/2025" in update_wired["deletes"]
+        # Conditional on the update's own staging: a run there still owing its provenance keeps its mosaics.
+        assert all(g.startswith("s3://out/staging/updates/u1/") for g in update_wired["guards"]), update_wired["guards"]
         assert all(d.startswith("s3://in/updates/u1/") for d in update_wired["deletes"]), update_wired["deletes"]
         # 03N/2024 is out of the work list too, but the campaign has yet to fill it, so its mosaic may yet be used.
         assert "s3://in/updates/u1/mosaics/03N/2024" not in update_wired["deletes"]
@@ -1374,6 +1384,10 @@ class TestImmediateRefill:
         assert len(before) == 3 and before.count(("01N",)) == 2, before
         refill = [p for d, p in wired["arun"] if "fill-zones-sequential" in d][2]
         assert sorted(map(tuple, refill["cells"])) == [("01N", 2025)]
+        # A replacement takes over its predecessor's SHARE of the ingest limit, not a new one.
+        fills = [p for d, p in wired["arun"] if "fill-zones-sequential" in d]
+        predecessor = next(p for p in fills[:2] if _zones_of(p) == ("01N",))
+        assert refill["ingest_share_slot"] == predecessor["ingest_share_slot"]
 
     def test_no_two_dispatches_ever_hold_one_zone_at_once(self, wired, monkeypatch):
         """The two-writer property, asserted across the whole run rather than at a moment.

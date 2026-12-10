@@ -1,20 +1,22 @@
-"""Publish a run's provenance record beside the registry, before its shards commit.
+"""Publish a run's provenance record beside the registry, alongside its shard write.
 
-Assembly's step before the commit (``context_docs/storage/registry-provenance-plan.md`` §4, Appendix C). From the
+Assembly's provenance beside the write (``context_docs/storage/registry-provenance-plan.md`` §4, Appendix C). From the
 mosaics, read at the snapshots the actors read, it exports each slot's granule list as that
 snapshot's ``granules`` file, unless an earlier run already did, in which case it checks the file
 holds the same lists. From the staged shards it writes the run's group in the ``pixel_sources``
 store, whose planes hold each granule's signed fusion order and whose attributes name each sensor's
-snapshot, so a plane value and its date are a ``granules`` key; the run's ``shard_dates`` table, the
-per-shard summary; and, for a holes update, ``update_pixels``, the pixels it embedded. It checks
+snapshot, so a plane value and its date are a ``granules`` key; for a holes update, ``update_pixels``,
+the pixels it embedded; and last the run's ``shard_dates`` table, the per-shard summary. It checks
 that they agree with each other and with the mosaics as it goes. The layout is drawn in ``storage/provenance.py``.
 
-**A failure fails the run before anything is committed.** :func:`publish_provenance` raises rather
-than logging, and the caller runs it before the shard commit, so a committed run always has its
-record and a failed publication leaves the run uncommitted with its staging kept for the retry.
-Every per-run write replaces the run's previous attempt and a snapshot's granule file is written
-once, so publishing twice yields the same record. A record whose run never commits is never read:
-a reader reaches a run only through the registry's ``source_runs``, derived from the store's commits.
+**The record does not gate the commit.** The zone fill runs :func:`publish_provenance` beside the
+shard write and commits without waiting for it, so a committed run may be without its record for a
+while; the fill keeps the run's staging and mosaics, which provenance reads, until the record exists
+(``orchestration/runners/zone_fill.py``). :func:`provenance_published` is that test: the
+``shard_dates`` table is the publication's last write. Every per-run write replaces the run's
+previous attempt and a snapshot's granule file is written once, so publishing twice yields the same
+record. A record whose run never commits is never read: a reader reaches a run only through the
+registry's ``source_runs``, derived from the store's commits.
 
 **The record follows the mosaics.** It is published when the zone-year's mosaics were ingested with
 the ``provenance`` switch on, and nothing is published when none of them was. A mix can only be
@@ -26,6 +28,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -36,6 +39,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 from fsspec import AbstractFileSystem
+from tenacity import Retrying, retry_if_not_exception_type
 
 from tessera_embeddings.config.ingest import FUSED, GRANULES_ARRAY, SKIPPED_DAYS_ARRAY, SKIPPED_GRANULES_ARRAY
 from tessera_embeddings.config.store_layout import SENSORS
@@ -64,12 +68,21 @@ from tessera_embeddings.storage.provenance import (
     update_pixels_uri,
     write_table,
 )
-from tessera_embeddings.storage.shard_writer import commit_with_rebase
+from tessera_embeddings.storage.session_catch_up import CatchUpAbortedTheWaitError
+from tessera_embeddings.storage.shard_writer import (
+    PROGRESS_INTERVAL_S,
+    commit_with_rebase,
+    partition_round_robin,
+    report_shard_progress,
+    run_forked,
+)
 from tessera_embeddings.storage.time_axis import TIME_ENCODING
 from tessera_embeddings.storage.zarr_store import (
+    CONCURRENT_WRITER_ERRORS,
     open_or_create_repo,
     open_store_as_zarr_group,
     plain_zarr_storage_options,
+    store_write_retrying,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,7 +93,8 @@ _STORES = {"reflectance": "s2", "sar_ascending": "s1_asc", "sar_descending": "s1
 #: Staged dates read and checked per batch when moving a shard's planes into the run's group.
 _COPY_BATCH = 16
 
-#: Shards copied at once. The writes go to one session, which takes concurrent chunk writes.
+#: Processes copying shards when the caller does not say. Each holds a shard's whole year of planes
+#: per sensor in memory, so a caller on a larger host passes more.
 _COPY_WORKERS = 8
 
 _Creds = Callable[[], icechunk.S3StaticCredentials] | None
@@ -90,6 +104,23 @@ class ProvenanceCheckError(RuntimeError):
     """The record disagrees with itself or with the mosaics; the zone-year must not be tagged."""
 
 
+class ProvenanceCopyStoppedError(RuntimeError):
+    """The caller asked the copy to stop, because the write it runs beside has already failed."""
+
+
+class ProvenanceCopyFailedError(RuntimeError):
+    """A shard's copy failed on every attempt its own retries allowed; retrying the publication would repeat them."""
+
+
+def provenance_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Logger]) -> Retrying:
+    """The store-write retry policy, minus what a retry would only repeat: a failed check, a stop, a spent shard."""
+    return store_write_retrying(log).copy(
+        retry=retry_if_not_exception_type(
+            (*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError, ProvenanceCopyStoppedError, ProvenanceCopyFailedError)
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ProvenanceRun:
     """One run's record to publish for one zone-year: whose it is, what it evaluated and what it read.
@@ -97,7 +128,9 @@ class ProvenanceRun:
     ``embedded`` and ``refused`` partition the live shards the run evaluated, as the registry run file
     does. ``mosaic_snapshots`` maps each mosaic store the run read to the snapshot the plan sampled,
     so the export describes exactly what the model read. ``grid_shape`` and ``shard_px`` are the
-    zone group's.
+    zone group's. ``zone`` is the store group the record is published under; ``fill_zone`` is the
+    cell that ran, a column half for instance, and is what provenance's log lines name, since two
+    halves share a group and provenance logs after its fill has moved on to another cell.
     """
 
     staging_base: str
@@ -111,6 +144,7 @@ class ProvenanceRun:
     grid_shape: tuple[int, int]
     shard_px: int
     mode: str = "fill"
+    fill_zone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,15 +171,26 @@ def publish_provenance(
     run: ProvenanceRun,
     access: ProvenanceAccess | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] = logger,
+    *,
+    copy_workers: int | None = None,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Publish ``run``'s record; ``None`` when its mosaics carry none.
+
+    ``copy_workers`` threads open the staged shards and as many spawned processes copy their planes
+    into forks of one session (:func:`~tessera_embeddings.storage.shard_writer.run_forked`), each
+    shard's copy retried on its own so a transient error costs one shard, not the whole copy. Setting
+    ``stop`` ends the copy at the next progress check.
 
     Raises:
         ProvenanceCheckError: the record fails a publication check, or the mosaics disagree about whether
             they carry one.
+        ProvenanceCopyFailedError: a shard's copy failed on each of its attempts.
+        ProvenanceCopyStoppedError: ``stop`` was set before the copy finished.
     """
     access = access or ProvenanceAccess()
     zone, year, run_id, registry_root = run.zone, run.year, run.run_id, run.registry_root
+    cell = f"{run.fill_zone or zone}/{year}"  # in log lines
     mosaics = _provenance_mosaics(run.mosaic_snapshots, access.mosaic_credentials, access.s3_region)
     if mosaics is None:
         return None
@@ -164,7 +209,10 @@ def publish_provenance(
         fs.makedirs(uri.rsplit("/", 1)[0], exist_ok=True)
         return fs.open(uri, "wb")
 
-    shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused)
+    # Bounded once, for both phases: at least one worker, never more than there are shards.
+    copy_workers = _COPY_WORKERS if copy_workers is None else copy_workers
+    copy_workers = max(1, min(copy_workers, len(run.embedded) + len(run.refused)))
+    shards = _staged_shards(run.staging_base, run_id, run.embedded, run.refused, copy_workers)
     unrecorded = sorted(label for label, staged in shards.items() if staged is None)
     if missing := sorted(set(unrecorded) & set(run.embedded)):
         raise ProvenanceCheckError(f"{zone}/{year} run {run_id}: embedded shard(s) staged no provenance: {missing}")
@@ -199,8 +247,12 @@ def publish_provenance(
         for sensor, root in mosaics.items()
     )
 
+    # Its session is pickled to `run_forked`'s spawned children, so cache the credential in it (icechunk#2077).
     repo, _ = open_or_create_repo(
-        pixel_sources_uri(registry_root), get_credentials=access.registry_credentials, region=access.s3_region
+        pixel_sources_uri(registry_root),
+        get_credentials=access.registry_credentials,
+        region=access.s3_region,
+        scatter_initial_credentials=True,
     )
     _ensure_group(repo, f"{zone}/{year}")
     session = repo.writable_session("main")
@@ -235,16 +287,44 @@ def publish_provenance(
         date[:] = read_array(mosaics[sensor], "time").astype("datetime64[ns]").astype("int64")
         date.attrs.update(TIME_ENCODING)
 
-    target = _Copy(run, run_group, axes, counts, pins)
-
-    def _copy(label: str) -> list[dict[str, Any]]:
-        staged = shards[label]
-        return [] if staged is None else _copy_shard(target, label, *staged)
-
-    with ThreadPoolExecutor(max_workers=_COPY_WORKERS) as pool:
-        rows = [row for shard_rows in pool.map(_copy, sorted(shards)) for row in shard_rows]
+    base, embedded = f"{run.staging_base.rstrip('/')}/{run_id}", set(run.embedded)
+    tiles = [
+        (label, f"{base}/{label}{'.zarr' if label in embedded else _COVERAGE_SUFFIX}", staged[1])
+        for label, staged in sorted(shards.items())
+        if staged is not None
+    ]
+    workers = min(copy_workers, max(1, len(tiles)))
+    log.info(
+        "Publishing provenance %s run %s: copying %d shard(s) on %d processes",
+        *(cell, run_id, len(tiles), workers),
+    )
+    if stop is not None and stop.is_set():
+        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it started")
+    common = {"run": run, "path": run_group.path, "axes": axes, "counts": counts, "pins": pins}
+    try:
+        copied = (
+            run_forked(
+                session,
+                _copy_shards_worker,
+                [{**common, "tiles": part} for part in partition_round_robin(tiles, workers)],
+                progress_interval_s=PROGRESS_INTERVAL_S,
+                unit="shard partitions",
+                label=f"{cell} run {run_id}",
+                what="Provenance",
+                log=log,
+                abort=stop,
+            )
+            if tiles
+            else {"workers": []}
+        )
+    except CatchUpAbortedTheWaitError:
+        raise ProvenanceCopyStoppedError(f"{zone}/{year} run {run_id}: copy stopped before it finished") from None
+    # By shard, as the shards were listed; each shard's own rows keep their order.
+    rows = sorted((row for worker in copied["workers"] for row in worker["rows"]), key=lambda row: row["tile"])
     commit_with_rebase(session, f"provenance {zone}/{year} run {run_id}")
 
+    holes = _publish_update_pixels(shards, run, access)
+    # LAST: this table's existence is what says the record is complete (`provenance_published`).
     shard_dates = write_table(
         shard_dates_uri(registry_root, zone, year, run_id),
         rows,
@@ -252,12 +332,10 @@ def publish_provenance(
         open_output=_open_output,
         metadata=metadata | {"unrecorded_tiles": ",".join(unrecorded)},
     )
-    holes = _publish_update_pixels(shards, run, access)
     summary = {"granules": granules, "shard_dates": shard_dates, "shards": len(shards), "unrecorded": unrecorded}
     log.info(
-        "Provenance %s/%d run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
-        zone,
-        year,
+        "Provenance %s run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
+        cell,
         run_id,
         granules,
         shard_dates,
@@ -266,6 +344,18 @@ def publish_provenance(
         f"; {len(unrecorded)} refused shard(s) staged no record" if unrecorded else "",
     )
     return summary
+
+
+def provenance_published(
+    registry_root: str, zone: str, year: int, run_id: str, access: ProvenanceAccess | None = None
+) -> bool:
+    """Whether the run's record is complete: its ``shard_dates`` table, the publication's last write, exists."""
+    access = access or ProvenanceAccess()
+    fs = _fs_for(
+        registry_root, plain_zarr_storage_options(registry_root, access.registry_credentials, access.s3_region)
+    )
+    fs.invalidate_cache()  # another thread's provenance may have written it since this one last listed
+    return fs.exists(shard_dates_uri(registry_root, zone, year, run_id))
 
 
 def _pins(mosaic_snapshots: Mapping[str, str]) -> dict[str, str]:
@@ -364,7 +454,7 @@ def _json_list(raw: str) -> list[Any]:
 
 
 def _staged_shards(
-    staging_base: str, run_id: str, embedded: Sequence[str], refused: Sequence[str]
+    staging_base: str, run_id: str, embedded: Sequence[str], refused: Sequence[str], workers: int
 ) -> dict[str, tuple[zarr.Group, int] | None]:
     """Each shard's staged tile and embedded-pixel count, or ``None`` where it staged no record.
 
@@ -384,9 +474,36 @@ def _staged_shards(
         coverage = group.attrs.get("coverage")
         return group, int(cast(int, coverage.get("embedded_px", 0))) if isinstance(coverage, dict) else 0
 
-    return {label: _one(label, ".zarr") for label in embedded} | {
-        label: _one(label, _COVERAGE_SUFFIX) for label in refused
-    }
+    # Opened on ``workers`` threads: one at a time, opening a dense zone-year was a long serial phase of its own.
+    wanted = [(label, ".zarr") for label in embedded] + [(label, _COVERAGE_SUFFIX) for label in refused]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(zip((label for label, _ in wanted), pool.map(lambda w: _one(*w), wanted), strict=True))
+
+
+def _copy_shards_worker(payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Copy one partition of shards into the payload's fork; return the fork and the shards' rows (``run_forked``)."""
+    fork, index, tiles = payload["fork"], payload["worker_index"], payload["tiles"]
+    group = zarr.open_group(fork.store, path=payload["path"], mode="r+")
+    target = _Copy(payload["run"], group, payload["axes"], payload["counts"], payload["pins"])
+    rows: list[dict[str, Any]] = []
+    report_shard_progress(index, 0, len(tiles))
+    for done, (label, path, embedded_px) in enumerate(tiles, 1):
+        rows += _copy_one(target, label, path, embedded_px)
+        report_shard_progress(index, done, len(tiles))
+    return fork, {"rows": rows}
+
+
+def _copy_one(target: _Copy, label: str, path: str, embedded_px: int) -> list[dict[str, Any]]:
+    """Copy one shard, retrying a transient failure; a failed check is final, and so is the last attempt."""
+    try:
+        for attempt in provenance_retrying(logger):
+            with attempt:
+                return _copy_shard(target, label, _open_staged_tile(path, use_consolidated=False), embedded_px)
+    except ProvenanceCheckError:
+        raise
+    except Exception as exc:
+        raise ProvenanceCopyFailedError(f"{label}: copy failed on every attempt: {exc!r}") from exc
+    raise AssertionError("unreachable: the retry policy re-raises its last failure")
 
 
 def _copy_shard(copy: _Copy, label: str, group: zarr.Group, embedded_px: int) -> list[dict[str, Any]]:

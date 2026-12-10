@@ -46,19 +46,22 @@ cell lands — including a deliberate refill, which fails at the tag step by des
 from __future__ import annotations
 
 import dataclasses
+import datetime
+import json
 import logging
+import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import Any, cast
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, fields
+from typing import Any, Literal, NamedTuple, cast
 
 import fsspec
 import icechunk
 import numpy as np
 import zarr
-from tenacity import retry_if_not_exception_type
 
 from tessera_embeddings.config.assembly import AssemblyConfig
 from tessera_embeddings.config.fault_injection import ArmedFault
@@ -79,22 +82,26 @@ from tessera_embeddings.inference.chunk_spec import ChunkSpec, enumerate_chunks
 from tessera_embeddings.inference.data_loading import _active_orbits
 from tessera_embeddings.inference.provenance_publish import (
     ProvenanceAccess,
-    ProvenanceCheckError,
+    ProvenanceCopyStoppedError,
     ProvenanceRun,
     mosaics_carry_provenance,
+    provenance_published,
+    provenance_retrying,
     publish_provenance,
 )
 from tessera_embeddings.inference.runner import run_inference
 from tessera_embeddings.ingest.land_mask import narrow_tile_live
 from tessera_embeddings.storage.campaign import mark_zone_year_empty, pin_tag, tag_zone_year, zone_year_tag
 from tessera_embeddings.storage.global_store import check_destination_types, open_global_repo
+from tessera_embeddings.storage.object_store import delete_prefix
 from tessera_embeddings.storage.published_store import calendar_years, live_shards, shard_writes, store_year
 from tessera_embeddings.storage.registry import RegistryRun
 from tessera_embeddings.storage.registry_master import merge_cell
 from tessera_embeddings.storage.registry_rebuild import as_coverage_record, rebuild_tile
-from tessera_embeddings.storage.shard_writer import cell_complete, shard_pitch
+from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S, cell_complete, shard_pitch, year_runs
 from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
 from tessera_embeddings.storage.update import (
+    UPDATES_ATTR,
     UpdateTarget,
     applied_optical_min_obs,
     base_tag,
@@ -106,12 +113,10 @@ from tessera_embeddings.storage.update import (
     update_state,
 )
 from tessera_embeddings.storage.zarr_store import (
-    CONCURRENT_WRITER_ERRORS,
     is_missing_repo,
     open_repo,
     open_store_as_zarr_group,
     plain_zarr_storage_options,
-    store_write_retrying,
 )
 from tessera_embeddings.storage.zone_grid import (
     PIXEL_M,
@@ -168,6 +173,10 @@ def zone_live_tile_count(
     cov = open_store_as_zarr_group(land_mask_path, group=zone, get_credentials=get_credentials, region=s3_region)
     return int(narrow_tile_live(np.asarray(cast("zarr.Array", cov["tile_live_2048"]), dtype=bool), tiles).sum())
 
+
+#: How long a provenance thread told to stop is given to end. Its worker processes are torn down at
+#: its next progress check, so this is two of those.
+PROVENANCE_STOP_GRACE_S = 2 * PROGRESS_INTERVAL_S
 
 #: Observations per pixel-year by 20-degree latitude band — the campaign census, from
 #: `context_docs/campaign/campaign-cost-model.md`. Radar is a CMR granule census of OPERA RTC-S1
@@ -490,52 +499,346 @@ class _ProvenanceCell:
     mode: str = "fill"
 
 
-def _publish_provenance(
+#: The cell's fields a pending marker records. Whoever settles it supplies the credentials and region afresh.
+_MARKED = tuple(f.name for f in fields(_ProvenanceCell) if f.name not in ("get_credentials", "s3_region"))
+
+
+class Settlement(NamedTuple):
+    """What settling one pending marker came to, and why when it was not simply settled."""
+
+    status: Literal["settled", "superseded", "left alone", "failed"]
+    reason: str = ""
+
+    def __str__(self) -> str:
+        """``status``, or ``status: reason``."""
+        return f"{self.status}: {self.reason}" if self.reason else self.status
+
+
+#: A run's marker that its provenance record is still owed (:func:`_settle_run`). The name, its place at
+#: ``{staging_base}/{run_id}/`` and ``created_at`` are a contract with yield-embeddings' campaign
+#: health check, which lists these and alerts on an old one.
+PROVENANCE_PENDING = "provenance_pending.json"
+
+#: One provenance run at a time in a process: a host is sized for one provenance run beside one shard write,
+#: and a run's provenance must never run twice at once.
+_PROVENANCE_LOCK = threading.Lock()
+
+
+def _marker_path(staging_base: str, run_id: str) -> tuple[fsspec.AbstractFileSystem, str]:
+    """The filesystem of a zone-year's staging and the path on it of one run's pending marker."""
+    fs, run_dir = fsspec.url_to_fs(f"{staging_base.rstrip('/')}/{run_id}")
+    return fs, f"{run_dir}/{PROVENANCE_PENDING}"
+
+
+def _mark_provenance_pending(
     cell: _ProvenanceCell,
     embedded: Collection[str],
     refused: Collection[str],
     mosaic_snapshots: Mapping[str, str] | None,
-    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
-) -> None:
-    """Publish the run's provenance record beside the registry, BEFORE its shard commit. Raises.
+    **cleanup: bool,
+) -> dict[str, Any] | None:
+    """Write the run's pending marker and return it; ``None``, and nothing written, when no record is owed.
 
-    On every path that commits shards, ahead of the commit, so a committed run always has its record
-    and a failure costs nothing irreversible: the run is not committed, its staging is kept, and its
-    retry publishes again, every write keyed by run id (``context_docs/storage/
-    registry-provenance-plan.md`` §4 rule 3). A record whose run never commits is never read, since a
-    reader reaches a run only through the store's ``source_runs``. Transient storage errors are
-    retried as store writes are; a failed check is not, since it would fail the same way. Nothing is
-    published without a registry, or when the mosaics carry no record.
+    The marker holds what :func:`_settle_run` needs to publish the record without the fill that
+    wrote it: the run, and ``cleanup``, what its fill may delete once the record exists, both of
+    ``cleanup_staging`` and ``cleanup_mosaics``. Credentials
+    are not in it; whoever publishes derives them afresh. Written ONCE per run: a retry finds it and
+    returns it as it is, because the health check ages a marker by when its object was last
+    written, and a rewrite would hide provenance that keeps failing. The first fill's ``cleanup``
+    therefore stands for the run, whatever a retry is told.
     """
     if not cell.registry_root or not cell.staging_base or not mosaic_snapshots:
+        return None
+    fs, path = _marker_path(cell.staging_base, cell.run_id)
+    fs.invalidate_cache()
+    if fs.exists(path):
+        with fs.open(path) as f:
+            return json.load(f)
+    marker = {
+        **{name: getattr(cell, name) for name in _MARKED},
+        "embedded": sorted(embedded),
+        "refused": sorted(refused),
+        "mosaic_snapshots": dict(mosaic_snapshots),
+        "cleanup_staging": cleanup["cleanup_staging"],
+        "cleanup_mosaics": cleanup["cleanup_mosaics"],
+        "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
+    }
+    fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+    with fs.open(path, "w") as f:
+        json.dump(marker, f)
+    return marker
+
+
+def _pending_markers(staging_base: str) -> tuple[fsspec.AbstractFileSystem, list[str]]:
+    """One zone-year's staging filesystem and the pending markers under it, one per run still owed its record."""
+    fs, root = fsspec.url_to_fs(staging_base)
+    fs.invalidate_cache()  # another thread, or a delete outside fsspec, may have changed it since this one listed
+    try:
+        runs = fs.ls(root, detail=False)
+    except FileNotFoundError:
+        return fs, []
+    return fs, [marker for run in runs if fs.exists(marker := f"{run.rstrip('/')}/{PROVENANCE_PENDING}")]
+
+
+def delete_mosaics_unless_pending(
+    mosaic_base: str,
+    staging_base: str,
+    *,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    strict: bool = False,
+) -> None:
+    """Delete a landed zone-year's mosaics, unless a run under its ``staging_base`` still owes its provenance record.
+
+    The record's granule lists are read from the mosaics, so they outlive the cell until it is
+    published; :func:`_settle_run` deletes them then. ``strict`` is :func:`delete_prefix`'s.
+    """
+    if _pending_markers(staging_base)[1]:
+        log.info("Mosaics %s kept: a run under %s still owes its provenance record", mosaic_base, staging_base)
         return
+    delete_prefix(mosaic_base, log=log, strict=strict, all_versions=False)  # campaign buckets are unversioned
+
+
+def _publish_provenance(
+    cell: _ProvenanceCell,
+    embedded: Collection[str],
+    refused: Collection[str],
+    mosaic_snapshots: Mapping[str, str],
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    *,
+    copy_workers: int | None = None,
+    stop: threading.Event | None = None,
+) -> None:
+    """Publish the run's provenance record beside the registry, unless it is already there. Raises.
+
+    Transient storage errors are retried as store writes are; a failed check is not, since it would
+    fail the same way. It waits its turn for :data:`_PROVENANCE_LOCK`, giving up when ``stop`` is set. It
+    looks for the record before it waits, so settling a run already published never queues behind
+    another run's provenance, and again once it holds the lock, so two callers for one run publish once.
+    """
     store_credentials = _store_credentials(cell.store_path, cell.get_credentials)
-    repo = open_global_repo(cell.store_path, get_credentials=store_credentials, region=cell.s3_region)
+    access = ProvenanceAccess(cell.get_credentials, store_credentials, cell.s3_region)
+    registry_root, staging_base = cast(str, cell.registry_root), cast(str, cell.staging_base)
     # Published under the store group, as the registry is: a column half's record sits beside the other half's.
     group_name = group_and_half(cell.zone)[0]
-    group = cast(zarr.Group, zarr.open_group(repo.readonly_session(branch="main").store, mode="r")[group_name])
-    # Scales are (time, y, x) in either band order; embeddings are band-first in v2 (ADR 031).
-    scales = cast(zarr.Array, level0(group)["scales"])
-    run = ProvenanceRun(
-        staging_base=cell.staging_base,
-        registry_root=cell.registry_root,
-        zone=group_name,
-        year=cell.year,
-        run_id=cell.run_id,
-        embedded=sorted(embedded),
-        refused=sorted(refused),
-        mosaic_snapshots=mosaic_snapshots,
-        grid_shape=(int(scales.shape[1]), int(scales.shape[2])),
-        shard_px=shard_pitch(scales),
-        mode=cell.mode,
+    if provenance_published(registry_root, group_name, cell.year, cell.run_id, access):
+        return
+    while not _PROVENANCE_LOCK.acquire(timeout=1.0):
+        if stop is not None and stop.is_set():
+            raise ProvenanceCopyStoppedError(f"{cell.zone}/{cell.year} run {cell.run_id}: stopped before its turn")
+    try:
+        if provenance_published(registry_root, group_name, cell.year, cell.run_id, access):
+            return
+        repo = open_global_repo(cell.store_path, get_credentials=store_credentials, region=cell.s3_region)
+        group = cast(zarr.Group, zarr.open_group(repo.readonly_session(branch="main").store, mode="r")[group_name])
+        # Scales are (time, y, x) in either band order; embeddings are band-first in v2 (ADR 031).
+        scales = cast(zarr.Array, level0(group)["scales"])
+        run = ProvenanceRun(
+            staging_base=staging_base,
+            registry_root=registry_root,
+            zone=group_name,
+            year=cell.year,
+            run_id=cell.run_id,
+            embedded=sorted(embedded),
+            refused=sorted(refused),
+            mosaic_snapshots=mosaic_snapshots,
+            grid_shape=(int(scales.shape[1]), int(scales.shape[2])),
+            shard_px=shard_pitch(scales),
+            mode=cell.mode,
+            fill_zone=cell.zone,
+        )
+        for attempt in provenance_retrying(log):
+            with attempt:
+                publish_provenance(run, access, log, copy_workers=copy_workers, stop=stop)
+    finally:
+        _PROVENANCE_LOCK.release()
+
+
+def _published(
+    cell: _ProvenanceCell,
+    marker: Mapping[str, Any],
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    **publishing: Any,  # noqa: ANN401 — `_publish_provenance`'s `copy_workers` and `stop`
+) -> bool:
+    """Publish the marked run's record; ``False`` when that failed, which is logged, or was stopped."""
+    try:
+        _publish_provenance(cell, marker["embedded"], marker["refused"], marker["mosaic_snapshots"], log, **publishing)
+    except ProvenanceCopyStoppedError:
+        return False
+    except Exception:
+        log.exception(
+            "Provenance FAILED for zone=%s year=%d run_id=%s: the run's marker, staging and mosaics are "
+            "kept until the sweep-pending-provenance flow runs it again.",
+            *(cell.zone, cell.year, cell.run_id),
+        )
+        return False
+    return True
+
+
+def _run_recorded(cell: _ProvenanceCell) -> Literal["recorded", "superseded", "unrecorded"]:
+    """How the store records ``cell``'s run, for :func:`_settle_run`.
+
+    Recorded: its zone-year is complete with the run in it, as the year's run, one a refill
+    replaced, or an update. Superseded: a fill's run missing from a complete zone-year, which
+    another run finished. The completeness mark and the run record land in one commit.
+    """
+    node = _open_zone(cell.store_path, cell.zone, get_credentials=cell.get_credentials, s3_region=cell.s3_region)[2]
+    if node is None or not cell_complete(node, cell.year, group_and_half(cell.zone)[1]):
+        return "unrecorded"
+    heads = year_runs(node.attrs.get("runs"), cell.year)
+    updates = cast(dict, node.attrs.get(UPDATES_ATTR) or {}).get(str(cell.year), [])
+    replaced = [entry for head in heads for entry in head.get("previous", [])]
+    if any(entry.get("run_id") == cell.run_id for entry in (*heads, *replaced, *updates)):
+        return "recorded"
+    return "superseded" if cell.mode == "fill" else "unrecorded"
+
+
+def _settle_run(
+    cell: _ProvenanceCell,
+    marker: Mapping[str, Any],
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    *,
+    copy_workers: int | None = None,
+) -> Settlement:
+    """Finish what one marked run still owes and return what happened. Never raises.
+
+    The one place a marked run's staging and mosaics are deleted, and only on what storage says:
+
+    - **The store does not record the zone-year complete** (:func:`_run_recorded`), or the run is
+      an update's and is not in it: left alone. A re-run would resume from its staging, whether or
+      not its record is already published.
+    - **Superseded, a fill's run whose zone-year another run completed:** it owes no record, so
+      none is published, and its marker, staging and mosaics go as a recorded run's do.
+    - **Recorded, no record yet:** the record is published first (:func:`_publish_provenance`).
+    - **Recorded, with its record:** the marker goes, then what the marker says its fill may
+      delete: the run's staging, then the zone-year's mosaics once no run of it is marked. The
+      marker goes first because mosaics are never deleted under one; if a delete then fails the
+      marker is written back, so the run is still owed its cleanup and nothing reclaims its mosaics.
+
+    A failure is logged and leaves the run marked, so running this again is how it is retried.
+    """
+    outcome = Settlement("failed", "see the log; the run is kept as it was")
+    try:
+        if (recorded := _run_recorded(cell)) == "unrecorded":
+            return Settlement("left alone", "the store does not record its zone-year complete with this run in it")
+        if recorded == "recorded" and not _published(cell, marker, log, copy_workers=copy_workers):
+            return outcome
+        staging_base = cast(str, cell.staging_base)
+        fs, path = _marker_path(staging_base, cell.run_id)
+        fs.rm(path)
+        try:
+            if marker["cleanup_staging"]:
+                ZarrWriter(staging_base).cleanup_staging(cell.run_id, log)
+            if marker["cleanup_mosaics"]:
+                mosaic_base = next(iter(marker["mosaic_snapshots"])).rstrip("/").rsplit("/", 1)[0]
+                delete_mosaics_unless_pending(mosaic_base, staging_base, log=log, strict=True)
+        except Exception:
+            fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+            with fs.open(path, "w") as f:
+                json.dump(marker, f)
+            raise
+        outcome = Settlement("settled") if recorded == "recorded" else Settlement("superseded", "no record owed")
+        log.info("Provenance %s for zone=%s year=%d run_id=%s", outcome, cell.zone, cell.year, cell.run_id)
+    except Exception:
+        log.exception(
+            "Could not settle the pending provenance of zone=%s year=%d run_id=%s; what is left of its run is kept",
+            *(cell.zone, cell.year, cell.run_id),
+        )
+    return outcome
+
+
+def settle_provenance(
+    staging_bases: Iterable[str],
+    access: ProvenanceAccess | None = None,
+    *,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    copy_workers: int | None = None,
+    busy: Callable[[str, int], str | None] | None = None,
+) -> dict[str, Settlement]:
+    """Settle every pending marker under these staging prefixes (:func:`_settle_run`); each one's outcome, by path.
+
+    Never raises. ``busy(zone, year)`` giving a reason leaves a marker alone; it is asked before
+    the store is read, so a fill that completes the zone-year later was already seen. ``access``
+    gives the buckets' credentials, as its ``mosaic_credentials``, and the region.
+    """
+    access, outcomes = access or ProvenanceAccess(), dict[str, Settlement]()
+    for staging_base in staging_bases:
+        try:
+            fs, markers = _pending_markers(staging_base)
+        except Exception:
+            log.exception("Could not list pending provenance under %s", staging_base)
+            outcomes[staging_base] = Settlement("failed", "its markers could not be listed")
+            continue
+        for path in markers:
+            outcomes[path] = Settlement("failed", "its marker or the fills still running could not be read")
+            try:
+                with fs.open(path) as f:
+                    marker = json.load(f)
+                cell = _ProvenanceCell(
+                    **{name: marker[name] for name in _MARKED},
+                    get_credentials=access.mosaic_credentials,
+                    s3_region=access.s3_region,
+                )
+                if busy is not None and (reason := busy(cell.zone, cell.year)):
+                    outcomes[path] = Settlement("left alone", reason)
+                else:
+                    outcomes[path] = _settle_run(cell, marker, log, copy_workers=copy_workers)
+            except Exception:
+                log.exception("Could not read the pending provenance at %s; its run is kept", path)
+    return outcomes
+
+
+@contextmanager
+def _provenance_beside_the_write(
+    cell: _ProvenanceCell,
+    marker: Mapping[str, Any] | None,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    *,
+    defer: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
+    copy_workers: int | None = None,
+) -> Generator[bool]:
+    """Run the marked run's provenance on a thread beside the block, which writes, commits and tags without waiting.
+
+    Yields whether it did: ``False`` when ``marker`` is ``None``, a run that owes no record. The
+    thread settles the run (:func:`_settle_run`) once provenance and the block have both ended
+    cleanly. A failed block stops provenance, waits up to :data:`PROVENANCE_STOP_GRACE_S` for it,
+    and deletes nothing. After a clean block the thread and its stop event go to ``defer``, whose
+    caller joins it, or it is joined here.
+    """
+    if marker is None:
+        yield False
+        return
+    stop, ended = threading.Event(), threading.Event()
+
+    def _publish_then_settle() -> None:
+        if not _published(cell, marker, log, copy_workers=copy_workers, stop=stop):
+            return
+        ended.wait()
+        if not stop.is_set():
+            _settle_run(cell, marker, log)
+
+    # A daemon, so provenance that never returns cannot keep the process alive past its caller's bounded join.
+    thread = threading.Thread(
+        target=_publish_then_settle, name=f"provenance-{cell.zone}-{cell.year}-{cell.run_id}", daemon=True
     )
-    access = ProvenanceAccess(cell.get_credentials, store_credentials, cell.s3_region)
-    retrying = store_write_retrying(log).copy(
-        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, ProvenanceCheckError))
-    )
-    for attempt in retrying:
-        with attempt:
-            publish_provenance(run, access, log)
+    thread.start()
+    try:
+        yield True
+    except BaseException as exc:
+        log.error(
+            "The fill of %s-%d run %s failed (%r); stopping its provenance and waiting for it",
+            *(cell.zone, cell.year, cell.run_id, exc),
+        )
+        stop.set()
+        ended.set()
+        thread.join(PROVENANCE_STOP_GRACE_S)  # it may still be opening its inputs; a daemon, it dies with the process
+        if thread.is_alive():
+            log.error("Provenance of %s-%d run %s did not stop in time; leaving it", cell.zone, cell.year, cell.run_id)
+        raise
+    ended.set()
+    if defer is None:
+        thread.join()
+    else:
+        defer((thread, stop))
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -1287,7 +1590,14 @@ def assemble_zone_year(
     optical_min_obs: int | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
+    # Takes the thread running a landed cell's provenance, so this returns without waiting for it.
+    # The caller must join it before the process ends. None joins it here.
+    defer_provenance: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
     cleanup_staging: bool = True,
+    # Delete the zone-year's mosaics too once its provenance record is published. For a caller whose
+    # own mosaic delete skips a zone-year with a pending marker (`delete_mosaics_unless_pending`).
+    cleanup_mosaics: bool = False,
     # How to run the staging delete. None runs it INLINE, which on the trailing-assembly thread
     # makes the next cell's assembly wait out a multi-terabyte delete — measured at ~2 h per
     # cell in production. A caller with a pool passes its `submit` here and gets its assembly
@@ -1311,17 +1621,35 @@ def assemble_zone_year(
     and the all-skipped path so the drill does not depend on which one a cell takes. Inert
     unless the run was armed for a fault this path hosts and for this cell
     (:mod:`tessera_embeddings.config.fault_injection`).
+
+    A run whose mosaics carry the provenance record has it published beside its shard write, on
+    ``provenance_copy_workers`` processes, and its staging is then deleted by provenance's thread,
+    not by ``defer_cleanup`` (:func:`_settle_run`).
     """
     _check_assembly_workers(n_assembly_workers)
     if handoff.done is not None:
         return handoff.done
     zone, year, run_id, t0 = handoff.zone, handoff.year, handoff.run_id, handoff.t0
     cell = _ProvenanceCell(store_path, staging_base, registry_root, zone, year, run_id, get_credentials, s3_region)
+    carried = bool(handoff.mosaic_snapshots) and mosaics_carry_provenance(
+        cast("Mapping[str, str]", handoff.mosaic_snapshots), get_credentials=get_credentials, s3_region=s3_region
+    )
     # Recorded with the run, so the registry can tell which runs' pixels have a provenance record.
-    if handoff.mosaic_snapshots and mosaics_carry_provenance(
-        handoff.mosaic_snapshots, get_credentials=get_credentials, s3_region=s3_region
-    ):
+    if carried:
         input_coverage = {**(input_coverage or {}), "provenance_version": PROVENANCE_VERSION}
+    snapshots = handoff.mosaic_snapshots if carried else None
+
+    def beside(
+        cell: _ProvenanceCell, embedded: Collection[str], refused: Collection[str]
+    ) -> AbstractContextManager[bool]:
+        """The run's provenance, marked pending and then run around its write, commit and tag."""
+        marker = _mark_provenance_pending(
+            cell, embedded, refused, snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
+        )
+        return _provenance_beside_the_write(
+            cell, marker, log, defer=defer_provenance, copy_workers=provenance_copy_workers
+        )
+
     summary, live, results = handoff.summary, handoff.live, handoff.results
     writer = ZarrWriter(staging_base)
 
@@ -1336,7 +1664,8 @@ def assemble_zone_year(
         """Hand the staging delete to the caller's pool, or run it here if it has none.
 
         Called only after the cell is marked and tagged, so deferring changes when the bytes
-        go, never whether the cell landed.
+        go, never whether the cell landed. Never for a run marked as owing its provenance record:
+        provenance reads its staging, and deletes it once the record exists.
         """
         if defer_cleanup is None:
             _cleanup()
@@ -1357,6 +1686,7 @@ def assemble_zone_year(
             fault=fault,
             input_coverage=input_coverage,
             cleanup=_run_cleanup,
+            beside=beside,
         )
 
     staged_labels = writer.verify_staged_completeness(run_id, live, log=log)
@@ -1373,62 +1703,62 @@ def assemble_zone_year(
         #
         # Mark + tag FIRST, clean up after (matching the data path): a crash after cleanup but
         # before the tag would force full re-inference just to regenerate zero-byte markers.
-        if live:
-            # Before the commit, so a committed run always has its record (_publish_provenance).
-            _publish_provenance(cell, [], [c.label for c in live], handoff.mosaic_snapshots, log)
-            # The fill write and the completion mark land together in one call, so the year
-            # can never be marked empty over shards this run did not clear.
-            snapshot = writer.assemble_global(
-                store_path,
-                zone,
-                year=year,
-                run_id=run_id,
-                n_workers=n_assembly_workers or AssemblyConfig().compute_n_workers(len(live)),
-                staged_labels=(),
-                skipped_labels=sorted(c.label for c in live),
-                # THE CELL WITH THE MOST TO SAY. Every live tile refused, so this branch holds
-                # the richest refusal record a cell can produce; omitting the registry root
-                # here wrote no run file, `empty=True` also drops the pooled summary from the
-                # year's provenance, and staging cleanup then destroyed the only surviving
-                # account of which tiles were thin, unimaged or radar-free.
-                registry_root=registry_root,
-                optical_min_obs=optical_min_obs,
-                empty=True,
-                # The STORE's credential: assemble_global uses it only to open the global store and
-                # to write the registry run file beside it — both live in the store's own bucket.
-                get_credentials=_store_credentials(store_path, get_credentials),
-                s3_region=s3_region,
-                log=log,
-                fault=fault,
-                input_coverage=input_coverage,
+        # A refused shard may still have staged its coverage-only record, so this path owes one too.
+        with beside(cell, [], [c.label for c in live]) if live else nullcontext(False) as marked:
+            if live:
+                # The fill write and the completion mark land together in one call, so the year
+                # can never be marked empty over shards this run did not clear.
+                snapshot = writer.assemble_global(
+                    store_path,
+                    zone,
+                    year=year,
+                    run_id=run_id,
+                    n_workers=n_assembly_workers or AssemblyConfig().compute_n_workers(len(live)),
+                    staged_labels=(),
+                    skipped_labels=sorted(c.label for c in live),
+                    # THE CELL WITH THE MOST TO SAY. Every live tile refused, so this branch holds
+                    # the richest refusal record a cell can produce; omitting the registry root
+                    # here wrote no run file, `empty=True` also drops the pooled summary from the
+                    # year's provenance, and staging cleanup then destroyed the only surviving
+                    # account of which tiles were thin, unimaged or radar-free.
+                    registry_root=registry_root,
+                    optical_min_obs=optical_min_obs,
+                    empty=True,
+                    # The STORE's credential: assemble_global uses it only to open the global store and
+                    # to write the registry run file beside it — both live in the store's own bucket.
+                    get_credentials=_store_credentials(store_path, get_credentials),
+                    s3_region=s3_region,
+                    log=log,
+                    fault=fault,
+                    input_coverage=input_coverage,
+                )
+                # Before the tag, not after it: a deliberate refill FAILS at the tag step by design,
+                # once its data and run file have landed, and the master must still learn of it.
+                _merge_registry_master(
+                    registry_root,
+                    store_path,
+                    zone,
+                    year,
+                    run_id,
+                    get_credentials=get_credentials,
+                    s3_region=s3_region,
+                    log=log,
+                )
+            else:
+                # No live tiles at all: nothing was ever written here, so there is nothing to
+                # clear and the attrs alone are the whole job.
+                snapshot = mark_zone_year_empty(
+                    open_global_repo(
+                        store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
+                    ),
+                    zone,
+                    year,
+                    run_id=run_id,
+                )
+            repo = open_global_repo(
+                store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
             )
-            # Before the tag, not after it: a deliberate refill FAILS at the tag step by design,
-            # once its data and run file have landed, and the master must still learn of it.
-            _merge_registry_master(
-                registry_root,
-                store_path,
-                zone,
-                year,
-                run_id,
-                get_credentials=get_credentials,
-                s3_region=s3_region,
-                log=log,
-            )
-        else:
-            # No live tiles at all: nothing was ever written here, so there is nothing to
-            # clear and the attrs alone are the whole job.
-            snapshot = mark_zone_year_empty(
-                open_global_repo(
-                    store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
-                ),
-                zone,
-                year,
-                run_id=run_id,
-            )
-        repo = open_global_repo(
-            store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
-        )
-        tag = tag_zone_year(repo, zone, year, snapshot_id=snapshot)
+            tag = tag_zone_year(repo, zone, year, snapshot_id=snapshot)
         result = {
             **summary,
             "empty": True,
@@ -1437,7 +1767,8 @@ def assemble_zone_year(
             "skipped": sum(r["status"] == "skipped" for r in results),
             "elapsed_sec": time.monotonic() - t0,
         }
-        _run_cleanup()
+        if not marked:  # a marked run's staging goes once its record exists
+            _run_cleanup()
         log.info(
             "Zone %s year %d: all %d live tiles skipped — marked complete empty (%s)",
             zone,
@@ -1483,36 +1814,37 @@ def assemble_zone_year(
             radar_coverage["s1_thin_below_obs"],
             radar_coverage["tiles_fully_s1_free"],
         )
-    _publish_provenance(cell, staged_labels, skipped_labels, handoff.mosaic_snapshots, log)
-    snapshot = writer.assemble_global(
-        store_path,
-        zone,
-        year=year,
-        registry_root=registry_root,
-        optical_min_obs=optical_min_obs,
-        embedded_records=embedded_records,
-        run_id=run_id,
-        n_workers=n_workers,
-        staged_labels=staged_labels,
-        skipped_labels=skipped_labels,
-        radar_coverage=radar_coverage,
-        # The STORE's credential: assemble_global uses it only to open the global store and to
-        # write the registry run file beside it — both live in the store's own bucket.
-        get_credentials=_store_credentials(store_path, get_credentials),
-        s3_region=s3_region,
-        log=log,
-        fault=fault,
-        input_coverage=input_coverage,
-    )
-    # Before the tag, as on the all-refused branch: a deliberate refill fails at the tag step.
-    _merge_registry_master(
-        registry_root, store_path, zone, year, run_id, get_credentials=get_credentials, s3_region=s3_region, log=log
-    )
-    repo = open_global_repo(
-        store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
-    )
-    tag = tag_zone_year(repo, zone, year, snapshot_id=snapshot)
-    _run_cleanup()
+    with beside(cell, staged_labels, skipped_labels) as marked:
+        snapshot = writer.assemble_global(
+            store_path,
+            zone,
+            year=year,
+            registry_root=registry_root,
+            optical_min_obs=optical_min_obs,
+            embedded_records=embedded_records,
+            run_id=run_id,
+            n_workers=n_workers,
+            staged_labels=staged_labels,
+            skipped_labels=skipped_labels,
+            radar_coverage=radar_coverage,
+            # The STORE's credential: assemble_global uses it only to open the global store and to
+            # write the registry run file beside it — both live in the store's own bucket.
+            get_credentials=_store_credentials(store_path, get_credentials),
+            s3_region=s3_region,
+            log=log,
+            fault=fault,
+            input_coverage=input_coverage,
+        )
+        # Before the tag, as on the all-refused branch: a deliberate refill fails at the tag step.
+        _merge_registry_master(
+            registry_root, store_path, zone, year, run_id, get_credentials=get_credentials, s3_region=s3_region, log=log
+        )
+        repo = open_global_repo(
+            store_path, get_credentials=_store_credentials(store_path, get_credentials), region=s3_region
+        )
+        tag = tag_zone_year(repo, zone, year, snapshot_id=snapshot)
+    if not marked:  # a marked run's staging goes once its record exists
+        _run_cleanup()
 
     return {
         **summary,
@@ -1540,6 +1872,7 @@ def _assemble_update(
     fault: ArmedFault | None,
     input_coverage: dict | None,
     cleanup: Callable[[], None],
+    beside: Callable[..., Any],  # `assemble_zone_year`'s `beside`: the marker, then `_provenance_beside_the_write`
 ) -> dict[str, Any]:
     """The assembly phase of a targeted update: write its shards, record it, keep the rest.
 
@@ -1581,56 +1914,64 @@ def _assemble_update(
         committed.update(commit)  # the shard commit, which stamps the merged tiles' run file
         return commit_update_record(repo, zone, year_label, commit, record=record)
 
+    marked = False
     if staged or cleared:
-        # The update's own record, cut to the pixels it wrote, before the commit as a fill's is.
-        _publish_provenance(cell, staged, skipped, handoff.mosaic_snapshots, log)
-        snapshot = writer.assemble_global(
-            store_path,
-            zone,
-            year=year,
-            run_id=run_id,
-            n_workers=n_assembly_workers or AssemblyConfig().compute_n_workers(len(staged) + len(cleared)),
-            staged_labels=staged,
-            # None, not empty, when keeping: assembly then writes the staged tiles alone and clears nothing.
-            skipped_labels=cleared or None,
-            radar_coverage=radar_coverage,
-            registry_root=None if merged else registry_root,
-            optical_min_obs=optical_min_obs,
-            embedded_records=None
-            if merged
-            else {
-                str(r["chunk"]): r["coverage"]
-                for r in results
-                if r.get("status") == "success" and isinstance(r.get("coverage"), dict) and r.get("chunk")
-            },
-            pixels={c.label: c.pixels for c in live if c.pixels is not None and c.label in staged} or None,
-            commit_attrs=_record,
-            update_name=update.name,
-            get_credentials=store_credentials,
-            s3_region=s3_region,
-            log=log,
-            fault=fault,
-            input_coverage=input_coverage,
-        )
-        if merged and registry_root:
-            _publish_merged_rows(
-                writer,
-                registry_root,
+        # The update's own record, cut to the pixels it wrote, published beside its write as a fill's is.
+        with beside(cell, staged, skipped) as marked:
+            snapshot = writer.assemble_global(
                 store_path,
-                group,
-                year,
-                run_id,
-                committed_at=committed["committed_at"],
-                labels=sorted(staged),
+                zone,
+                year=year,
+                run_id=run_id,
+                n_workers=n_assembly_workers or AssemblyConfig().compute_n_workers(len(staged) + len(cleared)),
+                staged_labels=staged,
+                # None, not empty, when keeping: assembly then writes the staged tiles alone and clears nothing.
+                skipped_labels=cleared or None,
+                radar_coverage=radar_coverage,
+                registry_root=None if merged else registry_root,
                 optical_min_obs=optical_min_obs,
+                embedded_records=None
+                if merged
+                else {
+                    str(r["chunk"]): r["coverage"]
+                    for r in results
+                    if r.get("status") == "success" and isinstance(r.get("coverage"), dict) and r.get("chunk")
+                },
+                pixels={c.label: c.pixels for c in live if c.pixels is not None and c.label in staged} or None,
+                commit_attrs=_record,
                 update_name=update.name,
                 get_credentials=store_credentials,
                 s3_region=s3_region,
                 log=log,
+                fault=fault,
+                input_coverage=input_coverage,
             )
-        _merge_registry_master(
-            registry_root, store_path, zone, year, run_id, get_credentials=get_credentials, s3_region=s3_region, log=log
-        )
+            if merged and registry_root:
+                _publish_merged_rows(
+                    writer,
+                    registry_root,
+                    store_path,
+                    group,
+                    year,
+                    run_id,
+                    committed_at=committed["committed_at"],
+                    labels=sorted(staged),
+                    optical_min_obs=optical_min_obs,
+                    update_name=update.name,
+                    get_credentials=store_credentials,
+                    s3_region=s3_region,
+                    log=log,
+                )
+            _merge_registry_master(
+                registry_root,
+                store_path,
+                zone,
+                year,
+                run_id,
+                get_credentials=get_credentials,
+                s3_region=s3_region,
+                log=log,
+            )
     else:
         snapshot = commit_update_record(
             open_global_repo(store_path, get_credentials=store_credentials, region=s3_region),
@@ -1638,7 +1979,8 @@ def _assemble_update(
             year,
             record=record,
         )
-    cleanup()
+    if not marked:  # a marked run's staging goes once its record exists
+        cleanup()
     log.info(
         "Zone %s year %d: update %s wrote %d tile(s), kept %d, cleared %d (snapshot %s)",
         zone,

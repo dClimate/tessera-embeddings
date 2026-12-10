@@ -71,7 +71,7 @@ from tessera_embeddings.orchestration.prefect.flows._child_runs import (
     child_run_tag,
     make_child_cancel_hook,
 )
-from tessera_embeddings.orchestration.prefect.flows._fleet_gate import FleetGate, pause_signal
+from tessera_embeddings.orchestration.prefect.flows._fleet_gate import FleetGate, fair_share_width, pause_signal
 from tessera_embeddings.orchestration.prefect.flows._overrides import set_overrides
 from tessera_embeddings.orchestration.prefect.flows._ray_lifecycle import (
     activate,
@@ -86,16 +86,19 @@ from tessera_embeddings.orchestration.prefect.flows.run_global_campaign import (
     _resolve_env_image_uri,
     _staging_run_id,
 )
+from tessera_embeddings.orchestration.runners.ordered_pool import OrderedPool
 from tessera_embeddings.orchestration.runners.sequential_fill import (
     PreparedCell,
     SequentialCell,
     TrailingAssemblyWedgedError,
     fill_zones_sequential,
+    join_provenance,
 )
 from tessera_embeddings.orchestration.runners.zone_fill import (
     ZonePlan,
     assemble_zone_year,
     assert_calendar_year_window,
+    delete_mosaics_unless_pending,
     fill_zone_year,
     plan_zone_inference,
     zone_live_tile_count,
@@ -103,7 +106,6 @@ from tessera_embeddings.orchestration.runners.zone_fill import (
     zone_year_on_axis,
 )
 from tessera_embeddings.storage.global_store import open_global_repo, store_model_version
-from tessera_embeddings.storage.object_store import delete_prefix
 from tessera_embeddings.storage.update import (
     applied_optical_min_obs,
     check_no_tightening,
@@ -142,13 +144,14 @@ class _DeploymentCellInputs:
     known while it executes: ``shutdown`` can cancel every in-flight ingest instead of
     orphaning children that keep writing after the parent failed (a quick retry would then
     race the orphan on the same mosaic prefix). The flow submits every cell of a cluster at
-    once; ``max_parallel`` (``1 + look_ahead``, this cluster's share of the fleet-wide ingest
-    cap) sizes the executor, so that many run at a time, and the cluster requests GPUs as soon
-    as any one mosaic lands (``wait_first``), or after an optional hold for a backlog
-    (``hold_for_backlog``). The hard ceiling is ``ingest_limit_name``, a
-    Prefect global concurrency limit shared by every cluster; the clusters are separate flow
-    runs, so only a server-side gate can bound them together. ``cleanup`` deletes only mosaics
-    THIS adapter produced (a cell never started here is someone else's input).
+    once into an :class:`OrderedPool`, which runs ``width()`` of them at a time in submission
+    (densest-first) order, re-reading the width as it goes (on a campaign, :func:`fair_share_width`),
+    and the cluster requests GPUs as soon as any one mosaic lands (``wait_first``), or after an
+    optional hold for a backlog (``hold_for_backlog``). The hard ceiling is ``ingest_limit_name``,
+    a Prefect global concurrency limit shared by every cluster; the clusters are separate flow
+    runs, so only a server-side gate can bound them together, and only admitted cells reach it.
+    ``cleanup`` deletes only mosaics THIS adapter produced (a cell never started here is someone
+    else's input).
 
     Each ingest run is created as a subflow of the fill (``_dispatch_and_wait``), so the UI lists
     it under the fill. Cancellation does not rely on that link: a crashed fill gets no
@@ -161,8 +164,9 @@ class _DeploymentCellInputs:
         deployment: str,
         params_for: Callable[[str, int], dict[str, Any]],
         inputs_bucket: str,
+        staging_root: str,
         cleanup_mosaics: bool,
-        max_parallel: int,
+        width: Callable[[], int],
         log: logging.Logger | logging.LoggerAdapter[logging.Logger],
         child_tag: str | None = None,
         ingest_limit_name: str | None = None,
@@ -170,6 +174,7 @@ class _DeploymentCellInputs:
         self._deployment = deployment
         self._params_for = params_for
         self._inputs_bucket = inputs_bucket
+        self._staging_root = staging_root
         self._cleanup_mosaics = cleanup_mosaics
         self._log = log
         self._ingest_limit_name = ingest_limit_name
@@ -178,10 +183,7 @@ class _DeploymentCellInputs:
         # by tag, since the in-process shutdown() never runs when Prefect kills the flow
         # process. Mirrors the Ray terminate-instances-by-tag pattern.
         self._child_tag = child_tag
-        # Kept, not just handed to the executor: it is also the failure quorum ``wait_first``
-        # aborts on — see there for why that must not be the whole list.
-        self._max_parallel = max(1, max_parallel)
-        self._executor = ThreadPoolExecutor(max_workers=self._max_parallel, thread_name_prefix="cell-ingest")
+        self._pool = OrderedPool(width, name="cell-ingest")
         self._futures: dict[tuple[str, int], Future[None]] = {}
         self._lock = threading.Lock()
         self._inflight: dict[tuple[str, int], Any] = {}  # (zone, year) → flow-run id
@@ -192,12 +194,12 @@ class _DeploymentCellInputs:
     def _run(self, zone: str, year: int) -> None:
         """Hold a fleet-wide ingest slot for this zone, then dispatch and poll it.
 
-        The slot is the ONLY thing limiting how many zones ingest at once: every cluster
-        submits all of its zones immediately, and the gate decides how many actually start,
-        so the rest wait here. Held across the whole ingest (dispatch through terminal
-        state), because that is the window in which the zone owns a Dask cluster. A Prefect
-        GLOBAL limit rather than a local semaphore, because the clusters are separate flow
-        runs on separate machines and nothing in-process can see across them.
+        The slot is the fleet-wide ceiling: the pool admits this fill's share of its zones, and
+        the gate bounds the fleet as a whole, so an admitted cell may still wait here. Held
+        across the whole ingest (dispatch through terminal state), because that is the window
+        in which the zone owns a Dask cluster. A Prefect GLOBAL limit rather than a local
+        semaphore, because the clusters are separate flow runs on separate machines and
+        nothing in-process can see across them.
 
         **This is also the campaign's pause lever.** Lowering the limit to zero makes every
         stream HOLD here — the cell in flight finishes, no new cell is taken up, and nothing
@@ -302,7 +304,7 @@ class _DeploymentCellInputs:
 
     def start(self, zone: str, year: int) -> None:
         if (zone, year) not in self._futures:
-            self._futures[(zone, year)] = self._executor.submit(self._run, zone, year)
+            self._futures[(zone, year)] = self._pool.submit(self._run, zone, year)
 
     def wait(self, zone: str, year: int, stop: threading.Event | None = None) -> None:
         self.start(zone, year)
@@ -335,20 +337,19 @@ class _DeploymentCellInputs:
         mosaic that does not exist. Whichever sibling lands first is real, and the failure
         still surfaces when the runner reaches that cell.
 
-        Once every cell of the FIRST WAVE — the first ``max_parallel`` of ``cells``, the ones
-        the pool starts — has failed, this RAISES rather than blocking on the rest or
-        nominating one of the failures: reporting a failed cell as landed sends the caller
-        straight into ``ray up``, five to ten minutes of billed GPU bringup for a mosaic that
-        does not exist. Nothing is lost — the underlying ingest error is chained as the cause,
-        and the priming this call belongs to runs inside the flow's shutdown guard, so the
-        started children are still cancelled on the way out.
+        Once every cell of the FIRST WAVE has failed, this RAISES rather than blocking on the
+        rest or nominating one of the failures: reporting a failed cell as landed sends the
+        caller straight into ``ray up``, billed GPU bringup for a mosaic that does not exist.
+        Nothing is lost: the ingest error is chained as the cause, and the priming this call
+        belongs to runs inside the flow's shutdown guard, so started children are cancelled.
 
-        The quorum is that named wave, NOT the whole list (which would hold a systematic
-        failure through wave after wave before surfacing it) and NOT a running failure count.
-        The count is the subtler trap: the executor starts a queued cell as soon as a worker
-        frees, so fast failures accumulate across waves while a slow first-wave cell is still
-        running and about to succeed — aborting there cancels the very ingest that was going
-        to land.
+        The first wave is what the pool had ADMITTED when the first failure settled (an
+        admitted cell's future is running or settled, a queued one pending), then frozen. Not a
+        width reading, which moves both ways during priming; not every admitted cell, since
+        each failure frees a slot for a successor and a systemic failure would walk the whole
+        list; and not a failure count, which aborts while a slow first-wave cell may still land.
+        Accepted: a limit raised after the first failure does not extend the wave, so a wrong
+        abort is possible there, costing one fill restart over resumable ingests.
 
         ``None`` therefore means one thing only: the wait timed out (or no cell of ``cells``
         was ever started).
@@ -358,12 +359,8 @@ class _DeploymentCellInputs:
             return None
         deadline = None if timeout is None else time.monotonic() + timeout
         pending = set(futs)
-        # The abort quorum is the fully-failed FIRST WAVE — the cells the pool starts first, so
-        # "all failed" cannot be true while any might still succeed. See the docstring for why
-        # neither the whole list nor a running failure total works.
-        ordered = [c for c in cells if c in self._futures]
-        first_wave = {self._futures[c] for c in ordered[: self._max_parallel]}
-        failed_first_wave: set[Future[None]] = set()
+        failed: set[Future[None]] = set()
+        wave: set[Future[None]] | None = None
         while pending:
             budget = None if deadline is None else max(0.0, deadline - time.monotonic())
             done, pending = wait(pending, timeout=budget, return_when=FIRST_COMPLETED)
@@ -377,14 +374,15 @@ class _DeploymentCellInputs:
                         return futs[fut]
                 except CancelledError:
                     pass
-                if fut in first_wave:
-                    failed_first_wave.add(fut)
-            if failed_first_wave == first_wave:
-                # EVERY first-wave failure, not this iteration's `done`: the loop drains
-                # `pending` over several waits, so `done` holds only whatever settled last, and
-                # reporting that makes a whole pool's failure read as one cell — hiding the
-                # extent and, when they failed for one shared reason, the cause.
-                self._raise_window_all_failed(futs, failed_first_wave)
+                failed.add(fut)
+            if wave is None:  # frozen at the first failure (see the docstring)
+                wave = {f for f in futs if f.running() or f.done()}
+            if wave <= failed:
+                # EVERY failure, not this iteration's `done`: the loop drains `pending` over
+                # several waits, so `done` holds only whatever settled last, and reporting that
+                # makes a whole pool's failure read as one cell — hiding the extent and, when
+                # they failed for one shared reason, the cause.
+                self._raise_window_all_failed(futs, failed)
         return None
 
     @staticmethod
@@ -450,17 +448,21 @@ class _DeploymentCellInputs:
         failures accumulate every cluster's mosaic off-budget. The runner catches this and
         leaks the cell loudly rather than failing it — the cell has already landed — but only
         if the failure reaches it.
+
+        A cell with a run still owing its provenance record keeps its mosaics and returns cleanly
+        (``zone_fill._settle_run`` deletes them), so they can outlive the budget slot the runner
+        then frees; accepted, because provenance takes less time than a cell's inference.
         """
         if (zone, year) not in self._futures or not self._cleanup_mosaics:
             return
-        delete_prefix(
+        # Versioning is OFF on the campaign buckets, which is what makes the strict read-back
+        # trustworthy: on a versioned bucket it would report a clean prefix from delete markers
+        # alone and release the retention slot.
+        delete_mosaics_unless_pending(
             f"{self._inputs_bucket.rstrip('/')}/mosaics/{zone}/{year}",
+            f"{self._staging_root}/{zone}/{year}",
             log=self._log,
             strict=True,
-            # Versioning is OFF on the campaign buckets, which is what makes the strict
-            # read-back trustworthy: on a versioned bucket this combination would report a
-            # clean prefix from delete markers alone and release the retention slot.
-            all_versions=False,
         )
 
     def discard(self, zone: str, year: int) -> None:
@@ -525,7 +527,7 @@ class _DeploymentCellInputs:
     def cancel_unstarted(self, cells: Iterable[tuple[str, int]] | None = None) -> int:
         """Cancel queued ingests that have not begun, and forget them. Returns how many.
 
-        ``Future.cancel()`` succeeds only for a task still sitting in the pool's queue, so a
+        ``Future.cancel()`` succeeds only for a cell still queued in the pool, so a
         running or finished ingest is untouched — this drops work, never interrupts it.
 
         ``cells`` restricts it to those keys; ``None`` means every cell. Both callers exist
@@ -578,7 +580,7 @@ class _DeploymentCellInputs:
         self._stopping.set()
         with self._lock:
             inflight = dict(self._inflight)
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._pool.close()
         if not inflight:
             return
         try:
@@ -668,6 +670,21 @@ def _ingest_child_tag(flow_run_id: object) -> str | None:
     return child_run_tag(_INGEST_TAG_PREFIX, flow_run_id)
 
 
+def _ingest_width(
+    limit_name: str | None,
+    share_of: int | None,
+    share_slot: int | None,
+    look_ahead: int,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+) -> Callable[[], int]:
+    """The ingest pool's width: this fill's share of the live gate, or ``1 + look_ahead`` without one."""
+    if share_of is not None and not (share_slot is not None and 0 <= share_slot < share_of):
+        raise ValueError(f"ingest_share_slot must be in [0, {share_of}), got {share_slot}")
+    if limit_name and share_of is not None and share_slot is not None:
+        return fair_share_width(limit_name, (share_slot, share_of), initial=1 + look_ahead, log=log)
+    return lambda: 1 + look_ahead
+
+
 #: The in-process ``inputs.shutdown()`` covers normal failure paths; a cancelled or crashed
 #: flow is killed before its ``finally`` runs, and its child ingests keep writing the mosaic prefix
 #: a retry will race: their subflow link gets no server-side cancellation when the parent crashed.
@@ -705,6 +722,7 @@ def fill_zones_sequential_flow(
     s3_region: str | None = None,
     cleanup_staging: bool = True,
     n_assembly_workers: int | None = None,
+    provenance_copy_workers: int | None = None,
     allow_partial_window: bool = False,
     allow_s2_only: bool = False,
     allow_ingest_code_mismatch: bool = False,
@@ -723,6 +741,8 @@ def fill_zones_sequential_flow(
     attempts_per_cell_in_cluster: int = 2,
     inference_pause_gate: str | None = None,
     ingest_limit_name: str | None = None,
+    ingest_share_of: int | None = None,
+    ingest_share_slot: int | None = None,
     cleanup_mosaics: bool = True,
     ingest_settings: IngestSettings = IngestSettings(),  # noqa: B008
     fault_injection: FaultInjection | None = None,
@@ -779,6 +799,9 @@ def fill_zones_sequential_flow(
         n_assembly_workers: Override the assembly process-pool size for every cell in this run;
             ``None`` uses ``AssemblyConfig``'s sizing. Per cell, not per run — assemblies here
             run one at a time on the trailing thread, so each gets the whole pool.
+        provenance_copy_workers: Processes for each cell's provenance, which runs beside its
+            shard write without holding its commit (``zone_fill.assemble_zone_year``); ``None``
+            takes the publication's default.
         allow_partial_window: Relax each cell's temporal-coverage gate to "non-empty".
         allow_s2_only: Embed S2-valid pixels with ZERO S1 observations (sub-zone SAR coverage
             gaps) via the upstream v1.1 missing-S1 convention instead of skipping them.
@@ -830,17 +853,23 @@ def fill_zones_sequential_flow(
         ingest_limit_name: Prefect global concurrency limit bounding how many UTM zones ingest
             simultaneously across ALL clusters. Every zone of this cluster is submitted at once
             and each holds one slot for the duration of its ingest, so a cluster starts only as
-            many as fit under the fleet-wide cap and the rest queue. ``None`` disables the gate
-            — every submitted zone starts immediately, which suits a direct single-cluster run
-            and not a campaign.
+            many as fit under the fleet-wide cap and the rest queue. ``None`` disables the gate,
+            which suits a direct single-cluster run and not a campaign.
+        ingest_share_of: How many fills share ``ingest_limit_name``. Given, the fill re-reads
+            the limit as it runs and ingests its exact share of it (:func:`fair_share_width`), so
+            moving the limit mid-campaign moves every fill. ``None`` (a hand-run fill, or one an
+            older driver dispatched) keeps the fixed ``1 + look_ahead``: a fill not told its
+            share must not take the whole limit. The campaign passes its cluster count.
+        ingest_share_slot: This fill's index among ``ingest_share_of`` (``0 <= slot < share_of``);
+            required with it. The campaign passes the cluster's index.
         attempts_per_cell_in_cluster: Attempts per cell within THIS cluster, including the
             first; 2 means one retry on the still-provisioned fleet. Distinct from the campaign
             driver's `max_dispatch_rounds`, which counts whole-dispatch rounds — see
             `sequential_fill.fill_zones_sequential`.
-        look_ahead: Sizes INGEST width only — the ingest driver runs ``1 + look_ahead`` cells at
-            a time, which also sets the priming abort quorum. It does not bound in-flight
-            mosaics (peak storage is a cluster's mosaics by design, ADR-011) and does not set
-            the retained-failure cap — see ``max_retained_failures``.
+        look_ahead: Sizes INGEST width only: ``1 + look_ahead`` cells at a time without a share,
+            and before the first limit reading with one. It does not bound in-flight mosaics
+            (peak storage is a cluster's mosaics by design, ADR-011) and does not set the
+            retained-failure cap — see ``max_retained_failures``.
         inference_start_delay_minutes: How much longer to hold the GPU request once the first
             mosaic has landed, so more mosaics land and the fleet boots onto a backlog. The hold
             ends early once every cell's ingest has finished, landed or failed, since nothing
@@ -909,10 +938,11 @@ def fill_zones_sequential_flow(
     t0_flow = time.monotonic()
 
     # Validate BEFORE any side effect (triage reads, primed ingests, `ray up`): look_ahead < 0
-    # sizes the ingest driver's thread pool (1 + look_ahead) at zero width, so no cell would
+    # sizes the ungated ingest pool (1 + look_ahead) at zero width, so no cell would
     # ever ingest — and it would only wedge AFTER priming and cluster bringup.
     if look_ahead < 0:
         raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
+    ingest_width = _ingest_width(ingest_limit_name, ingest_share_of, ingest_share_slot, look_ahead, log)
     if inference_start_delay_minutes < 0:
         raise ValueError(f"inference_start_delay_minutes must be >= 0, got {inference_start_delay_minutes}")
     if attempts_per_cell_in_cluster < 1:
@@ -980,9 +1010,7 @@ def fill_zones_sequential_flow(
     # Where this run's mosaics and staging live: the campaign's, or the update's own.
     update_root = paths.update_root(update) if update is not None else None
     mosaic_root = update_root or paths.inputs
-    staging_root = (
-        paths.update_staging(update, store_path) if update is not None else f"{paths.outputs.rstrip('/')}/staging"
-    )
+    staging_root = paths.staging_root(store_path, update)
     cell_years = sorted({y for _, y in cells})
     if time_window_end is not None and len(cell_years) > 1:
         raise ValueError(
@@ -1291,6 +1319,11 @@ def fill_zones_sequential_flow(
             else {}
         ),
     }
+    #: One thread per cell that lands owing its provenance record, each publishing it and then deleting
+    #: what provenance read. Joined before the fill returns.
+    provenance_threads: list[tuple[threading.Thread, threading.Event]] = []
+    # Only mosaics this fill ingests are its to delete.
+    delete_mosaics = ingest and cleanup_mosaics
     if not live:
         log.info("No live cells — no Ray cluster needed")
         return _finish({**summary, "sequential": None})
@@ -1313,14 +1346,11 @@ def fill_zones_sequential_flow(
             deployment=ingest_deployment,
             params_for=_ingest_params,
             inputs_bucket=mosaic_root,
+            staging_root=staging_root,
             cleanup_mosaics=cleanup_mosaics,
-            # This cluster's SHARE of the fleet-wide ingest cap, so the clusters divide it
-            # evenly by construction rather than racing for slots on the global gate
-            # (`ingest_limit_name` is still the hard ceiling). 1 + look_ahead, matching the
-            # cells the flow PRIMES: sized at look_ahead alone, the opening window's sibling
-            # ingests sit queued behind the head cell, so "start on whichever mosaic lands
-            # first" can only ever land the head one — the slowest zone in the window.
-            max_parallel=1 + look_ahead,
+            # Also the width the flow PRIMES at: at one cell the opening window's siblings queue
+            # behind the head cell, so "whichever mosaic lands first" is always the slowest.
+            width=ingest_width,
             log=log,
             # Parent-derived tag so the cancellation/crash hook can sweep live child ingests
             # from a fresh process (see _ingest_child_tag). None outside a Prefect run.
@@ -1512,6 +1542,11 @@ def fill_zones_sequential_flow(
                 # Executor.submit takes *args, which ty does not match to a one-argument callable.
                 defer_cleanup=housekeeping.submit,  # ty: ignore[invalid-argument-type]
                 n_assembly_workers=n_assembly_workers,
+                provenance_copy_workers=provenance_copy_workers,
+                # Provenance outlasts the assembly thread's use of the cell, and deletes the cell's
+                # staging and mosaics itself once its record exists.
+                defer_provenance=provenance_threads.append,
+                cleanup_mosaics=delete_mosaics,
                 get_credentials=iam_icechunk_credentials,
                 s3_region=s3_region,
             ),
@@ -1541,7 +1576,7 @@ def fill_zones_sequential_flow(
     wedged: TrailingAssemblyWedgedError | None = None
     try:
         if inputs is not None:
-            # EVERY live cell, not a look-ahead window: the driver's `max_parallel` is what
+            # EVERY live cell, not a look-ahead window: the pool's width is what
             # bounds concurrency, and starting only a window meant a new ingest could not begin
             # until the feeder admitted a cell (which waits on an assembly) — so a cluster
             # configured for 6 concurrent ingests ran 1.
@@ -1550,9 +1585,9 @@ def fill_zones_sequential_flow(
                 inputs.start(cell.zone, cell.year)
 
             log.info(
-                "Ingesting %d cell(s), %d at a time; GPUs are requested %s (densest first: %s tiles)",
+                "Ingesting %d cell(s), %d at a time for now; GPUs are requested %s (densest first: %s tiles)",
                 len(ingest_window),
-                1 + look_ahead,
+                ingest_width(),
                 f"{inference_start_delay_minutes:g} min after the first mosaic lands, or once every "
                 "ingest has finished if sooner"
                 if inference_start_delay_minutes
@@ -1645,6 +1680,8 @@ def fill_zones_sequential_flow(
             inputs.shutdown()
         if wedged is None:
             housekeeping.shutdown(wait=True)
+            # After the fleet is down: provenance needs no GPU, and may outlast the last assembly.
+            join_provenance(provenance_threads, log=log)
         else:
             # ON THE WEDGED PATH THERE IS NO JOIN. This join has THREE unbounded legs — the
             # `s5cmd` subprocess, the `fsspec` recursive `rm` it falls back to, and the

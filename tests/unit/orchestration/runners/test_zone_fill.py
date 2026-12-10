@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from tessera_embeddings.config.time_windows import TimeWindow
 from tessera_embeddings.inference.assembly import ZarrWriter
 from tessera_embeddings.orchestration.runners import zone_fill
 from tessera_embeddings.storage import global_store, shard_writer
+from tessera_embeddings.storage.provenance import shard_dates_uri
 from tessera_embeddings.storage.update import UpdateTarget, commit_update_record, update_record
 from tessera_embeddings.storage.zone_grid import ZoneSpec, easting_coords, northing_coords
 from tests.unit.inference_stack import STACK
@@ -187,10 +189,16 @@ def test_a_columns_two_halves_fill_one_group(tmp_path, staged, monkeypatch):
         return zarr.open_group(repo.readonly_session(branch="main").store, mode="r")["utm01"]
 
     published: list = []
-    monkeypatch.setattr(
-        zone_fill, "publish_provenance", lambda run, *_a: published.append((run.zone, run.run_id, run.grid_shape))
-    )
     registry = str(tmp_path / "registry")
+
+    def publish(run, *_args, **_copy):
+        published.append((run.zone, run.fill_zone, run.run_id, run.grid_shape))
+        record = Path(shard_dates_uri(registry, run.zone, run.year, run.run_id))
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.touch()
+
+    monkeypatch.setattr(zone_fill, "mosaics_carry_provenance", lambda *_a, **_k: True)
+    monkeypatch.setattr(zone_fill, "publish_provenance", publish)
     north = run_fill(
         tmp_path,
         store,
@@ -214,7 +222,9 @@ def test_a_columns_two_halves_fill_one_group(tmp_path, staged, monkeypatch):
         registry_root=registry,
     )
     grid = tuple(level0(_node())["scales"].shape[1:])  # (y, x), whatever the band order
-    assert published == [("utm01", "runN", grid), ("utm01", "runS", grid)]
+    assert published == [("utm01", "utm01n", "runN", grid), ("utm01", "utm01s", "runS", grid)]
+    # Each half's run is found recorded in the column's group, so its staging went once its record existed.
+    assert not (tmp_path / "staging" / "runN").exists() and not (tmp_path / "staging" / "runS").exists()
     node = _node()
     assert (south["tag"], node.attrs["years_complete"]) == ("zone-utm01s-2025", [2025])
     assert {h: r["run_id"] for h, r in node.attrs["runs"]["2025"].items()} == {"n": "runN", "s": "runS"}
@@ -1099,63 +1109,6 @@ def test_non_affine_mosaic_axis_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(zone_fill, "run_inference", fail_if_called)
     with pytest.raises(ValueError, match=r"does not match zone .* seeded axis"):
         run_fill(tmp_path, store, land_mask_path=make_mask(tmp_path, [(0, 0)]), mosaic_base=mosaic_base)
-
-
-def _recording_publish(calls: list[dict], store: str, *, fail: bool = False):
-    """A stand-in for ``publish_provenance`` recording what it was given and the store's tip when it ran."""
-
-    def publish(run, *_args):
-        calls.append({**vars(run), "tip": global_store.open_global_repo(store).lookup_branch("main")})
-        if fail:
-            raise zone_fill.ProvenanceCheckError("a plane disagrees with its row")
-        return {}
-
-    return publish
-
-
-def test_provenance_is_published_before_the_shard_commit_from_the_runs_shards(tmp_path, monkeypatch):
-    store = seed_global(tmp_path)
-    before = global_store.open_global_repo(store).lookup_branch("main")
-    monkeypatch.setattr(zone_fill, "run_inference", staging_inference_stub({}))
-    calls: list[dict] = []
-    monkeypatch.setattr(zone_fill, "publish_provenance", _recording_publish(calls, store))
-    summary = run_fill(
-        tmp_path,
-        store,
-        land_mask_path=make_mask(tmp_path, [(0, 0), (1, 1)]),
-        mosaic_base=make_mosaic(tmp_path),
-        registry_root=str(tmp_path / "registry"),
-    )
-    assert summary["tag"]
-    [call] = calls
-    assert call["tip"] == before, "published before anything was committed"
-    assert (call["embedded"], call["refused"], call["mode"]) == (["chunk_0_0", "chunk_1_1"], [], "fill")
-    assert sorted(path.rsplit("/", 1)[-1] for path in call["mosaic_snapshots"]) == [
-        "reflectance.zarr",
-        "sar_ascending.zarr",
-        "sar_descending.zarr",
-    ]
-
-
-def test_a_failed_publication_commits_nothing_and_its_retry_publishes_then_commits(tmp_path, monkeypatch):
-    """A committed run always has its record: a publication that fails leaves the store untouched."""
-    store = seed_global(tmp_path)
-    repo = global_store.open_global_repo(store)
-    before = repo.lookup_branch("main")
-    mask, mosaic_base = make_mask(tmp_path, [(0, 0)]), make_mosaic(tmp_path)
-    monkeypatch.setattr(zone_fill, "run_inference", staging_inference_stub({}))
-    calls: list[dict] = []
-    monkeypatch.setattr(zone_fill, "publish_provenance", _recording_publish(calls, store, fail=True))
-    fill = {"land_mask_path": mask, "mosaic_base": mosaic_base, "registry_root": str(tmp_path / "registry")}
-    with pytest.raises(zone_fill.ProvenanceCheckError):
-        run_fill(tmp_path, store, run_id="r1", **fill)
-    assert len(calls) == 1, "a failed check is not retried"
-    assert repo.lookup_branch("main") == before, "nothing committed"
-
-    monkeypatch.setattr(zone_fill, "publish_provenance", _recording_publish(calls, store))
-    retry = run_fill(tmp_path, store, run_id="r1", **fill)
-    assert len(calls) == 2 and calls[-1]["tip"] == before and calls[-1]["embedded"] == ["chunk_0_0"]
-    assert "zone-01N-2025" in global_store.open_global_repo(store).list_tags() and retry["tag"]
 
 
 @pytest.mark.parametrize("carried", [True, False], ids=["mosaics-with-the-record", "mosaics-without"])

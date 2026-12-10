@@ -298,8 +298,11 @@ that date's own items before building the graph. It provably cannot change a mos
 it skips are already absent, which is what 582-against-2,992 proves — so the entire safety burden
 is that the footprint be CONSERVATIVE: every uncertain path returns "assume everything", rounding
 goes outward, and the footprint is padded a whole cell against a curvature error measured in
-metres. The coverage gate deliberately keeps the FULL window set, because its ratio asks how much
+metres. The coverage gate deliberately kept the FULL window set, because its ratio asks how much
 of the ROI's land a date saw and cropping the denominator would rescale every percentage.
+**Superseded in December 2026 (§3.23):** the gate's numerator now runs over the footprint windows
+too. Its denominator was never cropped, since it is the run's constant ROI total, so no percentage is
+rescaled.
 
 **Result: object-for-object identical stores, 1.01× on the clock, −23% graph tasks, −35%
 scheduler CPU.** The correctness claim held exactly. **The performance projection did not, and
@@ -942,6 +945,86 @@ So it deploys at a store boundary.
 wrote one, and their tails after the last batch were 178 to 239 s. Round 3 wrote none, and its
 tails were 67 to 69 s. Production never sets `perf_report_uri`. Leave it off in any cost
 comparison, or give both arms one.
+
+### 3.23 The coverage gate counts over each date's footprint, and the validity mask fuses (December 2026)
+
+Two graph reductions in the S2 coverage gate (`_coverage_from_scl` and its caller in
+`ingest/s2_roi.py`). They are kept apart from the scheduler-payload changes of §16 because these two
+**could change which dates are accepted**, so they had to pass a real-data check before merge; they
+did, identical on every date (below).
+
+**A. The gate counts over the date's footprint windows.** The gate's numerator, the count of valid
+pixels on ROI land, used to reduce over the run's whole live window set: about 2,400 chunks on a
+dense zone-35N date. Only the date's footprint, about 1,050 chunks, can hold valid pixels. The
+footprint narrowing (`_narrow`, §3.9) now runs before the gate, and the gate reduces over its
+windows. The denominator is the constant `roi_pixel_count`, so only the numerator's windows change.
+A date whose footprint reaches no live window passes an empty list, counts zero, and is recorded as a
+`coverage` skip; `no-live-window` is now reached only under a zero threshold.
+
+**B. The validity mask is element-wise.** dask builds `DataArray.isin` as a reduction over a shared
+constant array, which blocks fusion. `np.isin(..., invert=True)` through `xr.apply_ufunc` is
+element-wise, so the gate and the mask fuse to one task per chunk.
+
+**Laptop measurements, one dense zone-35N date, graph and scheduler only:**
+
+| | gate tasks | gate scheduler CPU per date |
+|---|---|---|
+| before | 10,655 | 2.8 s |
+| A | 4,835 | 1.4 s |
+| A with the module-level ROI-mask reader (§16) | 4,835 | 0.8–0.95 s |
+
+B removed about 1,050 tasks from the gate and 1,050 from the write: 1,680 gate and 15,945 write
+tasks against 2,734 and 16,996, measured on top of other graph experiments rather than alone. No
+wall-clock effect is claimed for either.
+
+**When could A count fewer pixels than before?** Only if a valid SCL pixel lies outside the date's
+footprint. The footprint (`live_windows.footprint_grid`) is built from each item's published STAC
+`bbox`, and every way a pixel could fall outside it was checked:
+
+| route | guaranteed? | why |
+|---|---|---|
+| reprojection curvature | yes | each lon/lat bbox is projected from its corners without densifying, so its projected bounds can fall inside the true outline. Measured: at most 105 m for a 3°-wide box in zone 35N. The pad is one 4096 px cell, 41 km |
+| rounding to cells | yes | rounded outward (`floor` start, `ceil` end), then padded |
+| edge pixels and resampling | yes | SCL is resampled nearest-neighbour (`load_stac_items`), so an edge pixel moves by under a pixel, against a 41 km pad |
+| antimeridian | yes | a `west > east` box is split into two halves; a full-width box covers everything |
+| missing or malformed bbox | yes | `footprint_grid` returns `None` and the date keeps the full window set |
+| unusable geobox, failed or non-finite projection | yes | same `None` fallback |
+| several granules on one date | yes | the union of every item's box |
+| a fallback copy from the duplicate ladder | yes | re-prepared with no windows passed, so it is narrowed from its own items |
+| window merging | yes | a merge only adds area, and any added cell outside the run's windows is ocean, which the mask zeroes |
+| **a published bbox smaller than the imagery it delivers** | **no** | the footprint trusts the catalogue. A bbox that is wrong by more than 41 km would drop pixels |
+
+The last route is not new risk. The write has kept only the footprint windows since §3.9, so on main
+such pixels were counted by the gate and then discarded by the write. After A the gate counts exactly
+the pixels the write keeps. The only date A treats differently is one main accepted on pixels it did
+not store.
+
+**Tests.** `tests/unit/ingest/test_s2_coverage_gate.py` derives both window sets with the real
+geometry and requires equal counts and verdicts, at a threshold set exactly on the true percentage
+(the §3.4 case). Its cases put valid pixels on granule edges across several granules, and one has an
+empty footprint. One adversarial test documents what the footprint guards against. Another compares
+the mask with `np.isin` over every uint8 and uint16 value and a float32 path with NaN.
+`test_s2_date_pipeline.py` checks that the gate receives the date's own windows, an empty list
+included.
+
+**Real-data verification (2026-12-08): identical on every date.** Zone 25S, 2024: a coastal strip of
+Brazil (Natal to Maceió) plus Fernando de Noronha, 54 live chunks in 3 windows (71 storage chunks),
+with a median of 42 catalogue items per date. Both commits (main `8d3a7494` and this branch's
+`9597647d`; `fe2d5d64` after it only flattens two conditions, with the same results) replayed the
+ingest's own supply path (`stream_stac_months` through `load_stac_items`) and called their own
+unmodified `_coverage_from_scl`: main over the run's full windows, the branch over
+`windows_for_date`. The valid-pixel count was **identical on 291 of 291 dates**, and both accepted
+the same 216 dates at the campaign threshold (0.1%). The footprint narrowed on 239 dates: 165 with
+valid pixels, one (2024-06-02) whose footprint reached live windows that held no valid pixels in
+either arm, and 73 whose footprint reached no live window, where main's full-window count was also
+exactly 0. 89 dates sat under 1% coverage, where a one-pixel difference would show. No date reached
+the one non-conservative route, a published bbox smaller than its imagery, so this shows it was not
+hit, not that it cannot be. The check was specified on dense 35N; 25S was chosen to keep it quick.
+Scripts and per-date results: `s3://global-tessera-inputs-dev/perf/_gate-footprint-check/`.
+
+**Identity.** `ingest/s2_roi.py` is in the ingest closure, so the ingest code identity moves, from
+`ingcode-969f38fff5a5503f` (main after §16) to `ingcode-5b42c75c028f49c5`; inference's does not. A
+zone-year in flight resumes only with `allow_ingest_code_mismatch=true`.
 
 ## 4. What did not work, and why
 
@@ -3003,7 +3086,7 @@ real payload but do no work, so the scheduler's cost is isolated. Scheduler CPU,
 |---|---|---|
 | Production graph | 18.0 s | 2.8 s |
 | Pre-optimise deleted | 14.1 s | — |
-| ... and the ROI-mask reader at module level | 15.1 s | 0.9 s (gate over the date footprint) |
+| ... and the ROI-mask reader at module level | 15.1 s | 0.9 s (gate over the date footprint, §3.23) |
 | ... and the merge reduction from module-level functions | 9.1 s | — |
 | ... and a merge fan-in of 16 by 16 | 8.1 s | — |
 

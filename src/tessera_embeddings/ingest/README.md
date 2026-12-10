@@ -82,7 +82,7 @@ that sort decides which source supplies a pixel where two of one solar day overl
 
 **Mosaic writing.** What survives is loaded lazily through `odc.stac.load` into a
 Dask-backed array, corrected at load time where a producer's reflectance offset requires it,
-converted where radar amplitude needs decibels, and written one date at a time into the
+converted where radar backscatter needs decibels, and written one date at a time into the
 ROI's live windows. Writing per date rather than per year keeps the Dask graph small enough
 for a scheduler to hold. Each date is stored as `INGEST_CHUNKS` blocks, one object each, which is
 also the unit ingest writes. Each block is a shard of smaller inner chunks
@@ -115,7 +115,7 @@ happy path and links each of those subjects to its own document; the failure mod
 | `duplicates.py` | Keeps one copy of each image of a tile-date — the catalogue lists an image again whenever it is reprocessed — and every image. Rejected copies are kept as a fallback. [§ Duplicate copies](../../../docs/ingest/duplicate-copies.md) |
 | `loader_failures.py` | Keeps what a failed load knows — which object, and why — neither of which reaches the caller on its own. One `install_capture_everywhere` call covers every current and future worker. [§ When a source object will not read](../../../docs/ingest/error-handling.md#when-a-source-object-will-not-read) |
 | `auth.py` | Earthdata Login for ASF-hosted OPERA data: S3 direct access on roughly hourly credentials, plus legacy signed URLs. Renewal is timer-driven, because the credentials expire on their own clock. [§ Authentication](../../../docs/ingest/authentication.md) |
-| `transforms.py` | Post-load lazy Dask transforms. Currently `amplitude_to_db`. [§ Amplitude to decibels](../../../docs/ingest/radar.md#amplitude-to-decibels) |
+| `transforms.py` | Post-load lazy Dask transforms. Currently `amplitude_to_db`. [§ Backscatter to decibels](../../../docs/ingest/radar.md#backscatter-to-decibels) |
 | `roi.py` | ROI utilities: read an existing Zarr ROI store, rasterise a GeoJSON polygon to a boolean mask on a UTM grid, load Sentinel-2 tile footprints. [§ Generating an ROI](#generating-an-roi) |
 | `roi_processing.py` | Higher-level ROI helpers used by the `generate_roi` flow. |
 | `land_mask.py` | Builds per-zone coverage bitmaps from the partner's land mask, and writes and validates zone ROIs (`export_zone_roi`, `validate_zone_roi`). [§ Zone ingestion](#zone-ingestion-the-global-campaign--adr-011) |
@@ -399,7 +399,7 @@ in **[docs/ingest/duplicate-copies.md](../../../docs/ingest/duplicate-copies.md)
 
 What happens to the data between a catalogue item and a written pixel, in the order it happens:
 items are rewritten before the load, the load itself is configured to produce the grid and the
-groups we want, then the radar amplitude conversion runs after it. The one correction that does
+groups we want, then the radar decibel conversion runs after it. The one correction that does
 not fit that sequence is the Sentinel-2 reflectance offset, which happens *inside* the read and
 has its own section after this one.
 
@@ -441,9 +441,9 @@ These happen before `odc.stac.load` is called:
 #### Post-load
 
 One transform runs after `odc.stac.load` returns: `transforms.amplitude_to_db` converts OPERA's
-linear float32 amplitude to scaled decibels stored as uint16. It is lazy, so nothing is
+linear float32 backscatter power to scaled decibels stored as uint16. It is lazy, so nothing is
 materialised until the Zarr write. The formula and its constants are in
-[Amplitude to decibels](../../../docs/ingest/radar.md#amplitude-to-decibels).
+[Backscatter to decibels](../../../docs/ingest/radar.md#backscatter-to-decibels).
 
 ### Sentinel-2 baseline correction (applied during the read)
 

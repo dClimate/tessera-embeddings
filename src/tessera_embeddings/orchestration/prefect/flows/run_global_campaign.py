@@ -15,9 +15,9 @@ deliberately absent — a year's mosaics, hundreds of terabytes and transient, m
 ahead of the fills that consume them — but cleanup is not: ``cleanup_mosaics`` deletes each
 one as its fill lands and ``sweep_orphan_mosaics`` collects what a crash left. The cap lives
 on the Prefect server as a global concurrency limit (``ingest_limit_name``) because the
-clusters are separate flow runs; it is upserted from ``max_parallel_ingest`` at start so the
-two cannot drift, and each cluster takes an even share of it as its own window rather than
-racing for slots.
+clusters are separate flow runs. It is upserted from ``max_parallel_ingest`` at start; after
+that the LIVE limit is the control — an operator may move it either way mid-campaign — and each
+cluster ingests its exact share of the current value rather than racing for slots.
 
 GPUs are the resource that must not wait, and DENSITY ORDERING keeps them fed. Zones are
 dealt to clusters densest-first, so each opens on one of the year's biggest zones and tapers
@@ -78,6 +78,7 @@ from tessera_embeddings.orchestration.prefect.flows._child_runs import (
 from tessera_embeddings.orchestration.prefect.flows._overrides import set_overrides
 from tessera_embeddings.orchestration.prefect.flows.ingest_zone_year import IngestDeployments
 from tessera_embeddings.orchestration.runners.zone_fill import (
+    delete_mosaics_unless_pending,
     zone_has_live_tiles,
     zone_live_tile_count,
     zone_work_weight,
@@ -91,7 +92,6 @@ from tessera_embeddings.storage.campaign import (
     zone_year_tag,
 )
 from tessera_embeddings.storage.global_store import open_global_repo, set_saved_manifest_preload, store_model_version
-from tessera_embeddings.storage.object_store import delete_prefix
 from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS
 from tessera_embeddings.storage.update import (
     UpdatePlan,
@@ -165,6 +165,11 @@ _SETTLE_DELAY_S = CANCELLATION_CONFIRM_S
 #: be oversubscribed. Worth spending because assembly is the campaign's tail — one trailing thread
 #: per cluster. ``context_docs/storage/writing-to-the-global-store.md``.
 ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER = 32
+
+#: Provenance copy processes beside those workers. Both are processor-bound, so they share the box
+#: while both run and the copy has most of it once the write is done; memory is not the limit.
+#: ``context_docs/storage/provenance-at-zone-scale.md``.
+PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER = 24
 
 
 def _still_running(live: dict[asyncio.Task[Any], int | None]) -> bool:
@@ -844,9 +849,8 @@ async def run_global_campaign(
             the first small mosaic and idle between the rest
             (``-p inference_start_delay_minutes=30``).
         ingest_limit_name: Prefect global concurrency limit backing ``max_parallel_ingest``.
-            The campaign upserts it to that value at start, so
-            the parameter is the single place the number is written and cannot drift from
-            the server's.
+            The campaign upserts it to that value at start; mid-campaign the limit itself is the
+            control, and every fill follows its live value (until the next start rewrites it).
         inference_pause_gate: Name of the global concurrency limit that PAUSES inference.
             Upserted to 1 at start (any positive value means run) and read — never acquired —
             by every cluster's dispatch loop. Set it to **0** and each cluster lands the
@@ -1140,6 +1144,10 @@ async def run_global_campaign(
             # start that has work, so a campaign never inherits a pause left behind.
             _upsert_limit(inference_pause_gate, 1, what="inference pause (1 = running)", log=log)
 
+    # Where this campaign's fills stage, the campaign's root or the update's own: a run still owing
+    # its provenance record leaves a marker there, and its mosaics are not an orphan's to reclaim.
+    staging_root = paths.staging_root(store_path, plan.name if plan is not None else None)
+
     # Orphan-mosaic recovery: a per-cell cleanup that failed after tagging leaves the mosaic
     # behind, and that cell has left `work`, so it is never retried. Best-effort sweep of
     # complete-and-tagged cells in scope, or of an update's finished cells under its own root.
@@ -1161,14 +1169,10 @@ async def run_global_campaign(
                 if (z, y) not in work_set and status.has(z, y) and zone_year_tag(z, y) in existing_tags
             ]
         for z, y in finished:
-            delete_prefix(
-                f"{mosaic_root.rstrip('/')}/mosaics/{z}/{y}",
-                log=log,
-                # Campaign buckets have versioning OFF (measured; the CDK creates them
-                # that way, Icechunk carrying its own history), so all-versions buys
-                # nothing here and costs a heavier request pattern and a wider
-                # permission. Asserted at the call site rather than assumed by default.
-                all_versions=False,
+            # Not a cell with a run still owing its provenance record, which is copied from these
+            # mosaics; whatever publishes the record deletes them then.
+            delete_mosaics_unless_pending(
+                f"{mosaic_root.rstrip('/')}/mosaics/{z}/{y}", f"{staging_root}/{z}/{y}", log=log
             )
         log.info("Orphan-mosaic sweep: reclaimed %d completed-cell mosaic prefix(es)", len(finished))
 
@@ -1361,32 +1365,20 @@ async def run_global_campaign(
                     len(batch_cells),
                     [len(cells_for[id(cl)]) for cl in clusters],
                 )
-                # Each cluster's EVEN SHARE of the fleet-wide ingest cap, so the clusters
-                # divide it by construction rather than racing for slots on the global gate,
-                # which sets the hard ceiling but not who reaches it first. Rounded up:
-                # flooring would silently deliver less ingest width than was asked for.
-                #
-                # MINUS ONE, because `look_ahead` counts cells BEYOND the current one — the
-                # fill runs `1 + look_ahead` ingests per cluster (its ingest driver is sized
-                # `max_parallel=1 + look_ahead`). Passing the whole share aimed each cluster
-                # at `1 + share`, so the fleet asked for 48 against a cap of 40 at the shipped
-                # 8 clusters: the gate held the line, so it oversubscribed rather than
-                # breached, but the clusters queued and the log below reported a width the
-                # fleet never ran at. Floored at 0 so a one-cell-at-a-time cluster can still
-                # start its current cell. Rounding up still overshoots by up to `clusters - 1`
-                # on an uneven cap (45 over 8 aims at 48); the gate remains the ceiling, and
-                # erring wide is the deliberate side.
-                share = -(-max_parallel_ingest // len(clusters)) if clusters else 1
-                look_ahead = max(0, share - 1)
+                # Each fill runs its exact share of the gate's LIVE value (`ingest_share_of` /
+                # `ingest_share_slot` below). `look_ahead` is only the width before a fill's first
+                # reading, so it is the smallest share, rounded DOWN, MINUS ONE because it counts
+                # cells beyond the current one, and floored at 0 so a fill can start its first cell.
+                look_ahead = max(0, max_parallel_ingest // len(clusters) - 1) if clusters else 0
                 if ingest:
                     log.info(
-                        "chained-clusters: %d cluster(s) x %d zone(s) at a time = %d simultaneous ingest(s), "
-                        "hard-capped fleet-wide at max_parallel_ingest=%d by %r",
+                        "chained-clusters: %d cluster(s) share %d simultaneous ingest(s) (max_parallel_ingest, "
+                        "gate %r), %d or %d each; every fill follows the gate's live value from here",
                         len(clusters),
-                        1 + look_ahead,
-                        (1 + look_ahead) * len(clusters),
                         max_parallel_ingest,
                         ingest_limit_name,
+                        max(1, max_parallel_ingest // max(1, len(clusters))),  # each fill runs at least one
+                        max(1, -(-max_parallel_ingest // max(1, len(clusters)))),
                     )
 
                 # `status` is re-read between retry rounds, so it is bound as a default rather
@@ -1414,6 +1406,9 @@ async def run_global_campaign(
                     cells: list[list[Any]],
                     cell_look_ahead: int,
                     snapshot: CampaignStatus = status,
+                    share_of: int = len(clusters),
+                    *,
+                    share_slot: int,
                 ) -> dict[str, Any]:
                     return {
                         # (zone, year) PAIRS. With `overlap_years` a cluster's pairs span
@@ -1461,10 +1456,14 @@ async def run_global_campaign(
                         # This cluster's OWN zone count, so its admission gates never limit
                         # fleet fill (see the dispatch comment above).
                         "look_ahead": cell_look_ahead,
+                        # A replacement fill inherits its predecessor's slot.
+                        "ingest_share_of": share_of,
+                        "ingest_share_slot": share_slot,
                         "inference_start_delay_minutes": inference_start_delay_minutes,
                         # This deployment runs on the 244 GiB `assembly_large` family; every
                         # other caller keeps the library default.
                         "n_assembly_workers": ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER,
+                        "provenance_copy_workers": PROVENANCE_COPY_WORKERS_ON_THE_LARGE_RUNNER,
                         # The account's RunInstances quota is the fleet-wide rate these
                         # clusters share, and each autoscaler enforces its own share
                         # client-side rather than being handed a divided count.
@@ -1516,6 +1515,8 @@ async def run_global_campaign(
                     outcome: Any,  # noqa: ANN401 — Prefect FlowRun or the exception that replaced it
                     years: tuple[int, ...] = tuple(batch_years),
                     cell_look_ahead: int = look_ahead,
+                    *,
+                    share_slot: int,
                 ) -> tuple[dict[str, Any], list[str], list[int]] | None:
                     """A ready-to-dispatch replacement for a settled fill, or ``None`` to decline.
 
@@ -1614,7 +1615,7 @@ async def run_global_campaign(
                         # refill, not end a campaign.
                         cells = [[z, y] for z, y in missing]
                         return (
-                            _chained_params(cells, cell_look_ahead, fresh),
+                            _chained_params(cells, cell_look_ahead, fresh, share_slot=share_slot),
                             sorted({str(z) for z, _y in missing}),
                             sorted({y for _z, y in missing}),
                         )
@@ -1643,7 +1644,9 @@ async def run_global_campaign(
                 # an ordinary FAILED state does not fire the child-cancel hook, so those runs
                 # would be orphaned with their fleets billing. And every task is created INSIDE
                 # the try, so no task can exist outside the cancellation path.
-                params_by_slot = [_chained_params(cells_for[id(cl)], look_ahead) for cl in clusters]
+                params_by_slot = [
+                    _chained_params(cells_for[id(cl)], look_ahead, share_slot=i) for i, cl in enumerate(clusters)
+                ]
                 #: The round's fills, and any replacement dispatched into a vacated slot. This
                 #: is what "the round is still open" means and the only thing the liveness
                 #: gate consults — a planner that has decided nothing yet is not a reason to
@@ -1670,6 +1673,8 @@ async def run_global_campaign(
                     outcome: Any,  # noqa: ANN401 — Prefect FlowRun or the exception that replaced it
                     open_dispatches: dict[asyncio.Task[Any], int | None] = dispatches,
                     refill_log: list[tuple[list[str], list[int], asyncio.Task[Any]]] = pending_refills,
+                    *,
+                    share_slot: int,
                 ) -> None:
                     """Wait out the settling delay for one settled slot, then replace it.
 
@@ -1681,7 +1686,7 @@ async def run_global_campaign(
                     not fire the child-cancellation hook that would sweep them.
                     """
                     try:
-                        planned = await _refill(zones, outcome)
+                        planned = await _refill(zones, outcome, share_slot=share_slot)
                         if planned is None:
                             return
                         replacement, take_zones, take_years = planned
@@ -1742,7 +1747,9 @@ async def run_global_campaign(
                             if not immediate_refill or not _still_running(dispatches):
                                 continue
                             planners.add(
-                                asyncio.ensure_future(_plan_and_dispatch(list(clusters[settled_slot]), outcome))
+                                asyncio.ensure_future(
+                                    _plan_and_dispatch(list(clusters[settled_slot]), outcome, share_slot=settled_slot)
+                                )
                             )
                         # A planner has nothing left to outrun once no dispatch remains: its
                         # own gate declines, and the round's re-dispatch covers the same cells

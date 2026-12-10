@@ -27,7 +27,9 @@ provenance beyond its registry, and none can be reconstructed.
    `uint16`, the same zone-wide fusion position.** A value k means `fusion_order = |k| - 1`:
    positive when the model used the observation, negative when its validity test rejected it, a
    cloud for instance, and 0 when no granule had data. A reader can therefore tell "no image" from
-   "image rejected", and see which granule was cloudy. The run's group names each sensor's mosaic
+   "image rejected", and see which granule was cloudy. On radar a rejection is a dark surface, not a
+   footprint edge: the dB transform stores backscatter below about −25 dB as 0, the nodata code,
+   so a granule that had data there is recorded negative (`docs/ingest/provenance.md`, #292). The run's group names each sensor's mosaic
    snapshot in its attributes, and the run's `mode` (`fill`, `shards` or `holes`), which tells a
    reader whether the run claims every pixel of its shards or only its `update_pixels`, so a plane value and its date are a full `granules` key: a pixel
    query joins the plane to `granules` and nothing else, and the plane does not depend on a second,
@@ -53,11 +55,19 @@ provenance beyond its registry, and none can be reconstructed.
    listed too, off the time axis in two arrays of the mosaic committed when it is skipped, every
    copy under the day's reason: `low_coverage`, `producer_conflict`, `unreadable` or
    `missing_bands`.
-6. **The record is published before the run's shards commit.** A committed run always has its
-   record; a failed publication fails the run with nothing committed and its staging kept, and the
-   retry publishes again, every write keyed by run id. A record whose run never commits is never
-   read, since readers reach runs only through the store-derived `source_runs`. No marker, gate,
-   held state or republish path.
+6. **A committed run is owed its record, and its staging and mosaics are kept until it has it**
+   (amended 2026-12-09). The record is published beside the shard write, which commits without
+   waiting for it. The run writes a pending marker in its staging prefix first, and the marker, the
+   staging and the zone-year's mosaics are deleted only once the store records the run and the
+   record exists. A failed publication leaves the run committed and marked, for the
+   `sweep-pending-provenance` flow to publish again, every write keyed by run id. A fill's run left
+   marked in a zone-year that another run completed owes no record, and the sweep only cleans it
+   up. A record whose run never commits is never read, since readers reach runs only through the
+   store-derived `source_runs`. *As first decided:* the record was published before the run's
+   shards commit and a failed publication failed the run, with "no marker, gate, held state or
+   republish path". Provenance takes hours at zone scale
+   ([`storage/provenance-at-zone-scale.md`](../storage/provenance-at-zone-scale.md)), which that
+   rule charged to every commit.
 7. **The actors and the export read the mosaics at the snapshots the plan sampled.** A commit to a
    mosaic mid-fill can change neither what the model read nor what the record says. Each staged
    shard names the snapshots it was read from, and publication refuses a shard that names others.
@@ -77,7 +87,9 @@ provenance beyond its registry, and none can be reconstructed.
     granules, a shard's dates and granules for one run, and a pixel's granules from a latitude and
     longitude, located on the store's own zone grid and read from the run that claims the pixel.
     Walking `source_runs` from the newest, a holes update claims the pixels its `update_pixels`
-    marks and a fill or a shards update claims every pixel. `source_runs` lives on the master, whose
+    marks and a fill or a shards update claims every pixel. A holes update's masks are trusted
+    only once its `shard_dates` table exists; before that its record is still being published and
+    the helpers refuse to answer. `source_runs` lives on the master, whose
     merge follows each run's commit and may lag or fail, so every merge stamps the master with the
     list of commits `source_runs` was derived from, and the pixel helpers derive that list from the
     store again and refuse (`LookupError`) a master whose stamp differs, rather than answer from an

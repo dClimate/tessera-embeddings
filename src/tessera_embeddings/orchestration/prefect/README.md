@@ -24,6 +24,7 @@ orchestration/prefect/
 │   ├── fill_zone_year.py            # one (zone, year) via Ray -> assembly -> tag
 │   ├── fill_zones_sequential.py     # many cells on one long-lived Ray cluster
 │   ├── run_global_campaign.py       # driver: dispatch every pending (zone, year)
+│   ├── sweep_pending_provenance.py  # by hand: finish provenance records fills left owing (no cluster)
 │   │
 │   │  shared private helpers (underscore = not a public import surface)
 │   ├── _cell_validation.py          # hand a tagged cell to its validator, don't wait
@@ -210,18 +211,35 @@ so the semaphore that used to make a cell hold a slot from ingest through to
 cleanup is gone (see ADR-011, where the older "peak input storage is bounded by
 in-flight cells" claim is marked superseded).
 
-What remains is a single number: **`max_parallel_ingest` (40) is how many UTM
+What remains is a single number: **`max_parallel_ingest` (60) is how many UTM
 zones may ingest simultaneously across the whole campaign**, however many clusters
-are running. With `max_parallel_clusters` at 8 that is 5 zones per cluster.
+are running. With `max_parallel_clusters` at 10 that is 6 zones per cluster.
 
 Because the clusters are separate Prefect flow runs on separate machines, no
 in-process semaphore can see across them, so the cap is a **Prefect global
-concurrency limit**. Each zone's ingest
-holds one slot for its whole duration. The campaign upserts the limit to
-`max_parallel_ingest` at start, so the parameter is the only place the number is
-written and it cannot drift from the server's. Each cluster also takes an even
-share of the cap as its own window, so the clusters divide it by construction
-rather than racing for slots.
+concurrency limit**, `tessera-global-ingests`. Each zone's ingest holds one slot
+for its whole duration. The campaign upserts the limit to `max_parallel_ingest`
+at start, and each cluster runs its exact share of it — `limit // clusters`, plus
+one for the first `limit % clusters` clusters, so the shares sum to the limit.
+Without shares, a fill that frees a slot on the bare limit re-takes it for its
+own next cell, and another fill can starve.
+
+**The limit is live.** Each fill re-reads it and resizes its share
+(`_fleet_gate.fair_share_width` feeding `runners/ordered_pool.py`, a thread pool
+that admits cells in densest-first order at a width it re-reads), logging
+`Ingest width old -> new`. So `prefect global-concurrency-limit update
+tessera-global-ingests --limit N` widens or narrows the whole fleet until the
+next campaign start rewrites it. A raise takes effect within about a minute; a
+lowering as running cells finish, since nothing running is interrupted. 0 pauses
+ingest: each fill keeps one cell at the gate, which holds and says so. That floor
+of one cell per fill means a limit below the cluster count is shared without
+fairness, so keep it at or above the cluster count; a multiple of it gives every
+fill the same width.
+
+The share divides by the clusters dispatched in the round, not those still
+ingesting, so the fleet runs below the limit as fills finish their ingests; raise
+it to compensate if the tail matters. A fill run by hand, or without a share,
+keeps the fixed `1 + look_ahead` width.
 
 Mosaics can still pile up ahead of the fills that consume them — hundreds of
 terabytes, transient. `cleanup_mosaics` deletes each one as its fill lands and
@@ -277,7 +295,7 @@ cluster still boots and keeps its full fleet while landed work waits
 ([`the-fleet-and-the-work-source.md`](../../../../context_docs/inference/the-fleet-and-the-work-source.md)).
 
 ```text
-every zone starts ingesting, 1 + look_ahead at a time
+every zone starts ingesting, its share of the ingest gate at a time
    first lands ──►│ hold ─►│                     (densest lands much later)
                             ray up ──► stream, taking whichever zone has landed
                                        (density order preserved, minus the barrier)
@@ -382,7 +400,7 @@ override.
 |---|---|
 | `generate_roi.py` | Rasterise a GeoJSON or S2-tile-footprint AOI into a chunked Zarr ROI mask. No cluster — runs entirely on the flow runner. Idempotent. |
 | `ingest_s2_roi_reflectance.py` | Two-phase S2 L2A ingest: load only SCL for cloud screening, then load reflectance bands for days that pass coverage. Writes mosaicked `reflectance.zarr`. |
-| `ingest_s1_roi_sar.py` | OPERA RTC-S1 ingest with EDL auth, batched windows, amplitude-to-dB conversion, orbit filtering. Writes `sar_<orbit>.zarr`. |
+| `ingest_s1_roi_sar.py` | OPERA RTC-S1 ingest with EDL auth, batched windows, power-to-dB conversion, orbit filtering. Writes `sar_<orbit>.zarr`. |
 | `tessera_embeddings.py` | Distributed GPU inference: spin up Ray cluster, work-stealing dispatch across actors, Dask-based assembly. On-cancellation hook tears down EC2 instances. |
 | `tessera_full_pipeline.py` | Async master flow chaining the four above via `arun_deployment`. |
 | `build_land_mask.py` | Global campaign: build per-zone coverage bitmaps from the partner delivery registry (ADR-010). Optional pre-build delivery verification + post-build validation. No cluster. |
@@ -390,6 +408,7 @@ override.
 | `fill_zone_year.py` | Global campaign, single cell by hand: fill one `(zone, year)` on its own Ray cluster (coverage mask → inference → shard assembly → tag → registry master). Commits are ungated. Not dispatched by the campaign. |
 | `fill_zones_sequential.py` | Global campaign: fill one cluster's zones sequentially on a SINGLE shared Ray cluster (densest-first, ingest look-ahead, trailing assembly, idle-retirement gated until the final zone). Requests GPUs as soon as its first mosaic lands. Pre-cluster triage settles retag/all-ocean cells. |
 | `ingest_zone_year.py` | Global campaign: build one cell's S1/S2 mosaics on the fixed zone grid by dispatching the ROI ingest deployments onto a synthesised zone-shaped ROI. Marker-gated and crash-safe: a stale or half-written mosaic is cleared and rebuilt, never appended onto. |
+| `sweep_pending_provenance.py` | Global campaign, by hand: publish the provenance record of every committed run that still has a pending marker, then delete the staging and mosaics the record was copied from (`zone_fill.settle_provenance`). Safe beside a running campaign: it acts only on a zone-year the store records complete and no live fill lists, and its run ends FAILED only when settling a marker failed, naming each. Deletes staging and mosaics only where the marker says its fill was allowed to. No cluster, no schedule; see the inference README's provenance section. |
 | `run_global_campaign.py` | Global campaign driver: dispatch every pending `(zone, year)` as size-balanced `fill-zones-sequential` runs on long-lived clusters, with bounded re-dispatch rounds. |
 
 ### A landed cell is handed to a validator, and nothing waits for it
