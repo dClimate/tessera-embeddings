@@ -933,30 +933,18 @@ running. A committed run can therefore be without its record for a while, and wh
 copied from has to outlive the cell:
 
 - **The pending marker.** Before provenance and the write start, the run writes
-  `{staging_base}/{run_id}/provenance_pending.json`: the zone, year, run id and mode, the embedded
-  and refused tiles, the mosaic snapshots, where the store, the registry and the staging are,
-  what its fill may delete once the record exists (`cleanup_staging`, and `cleanup_mosaics`: only
-  a fill that ingested the mosaics may delete them), and `created_at`. It is everything a later
-  publication and cleanup need without the fill, and it holds no credentials. It is written once
-  per run and never rewritten: the campaign health check in yield-embeddings lists these markers
-  and ages each by when its object was written. A retry of the run therefore deletes what its
-  first fill was allowed to, whatever the retry is told.
-- **Nothing deletes under a marker.** A marked run's staging is not cleaned up when its cell lands,
-  and a zone-year with a marked run keeps its mosaics: the chained fill's mosaic delete and the
-  campaign's orphan-mosaic sweep both go through `delete_mosaics_unless_pending`. The runner
-  frees the cell's ingest-budget slot when the cell lands all the same, so its mosaics can outlive
-  the slot while provenance is queued. That is accepted: a dense cell's provenance takes less time
-  than its inference, so the queue drains faster than a cluster cycles
-  ([timings](../../../context_docs/storage/provenance-at-zone-scale.md)).
-- **Settling.** `_settle_run` is the one place a marked run's staging and mosaics are deleted, and
-  it decides from storage. A run is left to its fill's retry unless the store records its zone-year
-  complete with the run in it. A recorded run with no record has it published first. A recorded
-  run with its record loses its marker, then what the marker says its fill may delete: its
-  staging, then its zone-year's mosaics once no run of the zone-year is marked. If one of those
-  deletes fails the marker is written back, so the next sweep retries it.
-  Provenance's thread settles its own run once provenance and the write have both ended cleanly,
-  whichever is second, and a chained fill waits for those threads before it returns, each for at
-  most the trailing-assembly ceiling.
+  `{staging_base}/{run_id}/provenance_pending.json`, which holds what a later publication and
+  cleanup need without the fill, and no credentials. It is written once per run: the campaign
+  health check in yield-embeddings ages each marker by when its object was written.
+- **Nothing deletes under a marker.** The chained fill's mosaic delete and the campaign's
+  orphan-mosaic sweep both go through `delete_mosaics_unless_pending`. The runner frees the cell's
+  ingest-budget slot when the cell lands all the same, so its mosaics can outlive the slot while
+  provenance is queued. That is accepted: a dense cell's provenance takes less time than its
+  inference ([timings](../../../context_docs/storage/provenance-at-zone-scale.md)).
+- **Settling.** `_settle_run` (`runners/zone_fill.py`) is the one place a marked run's staging and
+  mosaics are deleted, only once the store records the run and its record exists; its docstring
+  has the cases. Provenance's thread calls it for its own run, and a chained fill waits for those
+  threads before it returns, for at most the trailing-assembly ceiling in all.
 
 What can go wrong, and what is left behind:
 
@@ -986,10 +974,8 @@ does, because it acts on a marker only when both of these hold:
 
 Every other marker is left alone and logged with its reason, and stays under the health check's
 alert. The flow run ends FAILED, with `ProvenanceSweepIncompleteError` naming each marker, only
-when settling one failed. It refuses to start while another sweep has not ended. It deletes a
-run's staging and a zone-year's mosaics only where the marker says its fill was allowed to.
-Running it again does nothing more.
-Timings and the sizing are in
+when settling one failed. It refuses to start while another sweep has not ended, and running it
+again does nothing more. Timings and the sizing are in
 [`context_docs/storage/provenance-at-zone-scale.md`](../../../context_docs/storage/provenance-at-zone-scale.md).
 
 In a chained fill (`sequential_fill.py`) a cell first waits its turn on the one trailing-assembly

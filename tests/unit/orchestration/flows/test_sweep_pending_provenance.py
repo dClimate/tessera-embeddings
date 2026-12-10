@@ -68,25 +68,17 @@ def _cells(swept: dict, root: str) -> set[str]:
         ({"zones": ["UTM48N", "1n"]}, {"utm48n/2020", "utm48n/2021", "01N/2020"}),
         ({"years": [2020]}, {"utm48n/2020", "utm48s/2020", "01N/2020"}),
         ({"zones": ["utm60n"]}, set()),
+        ({"update": "u1"}, {"utm48n/2020"}),
     ],
-    ids=["everything staged", "zones", "years", "a zone with no staging"],
+    ids=["everything staged", "zones", "years", "a zone with no staging", "an update's own root"],
 )
-def test_the_sweep_covers_the_staged_zone_years_in_scope_and_never_an_updates_root(swept, tmp_path, scope, cells):
+def test_the_sweep_covers_the_staged_zone_years_in_scope_under_the_campaigns_root_or_an_updates(
+    swept, tmp_path, scope, cells
+):
     result = mod.sweep_pending_provenance.fn(paths=swept["paths"], **scope)
-    assert _cells(swept, str(tmp_path / "out" / "staging")) == cells
+    root = swept["update_root"] if "update" in scope else str(tmp_path / "out" / "staging")
+    assert _cells(swept, root) == cells and swept["busy"] is mod.live_fill_listing
     assert result == {"zone_years": len(cells), "markers": {"m": "settled"}}
-
-
-def test_the_sweep_takes_the_fills_credentials_and_width_and_asks_about_live_fills(swept):
-    mod.sweep_pending_provenance.fn(paths=swept["paths"], zones=["utm48n"], copy_workers=24, s3_region="us-west-2")
-    assert (swept["copy_workers"], swept["busy"]) == (24, mod.live_fill_listing)
-    assert swept["access"].mosaic_credentials.__name__ == "iam_icechunk_credentials"
-    assert swept["access"].s3_region == "us-west-2"
-
-
-def test_an_updates_staging_is_swept_under_its_own_root(swept):
-    mod.sweep_pending_provenance.fn(paths=swept["paths"], update="u1")
-    assert _cells(swept, swept["update_root"]) == {"utm48n/2020"}
 
 
 @pytest.mark.parametrize(

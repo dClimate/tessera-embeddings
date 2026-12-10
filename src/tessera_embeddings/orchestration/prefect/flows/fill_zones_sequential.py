@@ -449,11 +449,9 @@ class _DeploymentCellInputs:
         leaks the cell loudly rather than failing it — the cell has already landed — but only
         if the failure reaches it.
 
-        A cell with a run still owing its provenance record keeps its mosaics and returns cleanly:
-        provenance reads them, and deletes them itself once the record exists. The runner frees
-        the cell's budget slot all the same, so those mosaics outlive it while provenance is
-        queued; accepted, because provenance takes less time than a cell's inference and the
-        queue drains faster than a cluster cycles.
+        A cell with a run still owing its provenance record keeps its mosaics and returns cleanly
+        (``zone_fill._settle_run`` deletes them), so they can outlive the budget slot the runner
+        then frees; accepted, because provenance takes less time than a cell's inference.
         """
         if (zone, year) not in self._futures or not self._cleanup_mosaics:
             return

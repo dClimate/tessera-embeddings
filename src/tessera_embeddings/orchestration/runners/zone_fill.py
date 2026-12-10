@@ -510,11 +510,9 @@ class Settlement(NamedTuple):
         return f"{self.status}: {self.reason}" if self.reason else self.status
 
 
-#: A run's marker that its provenance record is still owed, written to its staging prefix before its
-#: provenance and its shard write start, and removed once the run is committed and the record exists. Its
-#: provenance reads the run's staging and the zone-year's mosaics, so neither is deleted while it is there.
-#: The name, its place at ``{staging_base}/{run_id}/`` and ``created_at`` are a contract with
-#: yield-embeddings' campaign health check, which lists these and alerts on an old one.
+#: A run's marker that its provenance record is still owed (:func:`_settle_run`). The name, its place at
+#: ``{staging_base}/{run_id}/`` and ``created_at`` are a contract with yield-embeddings' campaign
+#: health check, which lists these and alerts on an old one.
 PROVENANCE_PENDING = "provenance_pending.json"
 
 #: One provenance run at a time in a process: a host is sized for one provenance run beside one shard write,
@@ -673,19 +671,11 @@ def _published(
 
 
 def _run_recorded(cell: _ProvenanceCell) -> Literal["recorded", "superseded", "unrecorded"]:
-    """How the store records ``cell``'s run.
+    """How the store records ``cell``'s run, for :func:`_settle_run`.
 
-    Recorded is the zone-year complete with the run in it: as the year's run, one a refill replaced,
-    or an update. A complete zone-year is never filled again (:func:`plan_zone_inference` returns
-    before any inference), so a run recorded in one will never be resumed from its staging. The run
-    record lands in the commit after the shards', so a run that died between the two is not
-    recorded, and its retry still needs its staging.
-
-    Superseded is a fill's run whose zone-year is complete without it: another run finished the
-    zone-year, writing every live tile, so nothing reads this run's data or will resume it, and it
-    owes no provenance record. The completeness mark and the run record land in one commit, so a
-    run that completed the zone-year itself is never seen this way. An update's run is never
-    superseded: an update lands on a zone-year that is already complete.
+    Recorded: its zone-year is complete with the run in it, as the year's run, one a refill
+    replaced, or an update. Superseded: a fill's run missing from a complete zone-year, which
+    another run finished. The completeness mark and the run record land in one commit.
     """
     node = _open_zone(cell.store_path, cell.zone, get_credentials=cell.get_credentials, s3_region=cell.s3_region)[2]
     if node is None or not cell_complete(node, cell.year, group_and_half(cell.zone)[1]):
@@ -760,16 +750,11 @@ def settle_provenance(
     copy_workers: int | None = None,
     busy: Callable[[str, int], str | None] | None = None,
 ) -> dict[str, Settlement]:
-    """Settle every pending marker under these zone-years' staging prefixes (:func:`_settle_run`). Never raises.
+    """Settle every pending marker under these staging prefixes (:func:`_settle_run`); each one's outcome, by path.
 
-    A marker is left alone when ``busy(zone, year)`` gives a reason, which is how a sweep says a
-    fill still running may be running this zone-year's provenance, which must never run twice at
-    once. It is asked before the store is read, so a fill that completes the zone-year later was
-    already seen. ``access`` gives the credentials for the campaign's buckets, as its
-    ``mosaic_credentials``, and the region; each run's store, registry and staging are the marker's.
-
-    Running it again after it succeeded does nothing. Returns what happened to each marker, by its
-    path (a staging prefix that could not be listed, by its own).
+    Never raises. ``busy(zone, year)`` giving a reason leaves a marker alone; it is asked before
+    the store is read, so a fill that completes the zone-year later was already seen. ``access``
+    gives the buckets' credentials, as its ``mosaic_credentials``, and the region.
     """
     access, outcomes = access or ProvenanceAccess(), dict[str, Settlement]()
     for staging_base in staging_bases:
@@ -807,23 +792,13 @@ def _provenance_beside_the_write(
     defer: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
     copy_workers: int | None = None,
 ) -> Generator[bool]:
-    """Publish the run's provenance beside the block, which writes, commits and tags it without waiting for provenance.
+    """Run the marked run's provenance on a thread beside the block, which writes, commits and tags without waiting.
 
-    Given the run's pending marker (:func:`_mark_provenance_pending`), it starts provenance on a
-    thread of its own and yields whether it did: ``False`` when there is no marker, because the
-    run owes no record, and the caller cleans up as it always has. Otherwise the
-    thread is the only thing that deletes the run's staging and mosaics, and only once provenance has
-    succeeded AND the block has ended cleanly, through :func:`_settle_run`, which checks both
-    against storage. Whichever of the two is second sets it off.
-
-    - **Provenance fails:** logged, and the marker, staging and mosaics stay until the
-      ``sweep-pending-provenance`` flow is run. The block is not told; its run commits all the same.
-    - **The block fails**, before its commit or after it: its error is logged, provenance is told to
-      stop and waited for, and nothing is deleted, so no provenance outlives its write into the retry. A
-      record provenance had already published is harmless, and the retry finds it and does not run provenance again.
-
-    After a clean block the thread is handed to ``defer`` with the event that stops its provenance,
-    and that caller must join it before the process ends; it is joined here when there is none.
+    Yields whether it did: ``False`` when ``marker`` is ``None``, a run that owes no record. The
+    thread settles the run (:func:`_settle_run`) once provenance and the block have both ended
+    cleanly. A failed block stops provenance and waits for it, and nothing is deleted. After a
+    clean block the thread and its stop event go to ``defer``, whose caller joins it, or it is
+    joined here.
     """
     if marker is None:
         yield False
@@ -877,7 +852,6 @@ def fill_zone_year(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     run_id: str | None = None,
     n_assembly_workers: int | None = None,
-    provenance_copy_workers: int | None = None,
     cleanup_staging: bool = True,
     get_credentials: Callable[[], icechunk.S3StaticCredentials] | None = None,
     s3_region: str | None = None,
@@ -913,7 +887,6 @@ def fill_zone_year(
             resume it (staged tiles are skipped, the year index overwritten idempotently).
         n_assembly_workers: Assembly worker-process count; defaults to ``AssemblyConfig``
             sizing from the live-tile count.
-        provenance_copy_workers: See :func:`assemble_zone_year`.
         cleanup_staging: Delete staged tiles after a successful fill.
         get_credentials: Optional icechunk credential callback (actors + store).
         s3_region: Optional S3 region override for the global store.
@@ -962,7 +935,6 @@ def fill_zone_year(
         optical_min_obs=config.optical_min_obs,
         log=log,
         n_assembly_workers=n_assembly_workers,
-        provenance_copy_workers=provenance_copy_workers,
         cleanup_staging=cleanup_staging,
         get_credentials=get_credentials,
         s3_region=s3_region,
@@ -1645,9 +1617,8 @@ def assemble_zone_year(
     (:mod:`tessera_embeddings.config.fault_injection`).
 
     A run whose mosaics carry the provenance record has it published beside its shard write, on
-    ``provenance_copy_workers`` processes (``None``: the publication's own default), and the write
-    commits without waiting for it. Its staging is then deleted only once the record exists, by
-    provenance's thread and not by ``defer_cleanup`` (:func:`_provenance_beside_the_write`).
+    ``provenance_copy_workers`` processes, and its staging is then deleted by provenance's thread,
+    not by ``defer_cleanup`` (:func:`_settle_run`).
     """
     _check_assembly_workers(n_assembly_workers)
     if handoff.done is not None:

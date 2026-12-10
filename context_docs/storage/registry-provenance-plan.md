@@ -260,29 +260,17 @@ the zone are not recorded: none of it covered a pixel the store embeds.
    snapshot when it plans and every later read uses it, so a change to a mosaic during a fill
    changes neither the embeddings nor the record, which names those snapshots. Each staged shard
    names the snapshots it was read from, and publication refuses one that names others.
-3. *A committed run is owed its record, and what the record is copied from is kept until it has
+3. *A committed run is owed its record, and what the record is read from is kept until it has
    it.* The record is published beside the run's shard write, and the write commits and tags
-   without waiting for it. Before either starts, the run writes a pending marker,
-   `provenance_pending.json`, in its staging prefix. The marker is removed, and the run's staging and
-   the zone-year's mosaics deleted, only once the store records the run and the record's last
-   table, `shard_dates`, exists. A publication that fails is logged and leaves the marker: the run
-   is committed without a record until the `sweep-pending-provenance` flow publishes it from the
-   staging and mosaics that were kept, and the campaign's health check alerts on a marker older
-   than 12 hours. The sweep acts only on a zone-year the store records complete, which is never
-   filled again, and which no fill still running lists, so it never deletes staging a re-run
-   could need and a run's provenance never runs twice at once. A fill's run the store does not
-   record in such a zone-year was superseded by the run that completed it, which wrote every live
-   tile: it owes no record, and the sweep deletes its marker, staging and mosaics without
-   publishing one. Until the record lands, a reader who follows `source_runs` to the run finds no
-   record for it. A record whose run never commits is never read: a reader reaches a run only
-   through `source_runs`, which the store's own commits derive.
-
-   **This replaced an earlier rule on 2026-12-09.** The rule was *the record is published before
-   the run's shards commit*: a committed run always had its record, and a failed publication
-   failed the run with nothing committed. At zone scale provenance takes hours
-   ([`provenance-at-zone-scale.md`](provenance-at-zone-scale.md)), so that rule kept finished
-   shards uncommitted for as long, and let failed provenance fail a fill whose embeddings were good.
-   What the old rule guaranteed at every moment the new one guarantees once the marker is gone.
+   without waiting for it. The run's staging and the zone-year's mosaics are deleted only once
+   the store records the run and the record's last table, `shard_dates`, exists. Until then a
+   reader who follows `source_runs` to the run finds no record for it. A record whose run never
+   commits is never read: a reader reaches a run only through `source_runs`, which the store's
+   own commits derive. The pending marker, the failure cases and the `sweep-pending-provenance`
+   flow are in the provenance section of the
+   [inference README](../../src/tessera_embeddings/inference/README.md). This replaced, on
+   2026-12-09, the rule that the record is published before the run's shards commit; ADR 035
+   decision 6 keeps the history.
 
 **The switch.** One setting, `provenance`, is set in the ingest. It was off by default until
 2026-12-02, when it was turned on by default in the global store's flows (`IngestSettings`) ahead

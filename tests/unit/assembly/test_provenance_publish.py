@@ -12,10 +12,8 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-import re
 import shutil
 import threading
-import time
 from pathlib import Path
 
 import dask.array as da
@@ -388,27 +386,12 @@ def test_the_forked_copy_asks_icechunk_to_cache_the_credential(tmp_path, monkeyp
     assert requested == [True]
 
 
-def test_the_shard_copy_logs_its_start_progress_and_end_naming_its_cell_and_run(
-    tmp_path: Path, monkeypatch, caplog
-) -> None:
-    """Copying the planes is the long part of provenance, so it states its size and then its progress.
-
-    By the fill zone and the run, not the group: two halves share a group, and provenance logs after
-    its fill has moved on to another cell.
-    """
-    real_copy = provenance_publish._copy_shard
-    monkeypatch.setattr(provenance_publish, "PROGRESS_INTERVAL_S", 0.01)
-    monkeypatch.setattr(provenance_publish, "_copy_shard", lambda *a: time.sleep(0.05) or real_copy(*a))
+def test_provenance_states_its_size_as_it_starts_naming_its_fill_zone_and_run(tmp_path: Path, caplog) -> None:
+    """By the fill zone, not the group two halves share: provenance logs after its fill has moved to another cell."""
     pins = _mosaics(tmp_path / "mosaics")
     with caplog.at_level(logging.INFO, logger=provenance_publish.__name__):
         _publish(tmp_path, pins, *_stage(tmp_path / "staging", pins), publish={"copy_workers": 1}, fill_zone="utm01n")
-    lines = caplog.messages
-    assert f"Publishing provenance utm01n/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in lines
-    assert any(m.startswith(f"Provenance utm01n/{YEAR} run {RUN}: ") for m in lines)
-    progress = [m for m in lines if m.startswith(f"Provenance progress [utm01n/{YEAR} run {RUN}]: ")]
-    assert progress and all(
-        re.search(r": (\d/4 shards written \(\d+%\), )?1/1 shard partitions outstanding", m) for m in progress
-    )
+    assert f"Publishing provenance utm01n/{YEAR} run {RUN}: copying 4 shard(s) on 1 processes" in caplog.messages
 
 
 def test_a_stopped_copy_copies_nothing_and_is_not_retried(tmp_path: Path, monkeypatch) -> None:

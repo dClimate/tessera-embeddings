@@ -404,16 +404,16 @@ def join_provenance(
     *,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
 ) -> None:
-    """Wait for a fill's provenance threads before it returns, each for at most :data:`TRAILING_ASSEMBLY_CEILING_S`.
+    """Wait for a fill's provenance threads before it returns, for at most :data:`TRAILING_ASSEMBLY_CEILING_S` in all.
 
     ``threads`` pairs each with the event that stops its provenance. One still running at the
     ceiling is stopped with every one behind it, and each is given :data:`PROVENANCE_STOP_GRACE_S`
     to end, so no worker processes run on after the fill returns. Their runs keep their markers,
     staging and mosaics until the ``sweep-pending-provenance`` flow runs them again.
     """
-    waiting = list(threads)
+    waiting, deadline = list(threads), time.monotonic() + TRAILING_ASSEMBLY_CEILING_S
     for n, (thread, _stop) in enumerate(waiting):
-        thread.join(TRAILING_ASSEMBLY_CEILING_S)
+        thread.join(max(0.0, deadline - time.monotonic()))
         if thread.is_alive():
             log.error(
                 "PROVENANCE ABANDONED: %s is still running after %.1f h. This fill stops it and any behind "

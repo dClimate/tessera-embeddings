@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -647,6 +648,31 @@ def test_the_trailing_assembly_backlog_is_logged_as_it_grows_and_drains(caplog):
         "Trailing assembly of 02N-2025 starting: 1 cell(s) waiting behind it",
         "Trailing assembly of 03N-2025 starting: 0 cell(s) waiting behind it",
     ]
+
+
+def test_the_ceiling_bounds_the_whole_wait_for_provenance_not_each_run(monkeypatch):
+    """Queued runs do not each get a ceiling of their own: the second is joined for what the first left."""
+    clock, waits = [0.0], []
+    monkeypatch.setattr(mod, "TRAILING_ASSEMBLY_CEILING_S", 100.0)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Run:
+        """A provenance thread that takes 60 s of the clock."""
+
+        name, alive = "provenance-01N-2025", True
+
+        def join(self, timeout):
+            waits.append(timeout)
+            clock[0] += min(timeout, 60.0)
+            self.alive = timeout < 60.0
+
+        def is_alive(self):
+            return self.alive
+
+    stops = [threading.Event() for _ in range(3)]
+    mod.join_provenance([(Run(), stop) for stop in stops], log=LOG)
+    assert waits == [100.0, 40.0, mod.PROVENANCE_STOP_GRACE_S, mod.PROVENANCE_STOP_GRACE_S]
+    assert [stop.is_set() for stop in stops] == [False, True, True]
 
 
 def test_a_fill_stops_provenance_still_running_at_the_ceiling_and_any_behind_it(caplog, monkeypatch):

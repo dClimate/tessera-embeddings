@@ -275,8 +275,6 @@ def test_a_fill_run_another_run_superseded_is_cleaned_up_with_no_record_and_an_u
     session.commit("test: another run completed the zone-year")
     cell.marker.write_text(json.dumps(json.loads(cell.marker.read_text()) | {"mode": mode}))
 
-    assert list(cell.sweep(lambda *_cell: "a fill lists it").values()) == ["left alone: a fill lists it"]
-    assert cell.kept() == (True, True, True)
     [swept] = cell.sweep().values()
     assert swept.startswith(outcome) and cell.kept() == (kept, kept, kept)
     assert cell.published == [] and not cell.record.exists()

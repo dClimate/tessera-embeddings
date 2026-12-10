@@ -5,9 +5,7 @@ provenance record at full size (48N-2020, run `v2-utm48n-2020-6475fba4`, and 37N
 `v2-utm37n-2020-75222f28`), and a benchmark on the campaign's own runner shape reading 48N-2020's
 staged tiles. The change it motivated, copying on forked processes beside the shard write and raising
 the trailing-assembly ceiling, is in the PR that adds this document
-([#293](https://github.com/dClimate/tessera-embeddings/pull/293)). **Amended the same day:** #293
-made the write's merge and commits wait for provenance; the PR stacked on it removes that wait, and
-the sections below describe the code as it now stands, naming what changed.
+([#293](https://github.com/dClimate/tessera-embeddings/pull/293)).
 
 ## Summary
 
@@ -155,45 +153,24 @@ cell's whole assembly would re-dispatch that cell forever.
 
 ## The change
 
-- **The copy runs on processes.** `publish_provenance(copy_workers=…)` copies on that many spawned
-  processes through `run_forked`, each writing a round-robin share of the shards into a fork of the
+- **Provenance runs on processes.** `publish_provenance(copy_workers=…)` writes on that many spawned
+  processes through `run_forked`, each taking a round-robin share of the shards into a fork of the
   run's session, merged before the commit; the staged tiles are opened on that many threads first.
-  Provenance logs `Publishing provenance <zone>/<year> run <id>: copying N shard(s) on K processes` and
-  then `Provenance progress [<zone>/<year> run <id>]: …` every `PROGRESS_INTERVAL_S`, naming the fill
-  zone and the run because provenance can outlast its cell's turn in the fill's log. The fork-stall
-  watchdog covers it as it covers the shard write.
-- **Retries do not multiply.** Each shard's copy is retried on its own under the store-write policy;
-  when its attempts run out it raises `ProvenanceCopyFailedError`, which the publication-level retry
+  The fork-stall watchdog covers it as it covers the shard write.
+- **Retries do not multiply.** Each shard is retried on its own under the store-write policy; when
+  its attempts run out it raises `ProvenanceCopyFailedError`, which the publication-level retry
   does not retry.
-- **Beside the write, without holding its commit.** `assemble_zone_year(provenance_copy_workers=…)`,
-  set to 24 by the campaign's chained fill, starts provenance on a thread beside `assemble_global`,
-  and the write merges, commits and tags without waiting for it. *As #293 first had it,* the
-  write's forks waited for provenance before merging (a `before_merge` hook, and an `abort` that
-  failed provenance set), so a committed run always had its record; that wait made every commit as
-  late as its provenance and failed provenance fail the fill, and it is removed.
-- **What provenance reads is kept until the record exists.** The run writes a pending marker,
-  `provenance_pending.json`, in its staging prefix before provenance and the write start. Its staging
-  and the zone-year's mosaics are deleted only by `_settle_run`, once the store records the
-  run and the record's last table exists; provenance's thread calls it when provenance and the write
-  have both ended cleanly. Every other delete of mosaics skips a zone-year with a marker.
-- **One provenance run at a time in a process.** The trailing-assembly thread moves to the next cell's write
-  while provenance is still running, and that cell's provenance waits for the one before it. The box still
-  holds one provenance run beside one write, which is what the sizing above assumes. Provenance runs that take longer
-  than their writes queue, and the fill waits for them at its end, each for at most the ceiling.
-- **Failures.** Failed provenance logs `Provenance FAILED for zone=… year=… run_id=…` and leaves
-  the run committed, with its marker, staging and mosaics. A failed write is logged, then provenance
-  is told to stop at its next progress check and is waited for, with no timeout, and nothing is
-  deleted. A marker that outlives its fill is finished by the `sweep-pending-provenance` flow, run
-  by hand when yield-embeddings' health check alerts on a marker older than 12 hours. It can run
-  beside a campaign; the two conditions it acts under are in the provenance section of the
-  [inference README](../../src/tessera_embeddings/inference/README.md).
+- **Beside the write, without holding its commit.** The campaign's chained fill sets
+  `assemble_zone_year(provenance_copy_workers=24)`. Provenance starts on a thread beside the shard
+  write, one provenance run at a time in a process, and the write commits and tags without waiting.
+- `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
 - **The backlog is logged:** `Cell <zone>-<year> queued for trailing assembly: N cell(s) pending` and
   `Trailing assembly of <zone>-<year> starting: N cell(s) waiting behind it`.
-- `TRAILING_ASSEMBLY_CEILING_S` is 12 hours, still per assembly and reset on each completion.
 
-ADR 035 decision 6 and the plan's rule 3 were amended with this: they required the record to be
-published before the run's shards commit, and now require that a committed run's staging and
-mosaics outlive it until its record exists.
+How a run's staging and mosaics are kept until its record exists, what each failure leaves behind
+and the `sweep-pending-provenance` flow are in the provenance section of the
+[inference README](../../src/tessera_embeddings/inference/README.md). ADR 035 decision 6 and the
+plan's rule 3 carry the rule and its history.
 
 ## Still to measure
 
