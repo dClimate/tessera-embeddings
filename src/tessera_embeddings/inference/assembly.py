@@ -1896,8 +1896,11 @@ class ZarrWriter:
         # Each check is a few serial metadata GETs, so a dense zone-year validated one tile at a
         # time leaves the GPUs idle for minutes. `pool.map` yields in label order, so the verdicts,
         # warnings and the error listing below are exactly those of a serial loop.
-        with ThreadPoolExecutor(max_workers=_STAGED_READ_WORKERS) as pool:
+        pool = ThreadPoolExecutor(max_workers=_STAGED_READ_WORKERS)
+        try:
             results = list(pool.map(check, staged_labels))
+        finally:  # a read error the check lets through stops the scan, as the serial loop did
+            pool.shutdown(cancel_futures=True)
         for label, result in zip(staged_labels, results, strict=True):
             if result is None:
                 valid.add(label)
