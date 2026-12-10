@@ -831,6 +831,8 @@ def _provenance_beside_the_write(
         stop.set()
         ended.set()
         thread.join(PROVENANCE_STOP_GRACE_S)  # it may still be opening its inputs; a daemon, it dies with the process
+        if thread.is_alive():
+            log.error("Provenance of %s-%d run %s did not stop in time; leaving it", cell.zone, cell.year, cell.run_id)
         raise
     ended.set()
     if defer is None:
