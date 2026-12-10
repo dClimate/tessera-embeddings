@@ -26,9 +26,10 @@ solar-day convention, all cleanly empty — a condition under which even the
 ``allow_partial_window``-relaxed gate must fail. A pass does not mean buildable (a catalogue
 hit is provisional; the fill's gates remain the authority), and an inconclusive probe passes
 the cell through: losing a buildable cell to a flaky check costs campaign coverage, which is
-worse than the cluster time it saves. Refused cells are reported as ``no_optical`` and left
-unfilled; ``ingest=False`` skips the preflight, since pre-built mosaics, not the catalogue,
-are then the source of truth.
+worse than the cluster time it saves. Refused cells are reported as ``no_optical`` and, outside
+an update, marked complete with no data, ``runs[year].empty_reason`` saying why;
+``ingest=False`` skips the preflight, since pre-built mosaics, not the catalogue, are then the
+source of truth.
 """
 
 from __future__ import annotations
@@ -1271,8 +1272,8 @@ def fill_zones_sequential_flow(
             )
             if pre.finding is SourceFinding.CONFIRMED_ABSENT:
                 log.warning(
-                    "Optical preflight refused %s-%d after %d probe(s): %s — marking it complete "
-                    "with no data (no ingest, no fleet share; runs[%d].empty_reason records why).",
+                    "Optical preflight refused %s-%d after %d probe(s): %s — no ingest, no fleet share; "
+                    "a fill marks it complete with no data (runs[%d].empty_reason records why).",
                     zone,
                     year,
                     pre.probes,
@@ -1280,11 +1281,12 @@ def fill_zones_sequential_flow(
                     year,
                 )
                 no_optical.append({"zone": zone, "year": year, "reason": pre.reason})
-                empty.append(
-                    _fill_no_cluster(
-                        zone, year, run_id_prefix(model_version) + f"{zone}-{year}-empty", pre.empty_reason
+                if plan is None:  # an update never marks a cell empty, only itself done
+                    empty.append(
+                        _fill_no_cluster(
+                            zone, year, run_id_prefix(model_version) + f"{zone}-{year}-empty", pre.empty_reason
+                        )
                     )
-                )
                 continue
         live.append(SequentialCell(zone=zone, year=year, num_actors=min(num_actors, n_tiles), n_tiles=n_tiles))
 
