@@ -168,6 +168,8 @@ context_docs/
     ├── provenance-at-zone-scale.md             how long publication takes on a dense v2 zone-year,
     │                                              why threads cannot speed it up, and the copy on
     │                                              processes beside the shard write
+    ├── provenance-dropped-radar-patch.md       the one-off fix for radar dates the loader dropped
+    │                                              before #294: what changes, commit, rollback
     └── icechunk-api-ledger.md                  signatures and gotchas the scale tests earned
 ```
 
