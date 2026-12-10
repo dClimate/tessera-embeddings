@@ -30,8 +30,8 @@ from tessera_embeddings.orchestration.runners.zone_fill import settle_provenance
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
 SWEEP_FLOW = "sweep-pending-provenance"
-#: The flows that run provenance. The campaign driver only dispatches these, each with its cells.
-FILL_FLOWS = ("fill-zones-sequential", "fill-zone-year")
+#: The flows that run provenance, each naming its cells: the fills, and a fill's provenance flow run.
+FILL_FLOWS = ("fill-zones-sequential", "fill-zone-year", "publish-zone-provenance")
 
 
 class ProvenanceSweepIncompleteError(RuntimeError):
@@ -54,7 +54,7 @@ def _named(run: Any) -> str:  # noqa: ANN401 — Prefect FlowRun
 
 
 def live_fill_listing(zone: str, year: int) -> str | None:
-    """The fill flow run that has not ended and lists this zone-year in its parameters, if any.
+    """The fill or provenance flow run that has not ended and lists this zone-year in its parameters, if any.
 
     A fill names every zone-year it will touch: ``cells``, or ``zone`` and ``year``. One with no
     ``cells`` (an update run by hand takes its plan's) or with parameters that do not parse is
@@ -68,7 +68,7 @@ def live_fill_listing(zone: str, year: int) -> str | None:
         except Exception:
             listed = True
         if listed:
-            return f"fill flow run {_named(run)} has not ended and lists this zone-year"
+            return f"flow run {_named(run)} has not ended and lists this zone-year"
     return None
 
 

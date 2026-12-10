@@ -128,12 +128,14 @@ def test_the_sweep_refuses_to_start_beside_another_sweep_but_not_beside_itself_o
         (_run("update-by-hand", "fill-zones-sequential", cells=None, update="u1"), True),
         (_run("unreadable", "fill-zones-sequential", cells=["utm48n-2020"]), True),
         (_run("campaign", "run-global-campaign", zones=["utm48n"]), False),
+        (_run("provenance", "publish-zone-provenance", zone="utm48n", year=2020), True),
+        (_run("other-provenance", "publish-zone-provenance", zone="utm48n", year=2021), False),
     ],
     ids=lambda v: v.name if isinstance(v, SimpleNamespace) else None,
 )
-def test_a_zone_year_is_busy_while_a_fill_that_has_not_ended_lists_it(swept, fill, listed):
+def test_a_zone_year_is_busy_while_a_fill_or_provenance_run_that_has_not_ended_lists_it(swept, fill, listed):
     """A fill whose cells cannot be read is taken to list it; the campaign driver lists nothing itself."""
     swept["client"] = _Client([fill])
     reason = mod.live_fill_listing("utm48n", 2020)
     assert (reason is not None) is listed
-    assert reason is None or f"fill flow run {fill.name} (id-{fill.name}, RUNNING)" in reason
+    assert reason is None or f"flow run {fill.name} (id-{fill.name}, RUNNING)" in reason

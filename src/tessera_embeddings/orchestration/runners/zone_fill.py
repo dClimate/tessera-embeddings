@@ -49,7 +49,6 @@ import dataclasses
 import datetime
 import json
 import logging
-import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
@@ -82,7 +81,6 @@ from tessera_embeddings.inference.chunk_spec import ChunkSpec, enumerate_chunks
 from tessera_embeddings.inference.data_loading import _active_orbits
 from tessera_embeddings.inference.provenance_publish import (
     ProvenanceAccess,
-    ProvenanceCopyStoppedError,
     ProvenanceRun,
     mosaics_carry_provenance,
     provenance_published,
@@ -98,7 +96,7 @@ from tessera_embeddings.storage.published_store import calendar_years, live_shar
 from tessera_embeddings.storage.registry import RegistryRun
 from tessera_embeddings.storage.registry_master import merge_cell
 from tessera_embeddings.storage.registry_rebuild import as_coverage_record, rebuild_tile
-from tessera_embeddings.storage.shard_writer import PROGRESS_INTERVAL_S, cell_complete, shard_pitch, year_runs
+from tessera_embeddings.storage.shard_writer import cell_complete, shard_pitch, year_runs
 from tessera_embeddings.storage.time_axis import time_index_of, year_timestamp
 from tessera_embeddings.storage.update import (
     UPDATES_ATTR,
@@ -173,10 +171,6 @@ def zone_live_tile_count(
     cov = open_store_as_zarr_group(land_mask_path, group=zone, get_credentials=get_credentials, region=s3_region)
     return int(narrow_tile_live(np.asarray(cast("zarr.Array", cov["tile_live_2048"]), dtype=bool), tiles).sum())
 
-
-#: How long a provenance thread told to stop is given to end. Its worker processes are torn down at
-#: its next progress check, so this is two of those.
-PROVENANCE_STOP_GRACE_S = 2 * PROGRESS_INTERVAL_S
 
 #: Observations per pixel-year by 20-degree latitude band — the campaign census, from
 #: `context_docs/campaign/campaign-cost-model.md`. Radar is a CMR granule census of OPERA RTC-S1
@@ -519,10 +513,6 @@ class Settlement(NamedTuple):
 #: health check, which lists these and alerts on an old one.
 PROVENANCE_PENDING = "provenance_pending.json"
 
-#: One provenance run at a time in a process: a host is sized for one provenance run beside one shard write,
-#: and a run's provenance must never run twice at once.
-_PROVENANCE_LOCK = threading.Lock()
-
 
 def _marker_path(staging_base: str, run_id: str) -> tuple[fsspec.AbstractFileSystem, str]:
     """The filesystem of a zone-year's staging and the path on it of one run's pending marker."""
@@ -606,64 +596,61 @@ def _publish_provenance(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     *,
     copy_workers: int | None = None,
-    stop: threading.Event | None = None,
 ) -> None:
     """Publish the run's provenance record beside the registry, unless it is already there. Raises.
 
     Transient storage errors are retried as store writes are; a failed check is not, since it would
-    fail the same way. It waits its turn for :data:`_PROVENANCE_LOCK`, giving up when ``stop`` is set. It
-    looks for the record before it waits, so settling a run already published never queues behind
-    another run's provenance, and again once it holds the lock, so two callers for one run publish once.
+    fail the same way.
     """
-    store_credentials = _store_credentials(cell.store_path, cell.get_credentials)
-    access = ProvenanceAccess(cell.get_credentials, store_credentials, cell.s3_region)
-    registry_root, staging_base = cast(str, cell.registry_root), cast(str, cell.staging_base)
-    # Published under the store group, as the registry is: a column half's record sits beside the other half's.
-    group_name = group_and_half(cell.zone)[0]
-    if provenance_published(registry_root, group_name, cell.year, cell.run_id, access):
+    if _record_published(cell):
         return
-    while not _PROVENANCE_LOCK.acquire(timeout=1.0):
-        if stop is not None and stop.is_set():
-            raise ProvenanceCopyStoppedError(f"{cell.zone}/{cell.year} run {cell.run_id}: stopped before its turn")
-    try:
-        if provenance_published(registry_root, group_name, cell.year, cell.run_id, access):
-            return
-        repo = open_global_repo(cell.store_path, get_credentials=store_credentials, region=cell.s3_region)
-        group = cast(zarr.Group, zarr.open_group(repo.readonly_session(branch="main").store, mode="r")[group_name])
-        # Scales are (time, y, x) in either band order; embeddings are band-first in v2 (ADR 031).
-        scales = cast(zarr.Array, level0(group)["scales"])
-        run = ProvenanceRun(
-            staging_base=staging_base,
-            registry_root=registry_root,
-            zone=group_name,
-            year=cell.year,
-            run_id=cell.run_id,
-            embedded=sorted(embedded),
-            refused=sorted(refused),
-            mosaic_snapshots=mosaic_snapshots,
-            grid_shape=(int(scales.shape[1]), int(scales.shape[2])),
-            shard_px=shard_pitch(scales),
-            mode=cell.mode,
-            fill_zone=cell.zone,
-        )
-        for attempt in provenance_retrying(log):
-            with attempt:
-                publish_provenance(run, access, log, copy_workers=copy_workers, stop=stop)
-    finally:
-        _PROVENANCE_LOCK.release()
+    store_credentials = _store_credentials(cell.store_path, cell.get_credentials)
+    group_name = group_and_half(cell.zone)[0]
+    repo = open_global_repo(cell.store_path, get_credentials=store_credentials, region=cell.s3_region)
+    group = cast(zarr.Group, zarr.open_group(repo.readonly_session(branch="main").store, mode="r")[group_name])
+    # Scales are (time, y, x) in either band order; embeddings are band-first in v2 (ADR 031).
+    scales = cast(zarr.Array, level0(group)["scales"])
+    run = ProvenanceRun(
+        staging_base=cast(str, cell.staging_base),
+        registry_root=cast(str, cell.registry_root),
+        zone=group_name,
+        year=cell.year,
+        run_id=cell.run_id,
+        embedded=sorted(embedded),
+        refused=sorted(refused),
+        mosaic_snapshots=mosaic_snapshots,
+        grid_shape=(int(scales.shape[1]), int(scales.shape[2])),
+        shard_px=shard_pitch(scales),
+        mode=cell.mode,
+        fill_zone=cell.zone,
+    )
+    for attempt in provenance_retrying(log):
+        with attempt:
+            publish_provenance(run, _access(cell), log, copy_workers=copy_workers)
+
+
+def _access(cell: _ProvenanceCell) -> ProvenanceAccess:
+    """How provenance reaches the mosaics, with the caller's credential, and the registry, with the store's."""
+    return ProvenanceAccess(
+        cell.get_credentials, _store_credentials(cell.store_path, cell.get_credentials), cell.s3_region
+    )
+
+
+def _record_published(cell: _ProvenanceCell) -> bool:
+    """Whether the run's record exists. It is published under the store group, as the registry is."""
+    group_name = group_and_half(cell.zone)[0]
+    return provenance_published(cast(str, cell.registry_root), group_name, cell.year, cell.run_id, _access(cell))
 
 
 def _published(
     cell: _ProvenanceCell,
     marker: Mapping[str, Any],
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
-    **publishing: Any,  # noqa: ANN401 — `_publish_provenance`'s `copy_workers` and `stop`
+    **publishing: Any,  # noqa: ANN401 — `_publish_provenance`'s `copy_workers`
 ) -> bool:
-    """Publish the marked run's record; ``False`` when that failed, which is logged, or was stopped."""
+    """Publish the marked run's record; ``False`` when that failed, which is logged."""
     try:
         _publish_provenance(cell, marker["embedded"], marker["refused"], marker["mosaic_snapshots"], log, **publishing)
-    except ProvenanceCopyStoppedError:
-        return False
     except Exception:
         log.exception(
             "Provenance FAILED for zone=%s year=%d run_id=%s: the run's marker, staging and mosaics are "
@@ -713,6 +700,8 @@ def _settle_run(
       delete: the run's staging, then the zone-year's mosaics once no run of it is marked. The
       marker goes first because mosaics are never deleted under one; if a delete then fails the
       marker is written back, so the run is still owed its cleanup and nothing reclaims its mosaics.
+    - **The marker is already gone:** settled, by the other of the fill and its provenance run, which
+      can both see the commit and the record when they end together.
 
     A failure is logged and leaves the run marked, so running this again is how it is retried.
     """
@@ -724,6 +713,9 @@ def _settle_run(
             return outcome
         staging_base = cast(str, cell.staging_base)
         fs, path = _marker_path(staging_base, cell.run_id)
+        fs.invalidate_cache()
+        if not fs.exists(path):
+            return Settlement("settled", "its marker was already gone")
         fs.rm(path)
         try:
             if marker["cleanup_staging"]:
@@ -773,11 +765,7 @@ def settle_provenance(
             try:
                 with fs.open(path) as f:
                     marker = json.load(f)
-                cell = _ProvenanceCell(
-                    **{name: marker[name] for name in _MARKED},
-                    get_credentials=access.mosaic_credentials,
-                    s3_region=access.s3_region,
-                )
+                cell = _marked_cell(marker, access)
                 if busy is not None and (reason := busy(cell.zone, cell.year)):
                     outcomes[path] = Settlement("left alone", reason)
                 else:
@@ -787,58 +775,89 @@ def settle_provenance(
     return outcomes
 
 
+def _marked_cell(marker: Mapping[str, Any], access: ProvenanceAccess) -> _ProvenanceCell:
+    """The run a pending marker describes, reached with ``access``'s credentials and region."""
+    return _ProvenanceCell(
+        **{name: marker[name] for name in _MARKED},
+        get_credentials=access.mosaic_credentials,
+        s3_region=access.s3_region,
+    )
+
+
+def publish_marked_run(
+    staging_base: str,
+    run_id: str,
+    access: ProvenanceAccess,
+    *,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
+    copy_workers: int | None = None,
+) -> Settlement:
+    """Publish one marked run's record, then settle the run (:func:`_settle_run`): a provenance flow run's work.
+
+    Publishes before it reads the store, as its fill commits before it looks for the record, so
+    whichever of the two ends second sees both and settles. ``left alone`` means the commit has not
+    landed yet, and the fill settles after it does. A run with no marker is already settled.
+    """
+    fs, path = _marker_path(staging_base, run_id)
+    fs.invalidate_cache()
+    if not fs.exists(path):
+        return Settlement("settled", "no pending marker")
+    with fs.open(path) as f:
+        marker = json.load(f)
+    cell = _marked_cell(marker, access)
+    if not _published(cell, marker, log, copy_workers=copy_workers):
+        return Settlement("failed", "the record was not published; see the log")
+    return _settle_run(cell, marker, log)
+
+
+#: Starts a run's provenance on its own flow run, given its ``zone``, ``year``, ``staging_base`` and ``run_id``.
+DispatchProvenance = Callable[[str, int, str, str], object]
+
+
 @contextmanager
 def _provenance_beside_the_write(
     cell: _ProvenanceCell,
     marker: Mapping[str, Any] | None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     *,
-    defer: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
+    dispatch: DispatchProvenance | None,
+    settle: Callable[[Callable[[], object]], object],
     copy_workers: int | None = None,
 ) -> Generator[bool]:
-    """Run the marked run's provenance on a thread beside the block, which writes, commits and tags without waiting.
+    """Start the marked run's provenance on its own flow run, then let the block write, commit and tag.
 
-    Yields whether it did: ``False`` when ``marker`` is ``None``, a run that owes no record. The
-    thread settles the run (:func:`_settle_run`) once provenance and the block have both ended
-    cleanly. A failed block stops provenance, waits up to :data:`PROVENANCE_STOP_GRACE_S` for it,
-    and deletes nothing. After a clean block the thread and its stop event go to ``defer``, whose
-    caller joins it, or it is joined here.
+    Yields whether a record is owed: ``False`` when ``marker`` is ``None``. After a clean block the
+    commit has landed, and the fill settles the run (:func:`_settle_run`, which publishes a missing
+    record first) through ``settle`` when nothing was dispatched, the dispatch raised, or the record
+    already exists. Otherwise the provenance run settles it when it ends (:func:`publish_marked_run`):
+    each side writes before it looks for the other's write, so whichever ends second sees both. A
+    failed block settles nothing.
     """
     if marker is None:
         yield False
         return
-    stop, ended = threading.Event(), threading.Event()
-
-    def _publish_then_settle() -> None:
-        if not _published(cell, marker, log, copy_workers=copy_workers, stop=stop):
-            return
-        ended.wait()
-        if not stop.is_set():
-            _settle_run(cell, marker, log)
-
-    # A daemon, so provenance that never returns cannot keep the process alive past its caller's bounded join.
-    thread = threading.Thread(
-        target=_publish_then_settle, name=f"provenance-{cell.zone}-{cell.year}-{cell.run_id}", daemon=True
-    )
-    thread.start()
+    dispatched = False
+    if dispatch is not None:
+        try:
+            dispatch(cell.zone, cell.year, cast(str, cell.staging_base), cell.run_id)
+            dispatched = True
+        except Exception:
+            log.exception(
+                "Provenance dispatch FAILED for zone=%s year=%d run_id=%s; this fill publishes it after its commit",
+                *(cell.zone, cell.year, cell.run_id),
+            )
+    yield True
     try:
-        yield True
-    except BaseException as exc:
-        log.error(
-            "The fill of %s-%d run %s failed (%r); stopping its provenance and waiting for it",
-            *(cell.zone, cell.year, cell.run_id, exc),
+        if dispatched and not _record_published(cell):
+            return
+    except Exception:
+        log.exception(
+            "Could not check for the provenance record of zone=%s year=%d run_id=%s; "
+            "its provenance run or the sweep settles it",
+            *(cell.zone, cell.year, cell.run_id),
         )
-        stop.set()
-        ended.set()
-        thread.join(PROVENANCE_STOP_GRACE_S)  # it may still be opening its inputs; a daemon, it dies with the process
-        if thread.is_alive():
-            log.error("Provenance of %s-%d run %s did not stop in time; leaving it", cell.zone, cell.year, cell.run_id)
-        raise
-    ended.set()
-    if defer is None:
-        thread.join()
-    else:
-        defer((thread, stop))
+        return
+    settle(lambda: _settle_run(cell, marker, log, copy_workers=copy_workers))
 
 
 # jscpd:ignore-start: Args shared with assemble_zone_year
@@ -1590,10 +1609,11 @@ def assemble_zone_year(
     optical_min_obs: int | None = None,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger],
     n_assembly_workers: int | None = None,
+    # Processes for a record this fill publishes itself, when none was dispatched.
     provenance_copy_workers: int | None = None,
-    # Takes the thread running a landed cell's provenance, so this returns without waiting for it.
-    # The caller must join it before the process ends. None joins it here.
-    defer_provenance: Callable[[tuple[threading.Thread, threading.Event]], object] | None = None,
+    # Starts the run's provenance on its own flow run when its assembly starts. None publishes it
+    # here, after the commit (`_provenance_beside_the_write`).
+    dispatch_provenance: DispatchProvenance | None = None,
     cleanup_staging: bool = True,
     # Delete the zone-year's mosaics too once its provenance record is published. For a caller whose
     # own mosaic delete skips a zone-year with a pending marker (`delete_mosaics_unless_pending`).
@@ -1602,7 +1622,7 @@ def assemble_zone_year(
     # makes the next cell's assembly wait out a multi-terabyte delete — measured at ~2 h per
     # cell in production. A caller with a pool passes its `submit` here and gets its assembly
     # thread back the moment the cell has landed.
-    defer_cleanup: Callable[[Callable[[], None]], object] | None = None,
+    defer_cleanup: Callable[[Callable[[], object]], object] | None = None,
     get_credentials: Callable[[], icechunk.S3StaticCredentials] | None = None,
     s3_region: str | None = None,
     fault: ArmedFault | None = None,
@@ -1622,9 +1642,10 @@ def assemble_zone_year(
     unless the run was armed for a fault this path hosts and for this cell
     (:mod:`tessera_embeddings.config.fault_injection`).
 
-    A run whose mosaics carry the provenance record has it published beside its shard write, on
-    ``provenance_copy_workers`` processes, and its staging is then deleted by provenance's thread,
-    not by ``defer_cleanup`` (:func:`_settle_run`).
+    A run whose mosaics carry the provenance record has it published by its own flow run, started
+    through ``dispatch_provenance`` before the shard write, or by this fill after its commit. Its
+    staging is deleted once the record exists, by whichever of the two settles the run
+    (:func:`_provenance_beside_the_write`).
     """
     _check_assembly_workers(n_assembly_workers)
     if handoff.done is not None:
@@ -1647,7 +1668,7 @@ def assemble_zone_year(
             cell, embedded, refused, snapshots, cleanup_staging=cleanup_staging, cleanup_mosaics=cleanup_mosaics
         )
         return _provenance_beside_the_write(
-            cell, marker, log, defer=defer_provenance, copy_workers=provenance_copy_workers
+            cell, marker, log, dispatch=dispatch_provenance, settle=_run_later, copy_workers=provenance_copy_workers
         )
 
     summary, live, results = handoff.summary, handoff.live, handoff.results
@@ -1660,17 +1681,20 @@ def assemble_zone_year(
             except Exception:
                 log.warning("Staging cleanup failed for run %s", run_id, exc_info=True)
 
-    def _run_cleanup() -> None:
-        """Hand the staging delete to the caller's pool, or run it here if it has none.
+    def _run_later(job: Callable[[], object]) -> None:
+        """Hand a delete to the caller's pool, or run it here if it has none.
 
         Called only after the cell is marked and tagged, so deferring changes when the bytes
-        go, never whether the cell landed. Never for a run marked as owing its provenance record:
-        provenance reads its staging, and deletes it once the record exists.
+        go, never whether the cell landed.
         """
         if defer_cleanup is None:
-            _cleanup()
+            job()
         else:
-            defer_cleanup(_cleanup)
+            defer_cleanup(job)
+
+    def _run_cleanup() -> None:
+        """The staging delete; never for a run marked as owing its provenance record, whose settling deletes it."""
+        _run_later(_cleanup)
 
     if handoff.update is not None:
         return _assemble_update(
