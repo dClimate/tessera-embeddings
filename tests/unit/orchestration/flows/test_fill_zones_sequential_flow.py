@@ -72,6 +72,7 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(mod, "preflight_optical_source", fake_preflight)
     monkeypatch.setattr(mod, "_holds_data", lambda *a: False)
+    monkeypatch.setattr(mod, "open_global_repo", lambda *a, **k: None)
     monkeypatch.setattr(mod, "get_root_attr", lambda *a, **k: None)  # no mosaic recorded yet
 
     def fake_no_cluster_fill(**kwargs):

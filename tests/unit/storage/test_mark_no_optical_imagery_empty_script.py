@@ -104,6 +104,13 @@ def test_a_cell_with_staged_tiles_or_imagery_is_not_marked(run, tmp_path, capsys
     assert "utm01n/2023: NOT MARKED, preflight present" in out
 
 
+def test_a_cell_with_an_ingested_mosaic_is_not_marked(run, tmp_path, capsys):
+    (tmp_path / "inputs" / "mosaics" / "utm01s" / "2023" / "reflectance.zarr").mkdir(parents=True)
+    code, repo = run("--cells", "utm01s/2023", "--apply")
+    assert code == 1 and not _done(repo)
+    assert "utm01s/2023: NOT MARKED, has an ingested mosaic" in capsys.readouterr().out
+
+
 def test_published_shards_refuse_only_their_own_half(run, capsys):
     """Shards landed without the completion mark (a fill that died between its two commits) refuse
     their half; the other half of the column is still marked. The tiny column's rows all sit on the

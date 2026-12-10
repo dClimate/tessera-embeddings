@@ -120,6 +120,8 @@ from tessera_embeddings.storage.zarr_store import get_root_attr
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
 if TYPE_CHECKING:
+    import icechunk
+
     from tessera_embeddings.config.inference import InferenceConfig
     from tessera_embeddings.orchestration.runners.zone_fill import ZoneFillHandoff
 
@@ -693,12 +695,9 @@ def _ingest_width(
 _cancel_child_ingests_on_cancellation = make_child_cancel_hook(_INGEST_TAG_PREFIX, "child ingest run")
 
 
-def _holds_data(store_path: str, zone: str, year: int, staging_base: str, s3_region: str | None) -> bool:
+def _holds_data(repo: icechunk.Repository, zone: str, year: int, staging_base: str, mosaic_base: str) -> bool:
     """Whether a cell the catalogue now says has no imagery holds data an earlier run left; logs it if so."""
-    from tessera_embeddings.providers.aws.credentials import iam_icechunk_credentials  # TID253
-
-    repo = open_global_repo(store_path, get_credentials=iam_icechunk_credentials, region=s3_region)
-    if why := empty_mark_refusal(repo, zone, year, staging_base):
+    if why := empty_mark_refusal(repo, zone, year, staging_base, mosaic_base):
         get_run_logger().error(
             "%s-%d %s, so it is NOT marked empty; resolve it by hand before the next run", zone, year, why
         )
@@ -1302,7 +1301,13 @@ def fill_zones_sequential_flow(
                         )
                     ]
                     if plan is None
-                    and not _holds_data(store_path, zone, year, f"{staging_root}/{zone}/{year}", s3_region)
+                    and not _holds_data(
+                        open_global_repo(store_path, get_credentials=store_credentials, region=s3_region),
+                        zone,
+                        year,
+                        f"{staging_root}/{zone}/{year}",
+                        f"{mosaic_root.rstrip('/')}/mosaics/{zone}/{year}",
+                    )
                     else []
                 )
                 continue
@@ -1317,7 +1322,7 @@ def fill_zones_sequential_flow(
     # this ordering is for — in arbitrary order.
     live.sort(key=lambda c: c.n_tiles, reverse=True)
     log.info(
-        "Triage for year(s) %s: %d retagged, %d empty (%d of them for no optical imagery), %d live cell(s) — order: %s",
+        "Triage for year(s) %s: %d retagged, %d empty, %d refused for no optical imagery, %d live cell(s) — order: %s",
         cell_years,
         len(retagged),
         len(empty),

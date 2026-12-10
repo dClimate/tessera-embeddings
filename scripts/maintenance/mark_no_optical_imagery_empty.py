@@ -44,13 +44,14 @@ from tessera_embeddings.storage.zone_grid import group_and_half
 DEFAULT_LAND_MASK = "s3://global-tessera-inputs/masks/global.icechunk"
 
 
-def refusal(repo: icechunk.Repository, staging_root: str, zone: str, year: int) -> str | None:
+def refusal(repo: icechunk.Repository, roots: tuple[str, str], zone: str, year: int) -> str | None:
     """Why ``zone``/``year`` may not be marked empty, or ``None`` if it may."""
     group, half = group_and_half(zone)
     node = cast(zarr.Group, zarr.open_group(repo.readonly_session("main").store, mode="r")[group])
     if cell_complete(node, year, half):
         return "already complete"
-    return empty_mark_refusal(repo, zone, year, f"{staging_root.rstrip('/')}/{zone}/{year}")
+    staging_root, mosaic_root = (root.rstrip("/") for root in roots)
+    return empty_mark_refusal(repo, zone, year, f"{staging_root}/{zone}/{year}", f"{mosaic_root}/mosaics/{zone}/{year}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             s3_region=args.region,
         )
         why = None if pre.finding is SourceFinding.CONFIRMED_ABSENT else f"preflight {pre.finding.value}: {pre.reason}"
-        if why := why or refusal(repo, args.staging_root, zone, year):
+        if why := why or refusal(repo, (args.staging_root, args.mosaic_root), zone, year):
             # --find reports only the cells it would mark; a cell named outright is told why it is not.
             if not args.find:
                 print(f"{zone}/{year}: NOT MARKED, {why}")

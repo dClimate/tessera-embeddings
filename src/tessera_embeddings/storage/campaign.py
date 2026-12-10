@@ -208,17 +208,24 @@ def mark_zone_year_empty(
     return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, empty_reason=reason, skip_if_marked=True)
 
 
-def empty_mark_refusal(repo: icechunk.Repository, zone: str, year: int, staging_base: str) -> str | None:
+def empty_mark_refusal(
+    repo: icechunk.Repository, zone: str, year: int, staging_base: str, mosaic_base: str
+) -> str | None:
     """Why ``zone``'s ``year`` may not be marked empty for want of imagery, or ``None`` if it may.
 
     A catalogue answer can change between runs, so data an earlier run left outranks it: staged tiles
-    under ``staging_base`` (``<staging_root>/<zone>/<year>``), or shards published on this zone's side
-    of its group without the completion mark (a fill that died between its two commits).
+    under ``staging_base`` (``<staging_root>/<zone>/<year>``), an ingested optical mosaic under
+    ``mosaic_base`` (``<inputs>/mosaics/<zone>/<year>``), or shards published on this zone's side of its
+    group without the completion mark (a fill that died between its two commits).
     """
-    fs, path = fsspec.url_to_fs(staging_base)
-    fs.invalidate_cache()
-    if fs.exists(path):
-        return "has staged tiles"
+    for base, why in (
+        (staging_base, "has staged tiles"),
+        (f"{mosaic_base}/reflectance.zarr", "has an ingested mosaic"),
+    ):
+        fs, path = fsspec.url_to_fs(base)
+        fs.invalidate_cache()
+        if fs.exists(path):
+            return why
     group = group_and_half(zone)[0]
     session = repo.readonly_session("main")
     node = cast(zarr.Group, zarr.open_group(session.store, mode="r")[group])
