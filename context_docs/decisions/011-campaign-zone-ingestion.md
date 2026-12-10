@@ -165,7 +165,11 @@ tiles staged by old inputs are never resumed under new ones.
 > [`../storage/staging-identity-and-resume.md`](../storage/staging-identity-and-resume.md). An **all-ocean cell**
 (no live tiles) produces no mosaic and the fill marks it empty with no staging, so it
 takes a stable `-empty` `run_id` and skips both mosaic fingerprinting (which would
-raise) and cleanup. The campaign's `s3_region` is threaded through ingest's Icechunk
+raise) and cleanup. A **no-optical-imagery cell** — live land, but the optical preflight's
+decisive verdict that the catalogue holds no item over any of it for the year — takes the
+same path, and its run record carries `empty_reason`
+(`{"reason": "no_optical_imagery", "provider", "collection"}`) so it reads apart from
+an all-ocean one. The campaign's `s3_region` is threaded through ingest's Icechunk
 metadata opens as well as the fill's, so a non-default-region store is read
 consistently (the ROI-engine mosaic write remains us-west-2-only, a pre-existing
 limitation moot while all campaign data lives there).

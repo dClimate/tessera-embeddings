@@ -866,6 +866,7 @@ def fill_zone_year(
     fault: ArmedFault | None = None,
     input_coverage: dict | None = None,
     update: UpdateTarget | None = None,
+    empty_reason: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Fill one (zone, year): mask → inference → shard assembly → tag.
 
@@ -908,6 +909,8 @@ def fill_zone_year(
             (:mod:`tessera_embeddings.config.fault_injection`).
         update: Run a targeted update of this already-filled cell instead of filling it
             (:func:`plan_zone_inference`, :func:`assemble_zone_year`).
+        empty_reason: Mark the cell complete with no data for this reason, live land or not
+            (:func:`plan_zone_inference`).
 
     Returns:
         Summary dict: zone, year, run_id, snapshot_id, tag, tile counts,
@@ -932,6 +935,7 @@ def fill_zone_year(
         on_fleet_demand=on_fleet_demand,
         update=update,
         registry_root=registry_root,
+        empty_reason=empty_reason,
     )
     return assemble_zone_year(
         handoff,
@@ -1173,6 +1177,7 @@ def plan_zone_inference(
     s3_region: str | None = None,
     update: UpdateTarget | None = None,
     registry_root: str | None = None,
+    empty_reason: Mapping[str, str] | None = None,
 ) -> ZonePlan:
     """Validate a (zone, year) cell and enumerate its live tiles — no GPU work.
 
@@ -1191,6 +1196,9 @@ def plan_zone_inference(
     live tiles are the mask's narrowed to the update's shards; the store is pinned under the
     update's base tag before anything is written; and in ``holes`` mode each tile is given its
     hole mask, a tile with no holes dropping out as kept. Nothing is ever marked or tagged.
+
+    ``empty_reason`` marks a cell with live land complete empty too, recording why: the campaign
+    passes it when the optical preflight found the catalogue holds nothing over that land.
     """
     t0 = time.monotonic()
     run_id = run_id or run_id_prefix(config.model_version) + uuid.uuid4().hex[:12]
@@ -1382,14 +1390,15 @@ def plan_zone_inference(
             result = {**summary, "snapshot_id": snapshot, "elapsed_sec": time.monotonic() - t0}
             return ZonePlan(zone=zone, year=year, run_id=run_id, t0=t0, summary={}, live=[], done=result, update=update)
 
-    if not live:
-        # A no-data cell (all-ocean) still lands: years_complete + provenance in one commit,
-        # then the zone-year tag. Terminal here — no staging exists, so assembly has nothing
-        # to do.
-        snapshot = mark_zone_year_empty(repo, zone, year, run_id=run_id)
+    if not live or empty_reason:
+        # A no-data cell (all-ocean, or no optical imagery over its land) still lands:
+        # years_complete + provenance in one commit, then the zone-year tag. Terminal here — no
+        # staging exists, so assembly has nothing to do.
+        snapshot = mark_zone_year_empty(repo, zone, year, run_id=run_id, reason=empty_reason)
         tag = tag_zone_year(repo, zone, year, snapshot_id=snapshot)
         result = {**summary, "empty": True, "snapshot_id": snapshot, "tag": tag, "elapsed_sec": time.monotonic() - t0}
-        log.info("Zone %s year %d has no land under the mask — marked complete empty (%s)", zone, year, result["tag"])
+        why = "has no optical imagery over its land" if empty_reason else "has no land under the mask"
+        log.info("Zone %s year %d %s — marked complete empty (%s)", zone, year, why, tag)
         return ZonePlan(zone=zone, year=year, run_id=run_id, t0=t0, summary={}, live=[], done=result)
 
     # Live tiles will be inferred, so EVERY active mosaic store must sit on the zone grid
@@ -1452,6 +1461,7 @@ def infer_zone_year(
     retire_idle_actors: bool = True,
     update: UpdateTarget | None = None,
     registry_root: str | None = None,
+    empty_reason: Mapping[str, str] | None = None,
 ) -> ZoneFillHandoff:
     """Inference phase of a (zone, year) fill: plan → run_inference.
 
@@ -1481,6 +1491,7 @@ def infer_zone_year(
         s3_region=s3_region,
         update=update,
         registry_root=registry_root,
+        empty_reason=empty_reason,
     )
     return (
         complete_zone_inference(plan, results=None)

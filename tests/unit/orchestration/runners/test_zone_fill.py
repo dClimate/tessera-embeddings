@@ -495,13 +495,19 @@ def test_coverage_bitmap_shape_mismatch_raises(tmp_path):
         run_fill(tmp_path, store, land_mask_path=mask, mosaic_base=mosaic_base)
 
 
-def test_all_ocean_cell_skips_missing_mosaic(tmp_path, monkeypatch):
-    """An all-ocean cell is marked empty WITHOUT reading the mosaic — the coverage
-    check precedes read_spatial_coords, so a zone whose mosaic was never ingested
-    still converges instead of failing on a missing reflectance store.
+@pytest.mark.parametrize(
+    ("live", "reason"),
+    [([], None), ([(0, 0)], {"reason": "no_optical_imagery", "provider": "p", "collection": "c"})],
+    ids=["all-ocean", "no-optical-imagery"],
+)
+def test_an_empty_cell_skips_missing_mosaic(tmp_path, monkeypatch, live, reason):
+    """An all-ocean cell, or a land cell the optical preflight found no imagery for, is marked
+    empty WITHOUT reading the mosaic — the coverage check precedes read_spatial_coords, so a
+    zone whose mosaic was never ingested still converges instead of failing on a missing
+    reflectance store. Only the second records why.
     """
     store = seed_global(tmp_path)
-    mask = make_mask(tmp_path, [])  # no live tiles
+    mask = make_mask(tmp_path, live)
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("run_inference must not run for an all-ocean cell")
@@ -517,13 +523,15 @@ def test_all_ocean_cell_skips_missing_mosaic(tmp_path, monkeypatch):
         staging_base=str(tmp_path / "staging"),
         config=zone_config(2024),
         run_id="runNM",
+        empty_reason=reason,
     )
     assert summary["empty"] is True
-    assert summary["live_tiles"] == 0
+    assert summary["live_tiles"] == len(live)
     repo = global_store.open_global_repo(store)
     node = zarr.open_group(repo.readonly_session(branch="main").store, mode="r")[ZONE]
     assert node.attrs["years_complete"] == [2024]
-    assert node.attrs["runs"]["2024"] == {**node.attrs["runs"]["2024"], "run_id": "runNM", "empty": True}
+    record = node.attrs["runs"]["2024"]
+    assert (record["run_id"], record["empty"], record.get("empty_reason")) == ("runNM", True, reason)
     assert repo.lookup_tag("zone-01N-2024") == summary["snapshot_id"]
 
 

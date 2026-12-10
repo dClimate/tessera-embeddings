@@ -6,12 +6,12 @@ without a preflight it surfaces only after the ingest has run and a GPU fleet is
 coverage-gate failure or a missing reflectance store. This module answers from catalogue
 metadata alone, in seconds, so a driver can refuse the cell before provisioning anything.
 
-**The verdict is three-valued, and only one value refuses.** Skipping a buildable cell
-silently loses campaign coverage, strictly worse than the wasted cluster this exists to
-save — so "could not determine" and "confirmed absent" are distinct values, never a
-boolean, and every failure of the preflight itself (catalogue error, exhausted budget,
-unreadable mask) resolves to INCONCLUSIVE and passes the cell through to fail where it
-does today.
+**The verdict is three-valued, and only one value refuses.** A refused cell is marked complete
+with no data (:attr:`OpticalPreflight.empty_reason`), so skipping a buildable one would lose its
+coverage for good, strictly worse than the wasted cluster this exists to save — so "could not
+determine" and "confirmed absent" are distinct values, never a boolean, and every failure of the
+preflight itself (catalogue error, exhausted budget, unreadable mask) resolves to INCONCLUSIVE and
+passes the cell through to fail where it does today.
 
 **Why a miss is decisive and a hit is not.** The live tiles are cut into blocks and each
 block's WGS84 envelope is asked one limit-1 question against the same catalogue the ingest
@@ -110,8 +110,8 @@ _PROBE_TIMEOUT = (10, 30)
 class SourceFinding(Enum):
     """What the catalogue said about a cell's live land, with unequal weights.
 
-    ``CONFIRMED_ABSENT`` is the only value a caller may refuse work on: it asserts a
-    positive finding — every probe answered, none found an item. The other two mean "do not
+    ``CONFIRMED_ABSENT`` is the only value a caller may refuse work on, or mark a cell empty
+    for: it asserts a positive finding — every probe answered, none found an item. The other two mean "do not
     refuse": ``PRESENT`` is provisional (an item intersecting live land is necessary for a
     build, not sufficient), and ``INCONCLUSIVE`` means no answer was earned.
     """
@@ -133,12 +133,20 @@ class OpticalPreflight:
             operator can re-check it without re-deriving the geometry.
         probes: Catalogue probes performed (cost accounting, and evidence the verdict was
             earned rather than defaulted).
+        source: The ``(provider, collection)`` that answered; set on ``CONFIRMED_ABSENT``.
     """
 
     zone: str
     finding: SourceFinding
     reason: str
     probes: int
+    source: S2Source | None = None
+
+    @property
+    def empty_reason(self) -> dict[str, str]:
+        """A ``CONFIRMED_ABSENT`` cell's grounds for being marked complete empty (``runs[year].empty_reason``)."""
+        provider, collection = cast("S2Source", self.source)
+        return {"reason": "no_optical_imagery", "provider": provider, "collection": collection}
 
 
 def _make_default_probe(provider: str, collection: str) -> ExistenceProbe:
@@ -318,4 +326,5 @@ def preflight_optical_source(
         SourceFinding.CONFIRMED_ABSENT,
         f"catalogue has no items intersecting any of the zone's {len(blocks)} live-land block(s) for {window_label}",
         probes,
+        source,
     )
