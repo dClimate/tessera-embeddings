@@ -1006,7 +1006,7 @@ beside the fill's, and run on after the fill has moved to its next cell, so each
 | `Provenance progress [<zone>/<year> run <id>]: x/N shards written (p%), …` | every `PROGRESS_INTERVAL_S` while provenance runs |
 | `COMMIT …: Run <id>: fill …`, `ASSEMBLY_SUMMARY: {…}` | the shards are committed (the COMMIT line in the process log only), whether or not provenance has finished |
 | `Provenance <zone>/<year> run <id>: …` | the record is committed |
-| `Provenance flow run for zone=… year=… run_id=…: <outcome>` | the provenance run's last line: `settled`, or `left alone: …` when the commit has not landed and the fill settles |
+| `Provenance flow run for zone=… year=… run_id=…: <outcome>` | the provenance run's last line: `settled`, `superseded: no record owed`, `left alone: …` when the commit has not landed and the fill settles, or `failed: …`, after which the flow run ends FAILED |
 | `Cleaning up staging: <staging_base>/<run_id>` | the run is committed and has its record; its marker is gone |
 | `Mosaics <prefix> kept: a run under <staging_base> still owes its provenance record` | a mosaic delete skipped a marked zone-year |
 
