@@ -9,6 +9,7 @@ role a campaign fill runs under.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from prefect import flow, get_run_logger
@@ -25,7 +26,8 @@ def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchPro
 
     The idempotency key gives a retried assembly or a re-dispatched fill the run that already
     exists, so one record is never published by two runs at once. A run that FAILED is therefore
-    not dispatched again; it is retried by hand. ``timeout=0`` returns once the run exists.
+    not dispatched again; it is retried by hand. ``timeout=0`` returns once the run exists. A
+    failed call is made once more, since the server may have created the run before it failed.
     """
 
     def dispatch(zone: str, year: int, staging_base: str, run_id: str) -> None:
@@ -36,7 +38,13 @@ def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchPro
             "run_id": run_id,
             "s3_region": s3_region,
         }
-        run_deployment(deployment, parameters=parameters, idempotency_key=f"provenance-{run_id}", timeout=0)
+        create = partial(
+            run_deployment, deployment, parameters=parameters, idempotency_key=f"provenance-{run_id}", timeout=0
+        )
+        try:
+            create()
+        except Exception:  # the server may have created the run before failing; the key returns that one
+            create()
 
     return dispatch
 
