@@ -19,7 +19,7 @@ import zarr
 
 from tessera_embeddings.config.store_layout import DIMS_3D, DIMS_4D, ArrayLayout, StoreLayout
 from tessera_embeddings.storage import campaign, global_store
-from tessera_embeddings.storage.shard_writer import commit_year_attrs, write_year_shards
+from tessera_embeddings.storage.shard_writer import commit_year_attrs, radar_backfill_refusal, write_year_shards
 from tessera_embeddings.storage.zone_grid import ZoneSpec
 
 _SCRIPT = Path(__file__).parents[3] / "scripts" / "maintenance" / "backfill_radar_coverage.py"
@@ -114,9 +114,10 @@ def test_the_writer_refuses_a_year_it_must_not_backfill(store, zone, year, reaso
         commit_year_attrs(store[1], zone, year, backfill_radar_coverage={"embedded_px": 1})
 
 
-def test_the_writer_refuses_a_year_a_targeted_update_changed(store) -> None:
+@pytest.mark.parametrize(("updated_half", "refused"), [("n", True), ("s", False)])
+def test_only_an_update_of_the_same_half_refuses_the_backfill(store, updated_half, refused) -> None:
     session = store[1].writable_session("main")
-    zarr.open_group(session.store)["utm01"].attrs["updates"] = {"2024": [{"name": "u"}]}
+    zarr.open_group(session.store)["utm01"].attrs["updates"] = {"2024": [{"name": "u", "half": updated_half}]}
     session.commit("an update")
-    with pytest.raises(ValueError, match="has a targeted update"):
-        commit_year_attrs(store[1], "utm01n", 2024, backfill_radar_coverage={"embedded_px": 1})
+    group = zarr.open_group(store[1].readonly_session("main").store, mode="r")["utm01"]
+    assert (radar_backfill_refusal(group, 2024, "n") == "has a targeted update") is refused

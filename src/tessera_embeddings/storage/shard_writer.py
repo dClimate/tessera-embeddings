@@ -631,7 +631,7 @@ def radar_backfill_refusal(node: zarr.Group, year: int, half: Half | None) -> st
     if record.get("empty"):
         return "is marked empty"
     # The store now holds the update's pixels, not the fill's; the run record describes the fill.
-    if (node.attrs.get("updates") or {}).get(str(year)):
+    if any(r.get("half") == half for r in (node.attrs.get("updates") or {}).get(str(year), [])):
         return "has a targeted update"
     return "already has radar_coverage" if "radar_coverage" in record else None
 
