@@ -13,6 +13,8 @@ from functools import partial
 from typing import Any
 
 from prefect import flow, get_run_logger
+from prefect.client.orchestration import get_client
+from prefect.client.schemas.filters import FlowRunFilter, FlowRunFilterIdempotencyKey
 from prefect.deployments import run_deployment
 
 from tessera_embeddings.inference.provenance_publish import ProvenanceAccess
@@ -24,10 +26,11 @@ PUBLISH_FLOW = "publish-zone-provenance"
 def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchProvenance:
     """What a fill calls to create a run's provenance flow run, once per run id, without waiting for it.
 
-    The idempotency key gives a retried assembly or a re-dispatched fill the run that already
-    exists, so one record is never published by two runs at once. A run that FAILED is therefore
-    not dispatched again; it is retried by hand. ``timeout=0`` returns once the run exists. A
-    failed call is made once more, since the server may have created the run before it failed.
+    The idempotency key, the run's staging prefix, gives a retried assembly or a re-dispatched fill
+    the run that already exists, so one record is never published by two runs at once. A run that
+    FAILED is therefore not dispatched again; it is retried by hand. ``timeout=0`` returns once the
+    run exists. The server may create the run and still fail the call, so a failed call is made once
+    more, and if that fails too, a run carrying the key counts as dispatched.
     """
 
     def dispatch(zone: str, year: int, staging_base: str, run_id: str) -> None:
@@ -38,15 +41,25 @@ def provenance_dispatcher(deployment: str, s3_region: str | None) -> DispatchPro
             "run_id": run_id,
             "s3_region": s3_region,
         }
-        create = partial(
-            run_deployment, deployment, parameters=parameters, idempotency_key=f"provenance-{run_id}", timeout=0
-        )
+        key = f"provenance-{staging_base}/{run_id}"
+        create = partial(run_deployment, deployment, parameters=parameters, idempotency_key=key, timeout=0)
         try:
             create()
         except Exception:  # the server may have created the run before failing; the key returns that one
-            create()
+            try:
+                create()
+            except Exception:
+                if not _runs_with_key(key):
+                    raise
 
     return dispatch
+
+
+def _runs_with_key(key: str) -> list[Any]:
+    with get_client(sync_client=True) as client:
+        return client.read_flow_runs(
+            flow_run_filter=FlowRunFilter(idempotency_key=FlowRunFilterIdempotencyKey(any_=[key])), limit=1
+        )
 
 
 @flow(name=PUBLISH_FLOW)

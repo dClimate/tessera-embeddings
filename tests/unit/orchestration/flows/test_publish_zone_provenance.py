@@ -38,9 +38,9 @@ def test_the_flow_run_fails_only_when_the_record_or_its_settling_failed(monkeypa
     assert (access.s3_region, access.mosaic_credentials.__name__) == ("us-west-2", "iam_icechunk_credentials")
 
 
-@pytest.mark.parametrize("failures", [1, 2])
-def test_a_failed_dispatch_is_made_once_more_with_the_same_key(monkeypatch, failures):
-    """The server may have created the run before failing; the key makes the second call return it."""
+@pytest.mark.parametrize(("failures", "created", "raises"), [(1, [], False), (2, ["run"], False), (2, [], True)])
+def test_a_failed_dispatch_is_made_once_more_then_found_by_its_key(monkeypatch, failures, created, raises):
+    """The server may have created the run before failing: a second call or a lookup by key finds it."""
     calls: list[str] = []
 
     def run_deployment(name, **kwargs):
@@ -49,10 +49,12 @@ def test_a_failed_dispatch_is_made_once_more_with_the_same_key(monkeypatch, fail
             raise TimeoutError("response lost")
 
     monkeypatch.setattr(mod, "run_deployment", run_deployment)
-    dispatch = mod.provenance_dispatcher("publish-zone-provenance/p", None)
-    if failures == 2:
+    monkeypatch.setattr(mod, "_runs_with_key", lambda key: calls.append(f"lookup {key}") or created)
+    dispatch = partial(mod.provenance_dispatcher("publish-zone-provenance/p", None), "utm48n", 2020, "s3://o/s", "r1")
+    if raises:
         with pytest.raises(TimeoutError):
-            dispatch("utm48n", 2020, "s3://o/staging", "r1")
+            dispatch()
     else:
-        dispatch("utm48n", 2020, "s3://o/staging", "r1")
-    assert calls == ["provenance-r1", "provenance-r1"]
+        dispatch()
+    key = "provenance-s3://o/s/r1"
+    assert calls == [key, key] + ([f"lookup {key}"] if failures == 2 else [])

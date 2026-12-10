@@ -929,10 +929,11 @@ says a record is complete (`provenance_published`).
 `provenance_deployment` starts a `publish-zone-provenance` flow run
 (`orchestration/prefect/flows/publish_zone_provenance.py`) for each run that owes a record, as that
 run's assembly starts, and does not wait for it: the fill's own task only writes, merges, commits
-and tags. The dispatch carries the idempotency key `provenance-<run_id>`, so a retried assembly or a
-re-dispatched fill gets the existing flow run back, and one record is never published by two runs at
-once. Without a deployment (a library caller, `fill-zone-year`, a dev run), or when the dispatch
-raises, the fill publishes the record itself after its commit, on `provenance_copy_workers`
+and tags. The dispatch carries the idempotency key `provenance-<staging_base>/<run_id>`, so a retried
+assembly or a re-dispatched fill gets the existing flow run back, and one record is never published
+by two runs at once. A failed dispatch call is made once more; if that fails too, a flow run already
+carrying the key counts as dispatched. Without a deployment (a library caller, `fill-zone-year`, a
+dev run), or when the dispatch raises with no such run, the fill publishes the record itself after its commit, on `provenance_copy_workers`
 processes. Either way a committed run can be without its record for a while, and what the record is
 copied from has to outlive the cell:
 

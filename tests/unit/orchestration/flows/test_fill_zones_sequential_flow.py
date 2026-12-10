@@ -338,7 +338,11 @@ class TestPerCellValidation:
         params = {"zone": "utm33n", "year": 2025, "staging_base": "s3://out/staging/utm33n/2025", "run_id": "r1"}
         assert seen["dispatched"] == (
             (deployment,),
-            {"parameters": params | {"s3_region": "us-west-2"}, "idempotency_key": "provenance-r1", "timeout": 0},
+            {
+                "parameters": params | {"s3_region": "us-west-2"},
+                "idempotency_key": "provenance-s3://out/staging/utm33n/2025/r1",
+                "timeout": 0,
+            },
         )
 
     def test_the_cell_is_identified_by_the_handoff_not_the_summary(self, wired, monkeypatch):
