@@ -1463,6 +1463,29 @@ class TestScanExistingStagedChunks:
         monkeypatch.setattr(writer, "_validate_staged_chunk", valid_once_all_arrive)
         assert writer.scan_existing_staged_chunks("run1", self.CHUNKS) == {c.label for c in self.CHUNKS}
 
+    def test_each_verdict_stays_with_its_own_tile(self, writer):
+        """One unfinished tile among finished ones: it alone is excluded, whichever check returns first."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        del zarr.open_group(writer._staging_path("run1", self.CHUNKS[0]), mode="a").attrs["staged_complete"]
+        assert writer.scan_existing_staged_chunks("run1", self.CHUNKS) == {c.label for c in self.CHUNKS[1:]}
+
+    def test_a_read_error_fails_the_scan(self, writer, monkeypatch):
+        """A tile that cannot be read is neither reused nor re-inferred: the error reaches the caller."""
+        for chunk in self.CHUNKS:
+            self._stage_chunk(writer, chunk, "run1")
+        unreadable = writer._staging_path("run1", self.CHUNKS[1])
+        opener = _assembly_mod._open_staged_tile
+
+        def refuse_one(path, **kwargs):
+            if path == unreadable:
+                raise PermissionError(path)
+            return opener(path, **kwargs)
+
+        monkeypatch.setattr(_assembly_mod, "_open_staged_tile", refuse_one)
+        with pytest.raises(PermissionError):
+            writer.scan_existing_staged_chunks("run1", self.CHUNKS)
+
 
 class TestVerifyStagedCompleteness:
     """Tests for ZarrWriter.verify_staged_completeness (assembly-only guard)."""

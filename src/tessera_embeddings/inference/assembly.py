@@ -139,6 +139,7 @@ logger = logging.getLogger(__name__)
 #: actual fix.
 STAGED_READ_CONFIG_KWARGS = {"retries": {"max_attempts": 10, "mode": "adaptive"}}
 #: Concurrent metadata reads of staged tiles: the resume scan and the skip-marker and coverage reads.
+#: The tile opens share one S3 client, whose connection pool caps their requests in flight below this.
 _STAGED_READ_WORKERS = 32
 _COVERAGE_SUFFIX = ".coverage.zarr"
 #: Where a staging run records the stack that computed it (:meth:`ZarrWriter._join_run`).
@@ -1896,11 +1897,8 @@ class ZarrWriter:
         # Each check is a few serial metadata GETs, so a dense zone-year validated one tile at a
         # time leaves the GPUs idle for minutes. `pool.map` yields in label order, so the verdicts,
         # warnings and the error listing below are exactly those of a serial loop.
-        pool = ThreadPoolExecutor(max_workers=_STAGED_READ_WORKERS)
-        try:
+        with ThreadPoolExecutor(max_workers=_STAGED_READ_WORKERS) as pool:
             results = list(pool.map(check, staged_labels))
-        finally:  # a read error the check lets through stops the scan, as the serial loop did
-            pool.shutdown(cancel_futures=True)
         for label, result in zip(staged_labels, results, strict=True):
             if result is None:
                 valid.add(label)
