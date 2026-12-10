@@ -623,6 +623,7 @@ def run_provenance(
     run_id: str,
     *,
     empty: bool = False,
+    empty_reason: Mapping[str, str] | None = None,
     radar_coverage: dict | None = None,
     optical_skips: dict | None = None,
     input_coverage: dict | None = None,
@@ -689,10 +690,17 @@ def run_provenance(
     marked ``empty`` carries no ``optical_skips`` (normalised here, the schema owner):
     the flag already states the whole live footprint is fill, and the label list would
     restate the land mask at zone size.
+
+    ``empty_reason`` says why a year with live land was marked ``empty``, e.g.
+    ``{"reason": "no_optical_imagery", "provider": ..., "collection": ...}`` when the optical
+    catalogue held nothing over that land; recorded only on an ``empty`` year. A year marked
+    empty without one is one with no land under the mask.
     """
     record: dict = {"run_id": run_id, "assembled_at": datetime.now(UTC).isoformat(), "commit": _or_none(commit)}
     if empty:
         record["empty"] = True
+        if empty_reason:
+            record["empty_reason"] = dict(empty_reason)
     if radar_coverage:
         record["radar_coverage"] = dict(radar_coverage)
     if optical_skips and not empty:
@@ -722,8 +730,8 @@ def run_provenance(
 
 
 #: What ``previous`` keeps of a replaced run: enough to know it wrote the year, when, in which commit,
-#: and whether it left the year empty.
-_HISTORY = ("run_id", "assembled_at", "commit", "empty")
+#: and whether, and why, it left the year empty.
+_HISTORY = ("run_id", "assembled_at", "commit", "empty", "empty_reason")
 
 
 def _or_none(value: Mapping[str, Any] | None) -> dict | None:
@@ -738,6 +746,7 @@ def commit_year_attrs(
     *,
     run_id: str | None = None,
     empty: bool = False,
+    empty_reason: Mapping[str, str] | None = None,
     radar_coverage: dict | None = None,
     optical_skips: dict | None = None,
     input_coverage: dict | None = None,
@@ -802,6 +811,7 @@ def commit_year_attrs(
                 year_label,
                 run_id,
                 empty=empty,
+                empty_reason=empty_reason,
                 radar_coverage=radar_coverage,
                 optical_skips=optical_skips,
                 input_coverage=input_coverage,

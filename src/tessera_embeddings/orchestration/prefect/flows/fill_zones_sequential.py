@@ -1156,13 +1156,13 @@ def fill_zones_sequential_flow(
         )
         return summary
 
-    def _fill_no_cluster(zone: str, year: int, run_id: str) -> dict[str, Any]:
+    def _fill_no_cluster(zone: str, year: int, run_id: str, empty_reason: dict | None = None) -> dict[str, Any]:
         # fill_zone_year's no-Ray paths: repo metadata + coverage bitmap only. s1_orbit is
         # never resolved against a mosaic here, so the unresolved value is fine. Validated like
-        # any other cell (`_validate` returns the summary unchanged); both callers reach a
+        # any other cell (`_validate` returns the summary unchanged); every caller reaches a
         # TAGGED cell — a retag-only recovery whose data landed under some earlier run that may
-        # never have been checked, and an all-ocean mark, which `_validate` declines for having
-        # nothing embedded.
+        # never have been checked, or an empty mark (all-ocean, or no optical imagery), which
+        # `_validate` declines for having nothing embedded.
         return _validate(
             zone,
             year,
@@ -1181,6 +1181,7 @@ def fill_zones_sequential_flow(
                 s3_region=s3_region,
                 # A retagged cell's master is caught up in planning, in case its fill died before that.
                 registry_root=paths.optical_registry(store_path),
+                empty_reason=empty_reason,
             ),
         )
 
@@ -1245,8 +1246,10 @@ def fill_zones_sequential_flow(
         # Optical preflight, only when THIS flow produces the mosaics: a cell whose source
         # confirmably publishes nothing for its live land would otherwise pay for its ingest
         # and a share of the fleet before failing its coverage gate. Only CONFIRMED_ABSENT
-        # refuses (see the module docstring's guarantees). With ingest=False the mosaics
-        # already exist upstream and are the source of truth, so no preflight runs.
+        # refuses (see the module docstring's guarantees), and the refused cell is marked
+        # complete empty here, in its own fill, with the reason on its run record. With
+        # ingest=False the mosaics already exist upstream and are the source of truth, so no
+        # preflight runs.
         if ingest:
             pre = preflight_optical_source(
                 zone,
@@ -1268,15 +1271,20 @@ def fill_zones_sequential_flow(
             )
             if pre.finding is SourceFinding.CONFIRMED_ABSENT:
                 log.warning(
-                    "Optical preflight refused %s-%d after %d probe(s): %s — the cell is left "
-                    "unfilled (no ingest, no fleet share); it will keep appearing in the campaign's "
-                    "unfilled report until the source publishes it or it is dropped from the ask.",
+                    "Optical preflight refused %s-%d after %d probe(s): %s — marking it complete "
+                    "with no data (no ingest, no fleet share; runs[%d].empty_reason records why).",
                     zone,
                     year,
                     pre.probes,
                     pre.reason,
+                    year,
                 )
                 no_optical.append({"zone": zone, "year": year, "reason": pre.reason})
+                empty.append(
+                    _fill_no_cluster(
+                        zone, year, run_id_prefix(model_version) + f"{zone}-{year}-empty", pre.empty_reason
+                    )
+                )
                 continue
         live.append(SequentialCell(zone=zone, year=year, num_actors=min(num_actors, n_tiles), n_tiles=n_tiles))
 
@@ -1289,12 +1297,12 @@ def fill_zones_sequential_flow(
     # this ordering is for — in arbitrary order.
     live.sort(key=lambda c: c.n_tiles, reverse=True)
     log.info(
-        "Triage for year(s) %s: %d retagged, %d empty, %d live cell(s), %d refused (no optical) — order: %s",
+        "Triage for year(s) %s: %d retagged, %d empty (%d of them for no optical imagery), %d live cell(s) — order: %s",
         cell_years,
         len(retagged),
         len(empty),
-        len(live),
         len(no_optical),
+        len(live),
         [f"{c.zone}-{c.year}" for c in live],
     )
     if plan is not None:

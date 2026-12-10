@@ -21,7 +21,7 @@ zone-fill *runner* (inference -> assemble -> tag) lives in
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
@@ -172,8 +172,9 @@ def mark_zone_year_empty(
     year: int,
     *,
     run_id: str | None = None,
+    reason: Mapping[str, str] | None = None,
 ) -> str:
-    """Mark a ``(zone, year)`` complete with **no data** — an all-ocean cell.
+    """Mark a ``(zone, year)`` complete with **no data** — an all-ocean cell, or one whose optical source has none.
 
     ``zone`` is a fill zone: a group, or a column half (ADR 038), which marks only its half.
 
@@ -187,6 +188,9 @@ def mark_zone_year_empty(
     its original provenance preserved — the returned id is then the *current* tip, so a tag
     created from it on a crash-resume may point at a later snapshot than the original mark commit
     (which remains a protected ancestor). Returns the snapshot id to tag.
+
+    ``reason`` is recorded as the run's ``empty_reason`` (``shard_writer.run_provenance``); omit it
+    for a cell with no land, give it for a land cell the optical preflight found no imagery over.
     """
     # Axis check on a read-only view: it must fail before any session is opened, so a rejected
     # year cannot leave a writable session dangling.
@@ -199,7 +203,7 @@ def mark_zone_year_empty(
         )
     # Delegated so there is exactly ONE writer of years_complete/runs, with one retry-on-conflict
     # policy — what makes a no-land mark safe to run concurrently with another year of the zone.
-    return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, skip_if_marked=True)
+    return commit_year_attrs(repo, zone, year, run_id=run_id, empty=True, empty_reason=reason, skip_if_marked=True)
 
 
 @dataclass(frozen=True)
