@@ -168,7 +168,8 @@ def radar_counts_from_obs(
     """One tile's radar-coverage counters, in the shape ``InferenceActor.process_chunk`` reports them.
 
     The same definitions as the actor's, over the same arrays as the store holds them: ``scales`` is
-    finite exactly where a pixel was embedded, and ``thin_below`` is the optical depth rule the fill
+    non-NaN exactly where a pixel was embedded (quantisation refuses infinite scales), and
+    ``thin_below`` is the optical depth rule the fill
     applied, which the store root states. A tile that embedded nothing is a skip, as it is for the actor.
     :func:`~tessera_embeddings.inference.assembly.summarise_radar_coverage` reduces these unchanged.
     """
