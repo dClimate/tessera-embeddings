@@ -1281,12 +1281,16 @@ def fill_zones_sequential_flow(
                     year,
                 )
                 no_optical.append({"zone": zone, "year": year, "reason": pre.reason})
-                if plan is None:  # an update never marks a cell empty, only itself done
-                    empty.append(
+                # An update never marks a cell empty, only itself done.
+                empty += (
+                    [
                         _fill_no_cluster(
                             zone, year, run_id_prefix(model_version) + f"{zone}-{year}-empty", pre.empty_reason
                         )
-                    )
+                    ]
+                    if plan is None
+                    else []
+                )
                 continue
         live.append(SequentialCell(zone=zone, year=year, num_actors=min(num_actors, n_tiles), n_tiles=n_tiles))
 
