@@ -26,6 +26,7 @@ from prefect.states import StateType
 
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.inference.provenance_publish import ProvenanceAccess
+from tessera_embeddings.orchestration.prefect.flows._child_runs import _PAGE
 from tessera_embeddings.orchestration.runners.zone_fill import settle_provenance
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 
@@ -41,12 +42,19 @@ class ProvenanceSweepIncompleteError(RuntimeError):
 def _live_runs(*flow_names: str) -> list[Any]:
     """The runs of these flows that have not reached a terminal state: a scheduled or paused one counts."""
     ended = [StateType.COMPLETED, StateType.FAILED, StateType.CRASHED, StateType.CANCELLED]
+    runs: list[Any] = []
     with get_client(sync_client=True) as client:
-        # shortcut: one page (the server's default, 200 runs); page if more fills could ever be live at once.
-        return client.read_flow_runs(
-            flow_filter=FlowFilter(name=FlowFilterName(any_=list(flow_names))),
-            flow_run_filter=FlowRunFilter(state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended))),
-        )
+        # Paged: the server returns at most 200 per call, and a campaign can have more provenance runs live.
+        while True:
+            page = client.read_flow_runs(
+                flow_filter=FlowFilter(name=FlowFilterName(any_=list(flow_names))),
+                flow_run_filter=FlowRunFilter(state=FlowRunFilterState(type=FlowRunFilterStateType(not_any_=ended))),
+                limit=_PAGE,
+                offset=len(runs),
+            )
+            runs.extend(page)
+            if len(page) < _PAGE:
+                return runs
 
 
 def _named(run: Any) -> str:  # noqa: ANN401 — Prefect FlowRun

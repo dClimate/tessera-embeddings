@@ -32,9 +32,9 @@ class _Client:
     def __exit__(self, *_exc):
         return False
 
-    def read_flow_runs(self, *, flow_filter, flow_run_filter):
+    def read_flow_runs(self, *, flow_filter, flow_run_filter, limit, offset):
         self.not_states = flow_run_filter.state.type.not_any_
-        return [r for r in self.runs if r.flow in flow_filter.name.any_]
+        return [r for r in self.runs if r.flow in flow_filter.name.any_][offset : offset + limit]
 
 
 @pytest.fixture
@@ -139,3 +139,10 @@ def test_a_zone_year_is_busy_while_a_fill_or_provenance_run_that_has_not_ended_l
     reason = mod.live_fill_listing("utm48n", 2020)
     assert (reason is not None) is listed
     assert reason is None or f"flow run {fill.name} (id-{fill.name}, RUNNING)" in reason
+
+
+def test_a_listing_run_past_the_first_page_still_makes_the_zone_year_busy(swept):
+    """The server answers at most a page per call; a campaign can have more live runs than that."""
+    others = [_run(f"p{i}", "publish-zone-provenance", zone="utm48s", year=2020) for i in range(mod._PAGE)]
+    swept["client"] = _Client([*others, _run("late", "publish-zone-provenance", zone="utm48n", year=2020)])
+    assert "late" in mod.live_fill_listing("utm48n", 2020)
