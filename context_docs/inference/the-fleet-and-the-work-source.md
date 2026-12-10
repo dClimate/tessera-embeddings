@@ -207,13 +207,36 @@ absorbs a brief answer of "nothing right now"; the predicate's job is to be hone
 It opened every complete staged tile one at a time, and on prod a resumed dense zone-year with
 9,315 staged tiles spent about 13 minutes on it (log lines "Found 9315 completed staged chunk
 Zarrs ... validating" at 02:23Z and "Staged completeness verified" at 02:36Z), its cluster's GPUs at
-0% throughout; the same cluster then repeated it on a 6,707-tile zone-year. The scan now validates
-32 tiles at a time. With 84 ms injected into each tile open on a local store (the prod per-tile
-cost: 780 s over 9,315 tiles), 640 tiles took 60.4 s serially and 2.1 s at width 32, which
-extrapolates to about 30 s for the 9,315-tile zone-year. That is a mocked-latency measurement, not
-an S3 one. Starting inference on the never-staged tiles while the scan runs was considered and not
-built: the half-minute that remains did not justify making a cell's tile count change after it is
-queued.
+0% throughout; the same cluster then repeated it on a 6,707-tile zone-year.
+
+The scan now runs the tile checks on 32 threads, which makes it about five times faster, not 32
+times. zarr builds the S3 filesystem on its own event-loop thread, so every scan thread is handed
+the same filesystem and the same S3 client. That is why the threads are safe together: every
+request runs on that one event-loop thread. It is also the limit: the client has botocore's default
+pool of 10 connections, so at most 10 requests are in flight however many threads ask. A tile open
+is five GETs: `zarr.json` twice, and three Zarr version 2 probes that miss.
+
+The figures below are a laptop measurement against a mock, not a prod or S3 measurement: the real
+scan through s3fs, reading 160 staged tiles from a mock S3 server on the same machine that adds a
+fixed 28 ms to every request. 28 ms was chosen so the one-at-a-time cost lands near prod's 84 ms a
+tile (780 s over 9,315 tiles).
+
+| Scan | ms per tile | Most requests in flight | Scaled to 9,315 tiles |
+|---|---|---|---|
+| One tile at a time | 88.5 | 4 | 824 s (13.7 minutes) |
+| 32 threads, as built | 19.4 | 10 | 181 s (about 3 minutes) |
+| 32 threads, pool raised to 32 connections (not built) | 7.0 | 32 | 65 s |
+| 32 threads, tiles opened as Zarr version 3 only (not built) | 7.4 | 10 | 69 s |
+
+A benchmark that sleeps inside the tile open on a local store reports 29 times faster, because it
+never meets the connection pool. Measure this path through s3fs.
+
+Three things were considered and not built. Passing `zarr_format=3` to the tile open drops the
+version 2 probes, leaving two GETs a tile; it is left as a separate change because a version 2
+staged tile would then read as absent and be re-inferred. Raising `max_pool_connections` roughly
+triples each cluster's GET rate, and that setting is shared with every staged read and write.
+Starting inference on the never-staged tiles while the scan runs would make a cell's tile count
+change after it is queued, to save the roughly three minutes that remain on a dense zone-year.
 
 ### A wind-down needs a way back
 
