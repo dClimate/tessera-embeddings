@@ -600,3 +600,83 @@ def build_convention_attrs(
         attrs["zarr_conventions"] = conventions
 
     return attrs
+
+
+# --- STAC: a catalogue entry describing a store, kept beside it ----------------
+#: The STAC extensions the collection uses: embeddings for what the store holds, storage for where.
+STAC_EXTENSIONS = (
+    "https://stac-extensions.github.io/embeddings/v1.0.0/schema.json",
+    "https://stac-extensions.github.io/storage/v2.0.0/schema.json",
+)
+#: The geoemb convention's definition of a per-pixel scale array, which STAC has no field for.
+_ARRAY_SCALE_SPEC = "https://github.com/geo-embeddings/embeddings-zarr-convention#array-scale"
+
+
+def build_stac_collection(
+    root_attrs: Mapping[str, Any],
+    *,
+    years: list[int],
+    href: str,
+    region: str,
+    collection_id: str,
+    title: str,
+) -> dict:
+    """A STAC Collection describing an embedding store, mapped from its root ``geoemb:`` attributes.
+
+    The collection is written beside the store, never into it, and carries nothing that changes
+    when shards are written: no snapshot id, no ``updated`` time. *years* are the years at least one
+    zone has completed, so it changes only when a year first completes or the store's
+    ``geoemb:source_data`` changes. See ``context_docs/storage/conforming-to-the-zarr-conventions.md`` §7.
+    """
+    quantization = root_attrs["geoemb:quantization"]
+    bucket = href.removeprefix("s3://").partition("/")[0]
+    return {
+        "type": "Collection",
+        "stac_version": "1.1.0",
+        "stac_extensions": list(STAC_EXTENSIONS),
+        "id": collection_id,
+        "title": title,
+        "description": (
+            f"Annual {root_attrs['geoemb:dimensions']}-dimensional per-pixel embeddings of land, at "
+            f"{root_attrs['geoemb:gsd']:g} m, from Sentinel-1 and Sentinel-2, in one Icechunk "
+            "repository with a group per UTM zone. Each group's `years_complete` attribute lists the "
+            f"years it holds. Values are {quantization['quantized_dtype']}; multiply each pixel's vector "
+            f"by its value in the `{quantization['scale']['array_name']}` array to recover "
+            f"{quantization['original_dtype']}."
+        ),
+        "license": "CC0-1.0",
+        "extent": {
+            "spatial": {"bbox": [[-180.0, -90.0, 180.0, 90.0]]},
+            "temporal": {"interval": [[f"{min(years)}-01-01T00:00:00Z", f"{max(years) + 1}-01-01T00:00:00Z"]]},
+        },
+        "emb:type": root_attrs["geoemb:type"],
+        "emb:dimensions": [root_attrs["geoemb:dimensions"]],
+        "emb:temporal_period": "P1Y",
+        "emb:quantization_method": quantization["method"],
+        "emb:original_data_type": quantization["original_dtype"],
+        "data_type": root_attrs["geoemb:data_type"],
+        "gsd": root_attrs["geoemb:gsd"],
+        "storage:schemes": {
+            "s3": {
+                "type": "aws-s3",
+                "platform": "https://{bucket}.s3.{region}.amazonaws.com",
+                "bucket": bucket,
+                "region": region,
+                "anonymous": True,
+            }
+        },
+        "assets": {
+            "embeddings": {
+                "href": href,
+                "type": "application/vnd.zarr+icechunk",
+                "title": "Icechunk repository, branch main",
+                "roles": ["data", "embeddings"],
+                "storage:refs": ["s3"],
+            }
+        },
+        "links": [
+            {"rel": "emb:encoder_model", "href": root_attrs["geoemb:model"]},
+            {"rel": "emb:quantization", "href": _ARRAY_SCALE_SPEC},
+            *({"rel": "derived_from", "href": url} for url in root_attrs["geoemb:source_data"]),
+        ],
+    }

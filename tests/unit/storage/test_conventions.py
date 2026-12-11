@@ -14,6 +14,7 @@ from tessera_embeddings.storage.conventions import (
     assert_stack_matches,
     build_convention_attrs,
     build_geoemb_root_attrs,
+    build_stac_collection,
     stamp_array_conventions,
     tile_id_to_epsg,
 )
@@ -500,3 +501,17 @@ def test_spatial_arrays_repeat_the_group_spatial_dimensions() -> None:
     assert node["scales"].attrs["spatial:dimensions"] == ["northing", "easting"]
     assert [c["uuid"] for c in node["scales"].attrs["zarr_conventions"]] == ["other", _SPATIAL_CONVENTION["uuid"]]
     assert dict(node["time"].attrs) == {}
+
+
+def test_the_stac_collection_restates_the_root_it_describes() -> None:
+    """The collection beside a store is mapped from the root the writer stamps, so the two cannot drift."""
+    root = build_geoemb_root_attrs(embedding_dim=128, gsd=10.0, model_version="v1.1")
+    uri = "s3://bucket/v1.1/store.icechunk"
+    c = build_stac_collection(root, years=[2019, 2017], href=uri, region="us-west-2", collection_id="t", title="t")
+    assert (c["emb:type"], c["emb:dimensions"], c["data_type"], c["gsd"]) == ("pixel", [128], "int8", 10.0)
+    assert (c["emb:quantization_method"], c["emb:original_data_type"]) == ("per_pixel_scale", "float32")
+    assert c["extent"]["temporal"]["interval"] == [["2017-01-01T00:00:00Z", "2020-01-01T00:00:00Z"]]
+    assert c["assets"]["embeddings"]["href"] == uri and c["storage:schemes"]["s3"]["bucket"] == "bucket"
+    links = {(link["rel"], link["href"]) for link in c["links"]}
+    assert ("emb:encoder_model", _V11_URL) in links
+    assert {h for r, h in links if r == "derived_from"} == set(root["geoemb:source_data"])
