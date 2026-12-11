@@ -500,8 +500,11 @@ def check_root_identity(
     if "geoemb:model" not in root_attrs:
         return
     new_root = _root_attrs(layout, model_version=model_version, optical_min_obs=optical_min_obs)
-    identity = ("geoemb:model", "geoemb:dimensions", "geoemb:data_type", "checkpoint_id", "optical_min_obs")
+    identity = ("geoemb:dimensions", "geoemb:data_type", "checkpoint_id", "optical_min_obs")
     mismatched = {k: (root_attrs.get(k), new_root.get(k)) for k in identity if root_attrs.get(k) != new_root.get(k)}
+    # Compared as models, not URLs: a root still carrying a former URL holds the same model.
+    if model_version_for_encoder(cast("str | None", root_attrs["geoemb:model"])) != model_version:
+        mismatched["geoemb:model"] = (root_attrs["geoemb:model"], new_root["geoemb:model"])
     if mismatched:
         raise ValueError(
             f"Refusing to reseed: the store root's published identity is write-once, but this seed "

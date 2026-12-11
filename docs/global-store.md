@@ -26,7 +26,7 @@ The embeddings are quantised: each pixel-year holds 128 int8 values plus one flo
 has a `NaN` scale, which makes `scales` the array to ask about coverage.
 
 The store records all of this in its root attributes, so you can check it against the data:
-`geoemb:model` (`https://geotessera.org/model/1.1`), `checkpoint_id`, `geoemb:gsd`,
+`geoemb:model` (`https://huggingface.co/geotessera/TESSERA-V-1.1`, the model's weights and card), `checkpoint_id`, `geoemb:gsd`,
 `geoemb:dimensions`, `geoemb:source_data` listing the Sentinel-2 and OPERA archives it read,
 `optical_min_obs`, the quality rule described below, and, where recorded, `inference_stack`, the
 PyTorch and CUDA that computed the embeddings (every published year: PyTorch 2.5.1 with CUDA 12.1).
