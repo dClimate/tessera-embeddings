@@ -9,7 +9,9 @@ import icechunk
 import zarr
 
 from tessera_embeddings.config.inference import encoder_url
+from tessera_embeddings.config.store_layout import GLOBAL
 from tessera_embeddings.storage.conventions import DEFAULT_SOURCE_DATA, assert_encoder_matches, build_geoemb_root_attrs
+from tessera_embeddings.storage.global_store import _root_attrs, check_root_identity
 
 _SCRIPT = Path(__file__).parents[3] / "scripts" / "maintenance" / "restamp_root_metadata.py"
 _OLD = {
@@ -53,3 +55,8 @@ def test_restamp_repairs_the_root_and_rolls_back(tmp_path: Path) -> None:
 
     script.main(["--store", str(tmp_path), "--rollback", "--apply"])
     assert _root(tmp_path) == before
+
+
+def test_a_root_with_the_former_url_reseeds_as_the_same_model() -> None:
+    root = {**_root_attrs(GLOBAL, model_version="v1.1", optical_min_obs=None), "geoemb:model": _OLD["geoemb:model"]}
+    check_root_identity(root, layout=GLOBAL, model_version="v1.1")
