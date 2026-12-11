@@ -3,7 +3,8 @@
 Every output store describes itself through the metadata conventions GeoZarr currently consists of,
 plus the geoembeddings convention for the embeddings themselves. This records which versions we
 follow, how conformance was verified, and the handful of places where following a convention meant
-writing less rather than more. The code is `storage/conventions.py`; this was last audited in
+writing less rather than more, and the STAC catalogue entry kept beside each global store (§7).
+The code is `storage/conventions.py`; this was last audited in
 PR #218 (2026-10-22).
 
 ## 1. What a store declares
@@ -138,6 +139,11 @@ Repeating `proj:` on every array, or adding a CF `grid_mapping` variable, would 
 - **Versioning by `uuid`** ([zarr-conventions-spec#38](https://github.com/zarr-conventions/zarr-conventions-spec/issues/38)).
   Open. It may change how a registration names its version.
 - **The geoemb `v1` tag**, which would let the registration carry its `schema_url` and `spec_url`.
+- **geoemb following STAC Embeddings v1.0.0.** The STAC extension's v1.0.0 (2026-10-28) made
+  `dimensions` an array, split quantization into `quantization_method` and `original_data_type`,
+  and turned the model into an optional link. geoemb, which has no release since 2026-04-04, still
+  requires the old shapes, so our root attributes keep them. If geoemb follows, the change is one
+  root-attribute commit per store, after the fill flows' model gate (ADR 011) reads the new field.
 
 ## 6. The published v1.1 store
 
@@ -146,3 +152,47 @@ code now writes in five ways: the geoemb registration's commit-SHA URLs, no CF a
 `northing`/`easting`, no `spatial:dimensions` on the arrays, `geoemb:spatial_layout: "utm_zones"`,
 and the earlier `geoemb:source_data`. All five are metadata. A repair would be one commit, made the
 way [ADR 024](../decisions/024-spatial-transform-origin-is-the-pixel-corner.md) made its own.
+
+## 7. The STAC collection beside each global store
+
+A global store is also described by a [STAC](https://stacspec.org) Collection, `collection.json`,
+kept beside the Icechunk repository rather than inside it, so search tools and catalogues can find
+the store without opening it. It is built from the store itself by
+`scripts/build/build_stac_collection.py`, with `build_stac_collection` in `storage/conventions.py`
+mapping the root's `geoemb:` attributes onto the
+[STAC Embeddings extension v1.0.0](https://github.com/stac-extensions/embeddings). Being outside the
+store, it applies to a store after the fact, and writing it needs no store commit.
+
+**Shape.** One Collection with no Items and one asset, with the roles `data` and `embeddings`,
+pointing at the repository. This is the STAC shape for a single store with a time dimension; the
+extension's rule that Items carry an `embeddings` asset applies only where there are Items. The
+asset's media type is `application/vnd.zarr+icechunk`, the type xpystac reads, because a plain Zarr
+reader cannot open the store. The [Storage extension](https://github.com/stac-extensions/storage)
+states the bucket, region and anonymous access. The license is CC0-1.0, the README's for the data.
+
+| STAC | from |
+|---|---|
+| `emb:type`, `emb:dimensions` (as `[n]`), `data_type`, `gsd` | `geoemb:type`, `geoemb:dimensions`, `geoemb:data_type`, `geoemb:gsd` |
+| `emb:quantization_method`, `emb:original_data_type` | `geoemb:quantization.method` (`per_pixel_scale`), `.original_dtype` |
+| `emb:temporal_period` | `P1Y`: the store's calendar-year slots |
+| `emb:encoder_model` link | `geoemb:model` |
+| `derived_from` links | `geoemb:source_data` |
+| temporal extent | the union of the zone groups' `years_complete` |
+| spatial extent | the whole world |
+
+**Quantization.** Our scale is one float per pixel, in the `scales` array. STAC can express only a
+per-band `raster:scale`, which would be false, so the collection leaves the Raster extension out,
+names the `scales` array in its description, and links (`emb:quantization`) to the geoemb
+convention's definition of an array scale.
+
+**What is left out, so the file does not drift.** No snapshot id (it changes on every commit), no
+`updated` time, no `geoemb:build_version` (rewritten whenever the root is stamped), and no
+statement of how much is filled. The temporal extent comes from `years_complete` rather than the
+`time` axis because every year slot is seeded up front: the axis would advertise all nine years
+on the day a v2 store is seeded.
+
+**When to rebuild it.** Hole fills, shard rewrites and zone fills within years already complete
+change nothing in it. Rebuild after a year is first completed in any zone, or after the store's
+`geoemb:source_data` changes. The published v1.1 store's collection links to the model URL
+`https://geotessera.org/model/1.1`, which does not resolve yet, and to the earlier
+`geoemb:source_data` (§6); both are fixed in the store, and the collection follows on its rebuild.
