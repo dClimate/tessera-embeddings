@@ -193,6 +193,5 @@ on the day a v2 store is seeded.
 
 **When to rebuild it.** Hole fills, shard rewrites and zone fills within years already complete
 change nothing in it. Rebuild after a year is first completed in any zone, or after the store's
-`geoemb:source_data` changes. The published v1.1 store's collection links to the model URL
-`https://geotessera.org/model/1.1`, which does not resolve yet, and to the earlier
-`geoemb:source_data` (§6); both are fixed in the store, and the collection follows on its rebuild.
+`geoemb:source_data` changes. The collection repeats the root's values, so a repair of the root (§6)
+reaches it on its next rebuild.
