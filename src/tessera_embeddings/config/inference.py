@@ -525,6 +525,8 @@ class ModelFamily:
     #: was trained so its first 16, 32 and 64 dimensions each stand as a shorter embedding. Empty for
     #: a model trained without them. Published as the store root's ``embedding_prefixes``.
     prefixes: tuple[int, ...] = ()
+    #: Encoder URLs stores written before ``encoder_url`` changed still carry, read as this model.
+    former_encoder_urls: tuple[str, ...] = ()
 
     @property
     def takes_norm_source(self) -> bool:
@@ -555,7 +557,10 @@ class ModelFamily:
 MODEL_FAMILIES: dict[str, ModelFamily] = {
     "v1.1": ModelFamily(
         arch=_V11_ARCH,
-        encoder_url="https://geotessera.org/model/1.1",
+        encoder_url="https://huggingface.co/geotessera/TESSERA-V-1.1",
+        # A placeholder copied from the geoemb convention's TESSERA example, which never resolved;
+        # the published v1.1 store carried it until its root was repaired.
+        former_encoder_urls=("https://geotessera.org/model/1.1",),
         checkpoints=_CHECKPOINT_NAMES,
         stats=_NORM_STATS,
         fusion_method=None,
@@ -567,8 +572,6 @@ MODEL_FAMILIES: dict[str, ModelFamily] = {
     ),
     "v2-large": ModelFamily(
         arch=_V2_LARGE_ARCH,
-        # Published as a Hugging Face repo, not under the geotessera.org/model/<version> scheme.
-        # Replace if a canonical path is minted; seed and fill need only agree on this value.
         encoder_url="https://huggingface.co/geotessera/TESSERA-V-2.0-2B-L",
         checkpoints={None: V2_LARGE_CHECKPOINT_NAME},
         stats={None: _V2_NORM_STATS},
@@ -606,7 +609,7 @@ def model_version_for_encoder(url: str | None) -> ModelVersion:
     if url is None:
         return "v1.1"
     for version, family in MODEL_FAMILIES.items():
-        if family.encoder_url == url:
+        if url == family.encoder_url or url in family.former_encoder_urls:
             return cast("ModelVersion", version)
     valid = ", ".join(repr(f.encoder_url) for f in MODEL_FAMILIES.values())
     raise ValueError(f"geoemb:model {url!r} names no known model. Known: {valid}.")
