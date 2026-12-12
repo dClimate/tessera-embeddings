@@ -14,7 +14,7 @@ import logging
 import math
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -891,6 +891,7 @@ def _poll_tracker(
     gpu_hours: float | None = None,
     recovery_threshold_sec: float | None = None,
     cells: Mapping[str, str] | None = None,
+    live: Collection[str] | None = None,
 ) -> list[str]:
     """Poll ProgressTracker; log stalls; return the uids that need recovery.
 
@@ -916,6 +917,10 @@ def _poll_tracker(
         cells: Chunk uid → its cell's name. Only uids in THIS snapshot are named, so a line
             never names a cell none of its counts came from. Empty on a single-area run, whose
             ``run_id`` names nothing to a reader, so it shows no cell.
+        live: The uids the pool has in flight. A tracker entry for any other uid is dropped and
+            pruned: an actor's last fire-and-forget report can land AFTER the scheduler removed
+            its finished chunk, recreating an entry nothing will clear, which then reads as a
+            stall forever and holds one of the systemic-abort slots. ``None`` keeps every entry.
         recovery_threshold_sec: Seconds without an update before a chunk is declared
             unrecoverable in place and returned for kill-and-requeue. Deliberately well above
             ``stall_threshold_sec`` so a warning always fires long before anything is killed and
@@ -930,6 +935,10 @@ def _poll_tracker(
     """
     try:
         progress = cast(dict, ray.get(tracker.get_all.remote(), timeout=5))
+        if live is not None:
+            for uid in [u for u in progress if u not in live]:
+                del progress[uid]
+                tracker.remove.remote(uid)
         stalled_chunks: list[str] = []
         needs_recovery: list[str] = []
         for label, (batch, total, staleness, phase) in progress.items():
@@ -1590,6 +1599,7 @@ def _process_chunks_work_stealing(
                 # tracker report is fire-and-forget, so at a boundary the pool knows the next
                 # zone before any count does. Some pool tests put bare labels in the item slot.
                 cells={i.uid: i.ctx.cell for i, _ in pool.pending.values() if isinstance(i, WorkItem) and i.ctx.cell},
+                live={i.uid if isinstance(i, WorkItem) else i for i, _ in pool.pending.values()},
             )
             # Why a single wedged chunk is killed rather than merely logged: the poll only ever
             # acted on the SIMULTANEOUS-stall threshold, which one chunk never reaches, so on
