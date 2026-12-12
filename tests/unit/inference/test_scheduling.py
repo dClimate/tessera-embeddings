@@ -108,8 +108,10 @@ def _poll(
     max_stalls: int = 3,
     recovery_threshold: float | None = None,
     cells: dict[str, str] | None = None,
+    live: set[str] | None = None,
+    tracker: MagicMock | None = None,
 ) -> list[str]:
-    tracker = MagicMock()
+    tracker = tracker or MagicMock()
     tracker.get_all.remote.return_value = MagicMock()
     with patch.object(_sched_mod.ray, "get", return_value=progress):
         return _poll_tracker(
@@ -121,6 +123,7 @@ def _poll(
             logging.getLogger("test"),
             recovery_threshold_sec=recovery_threshold,
             cells=cells,
+            live=live,
         )
 
 
@@ -219,6 +222,22 @@ class TestPollTracker:
             max_stalls=10,
         )
         assert recover == ["c"]
+
+    def test_an_entry_for_a_chunk_not_in_flight_is_pruned_not_counted(self) -> None:
+        """A late report recreates a finished chunk's entry; it must not read as a stall.
+
+        Seen on prod 2026-12-11: the last report landed after the removal, and the entry then
+        logged as stalled until the fill ended, holding one of its three systemic-abort slots.
+        """
+        tracker = MagicMock()
+        stale = {f"done_{i}": (214, 214, 9_000.0, "inference") for i in range(3)}
+        assert (
+            _poll(
+                {**stale, "live": (1, 5, 10.0, "inference")}, live={"live"}, tracker=tracker, recovery_threshold=1200.0
+            )
+            == []
+        )
+        assert sorted(c.args[0] for c in tracker.remove.remote.call_args_list) == sorted(stale)
 
     def test_a_failed_poll_recovers_nothing(self) -> None:
         """Losing visibility must not be read as 'everything is wedged'.
