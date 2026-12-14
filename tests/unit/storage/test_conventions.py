@@ -511,6 +511,9 @@ def test_the_stac_collection_restates_the_root_it_describes() -> None:
     assert (c["emb:type"], c["emb:dimensions"], c["data_type"], c["gsd"]) == ("pixel", [128], "int8", 10.0)
     assert (c["emb:quantization_method"], c["emb:original_data_type"]) == ("per_pixel_scale", "float32")
     assert c["extent"]["temporal"]["interval"] == [["2017-01-01T00:00:00Z", "2020-01-01T00:00:00Z"]]
+    assert c["extent"]["spatial"]["bbox"] == [[-180.0, -59.45, 180.0, 83.65]]
+    empty = build_stac_collection(root, years=[], href=uri, region="us-west-2", collection_id="t", title="t")
+    assert empty["extent"]["temporal"]["interval"] == [[None, None]], "a store with no completed year is open-ended"
     assert c["assets"]["embeddings"]["href"] == uri and c["storage:schemes"]["s3"]["bucket"] == "bucket"
     links = {(link["rel"], link["href"]) for link in c["links"]}
     assert ("emb:encoder_model", _V11_URL) in links

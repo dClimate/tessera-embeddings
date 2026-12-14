@@ -608,6 +608,8 @@ STAC_EXTENSIONS = (
     "https://stac-extensions.github.io/embeddings/v1.0.0/schema.json",
     "https://stac-extensions.github.io/storage/v2.0.0/schema.json",
 )
+#: The product's extent: land between 59.45°S and 83.65°N, the land mask's own (ADR 017).
+GLOBAL_BBOX = (-180.0, -59.45, 180.0, 83.65)
 #: The geoemb convention's definition of a per-pixel scale array, which STAC has no field for.
 _ARRAY_SCALE_SPEC = "https://github.com/geo-embeddings/embeddings-zarr-convention#array-scale"
 
@@ -625,7 +627,7 @@ def build_stac_collection(
 
     The collection is written beside the store, never into it, and carries nothing that changes
     when shards are written: no snapshot id, no ``updated`` time. *years* are the years at least one
-    zone has completed, so it changes only when a year first completes or the store's
+    zone has completed (none leaves the interval open), so it changes only when a year first completes or the store's
     ``geoemb:source_data`` changes. See ``context_docs/storage/conforming-to-the-zarr-conventions.md`` §7.
     """
     quantization = root_attrs["geoemb:quantization"]
@@ -646,8 +648,13 @@ def build_stac_collection(
         ),
         "license": "CC0-1.0",
         "extent": {
-            "spatial": {"bbox": [[-180.0, -90.0, 180.0, 90.0]]},
-            "temporal": {"interval": [[f"{min(years)}-01-01T00:00:00Z", f"{max(years) + 1}-01-01T00:00:00Z"]]},
+            "spatial": {"bbox": [list(GLOBAL_BBOX)]},
+            # Open at both ends until a year completes: a newly seeded store holds no year yet.
+            "temporal": {
+                "interval": [[f"{min(years)}-01-01T00:00:00Z", f"{max(years) + 1}-01-01T00:00:00Z"]]
+                if years
+                else [[None, None]]
+            },
         },
         "emb:type": root_attrs["geoemb:type"],
         "emb:dimensions": [root_attrs["geoemb:dimensions"]],

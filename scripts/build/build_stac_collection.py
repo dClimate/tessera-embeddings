@@ -42,7 +42,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     pystac.validation.validate_dict(collection)
     args.out.write_text(json.dumps(collection, indent=2) + "\n")
-    print(f"wrote {args.out}: {years[0]}-{years[-1]}, valid against {len(collection['stac_extensions'])} extensions")
+    print(
+        f"wrote {args.out}: years {years or 'none yet'}, valid against {len(collection['stac_extensions'])} extensions"
+    )
 
 
 if __name__ == "__main__":
