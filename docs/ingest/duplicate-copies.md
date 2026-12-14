@@ -86,7 +86,9 @@ In full, in that order:
 1. **Read-set completeness**, judged over the assets *this* load will request — the configured
    bands plus the caller's `extra_bands`, not a fixed list and not the broader pruning set, which
    keeps `scl` regardless. First, because a copy missing one cannot deliver the tile-date at any
-   baseline, and a missing band is not a failure the fallback ladder recognises.
+   baseline, and a missing band is not a failure the fallback ladder recognises. Items from the
+   query never differ here, because the query drops an item missing a band it reads; the term
+   decides only among items a caller hands to `load_stac_items` directly.
 2. **Whether the producer is decidable**, where it would change a pixel. An undecidable producer
    refuses its date at or above the correction threshold, and a refusal is not something the
    ladder can step down on. A copy spanning a harmonised and a raw producer is not undecidable:

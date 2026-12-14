@@ -14,9 +14,13 @@ class is what decides the response:
 |---|---|---|
 | **provider system failure** | the service is unwell: throttling, gateway errors, a refusal lasting an excessive number of minutes | wait, and keep waiting |
 | **authentication failure** | our credential is expired or wrong | refresh it, or stop the job outright |
-| **data corruption** | the object is published but broken — will not decompress, truncated, missing a band | fetch a different copy; never retry the same one |
+| **data corruption** | the object is published but broken — will not decompress, or truncated | fetch a different copy; never retry the same one |
 | **missing data** | the object was never published at all | a different copy, then give the date up |
 | **bad response body** | the service answers "success" and sends something else: an error page, or a truncated document | ask for the same page again |
+
+A catalogue item that lacks a band we read is none of these. The query drops it before anything
+is read and logs a warning naming it (`stac._walk_query_window`), so it costs its own tile and
+never the day.
 
 Two pairs are dangerous. A provider system failure and data corruption need opposite responses:
 waiting fixes the first and wastes time on the second, switching copies fixes the second and does
@@ -103,8 +107,8 @@ answer.
    copy fixes our own key.       |
                                  |
    the request is wrong  <-------+-------> the file is damaged
-   (400, 401, a bad URL)         |         (won't decompress, truncated,
-        |                        |          missing a band we need)
+   (400, 401, a bad URL)         |         (won't decompress, truncated)
+        |                        |            |
         v                        |            |
    STOP the job.                 |            v
    Every copy is fetched         |       Try ANOTHER COPY of the same

@@ -1,6 +1,6 @@
-# Ingest source-read failures: thirteen causes, and the retry budget they share
+# Ingest source-read failures: fourteen causes, and the retry budget they share
 
-**Investigation record.** Thirteen ways a source read fails during ingest, how each was identified,
+**Investigation record.** Fourteen ways a source read fails during ingest, how each was identified,
 what guard each earned, and — in "What patience the imagery read path actually has" — the budget
 GDAL itself spends, which is what every one of those guards sits on top of.
 
@@ -8,7 +8,7 @@ Investigation record. Causes 1 and 2 traced 2026-08-04/05 on `global-tessera-dev
 2026-08-18 from its own document, for the reason given at that section; cause 4 traced 2026-08-20,
 cause 5 on 2026-08-21, causes 6 and 7 on 2026-08-22/23, causes 8, 9 and 10 on 2026-08-24, and causes
 11 and 12 on 2026-08-25, all from live campaign legs; cause 13 on 2026-11-25, from a Planetary
-Computer dev test. Causes 9, 10, 11 and 12 are all later halves of cause 8 rather than new mechanisms: cause 9 is the same
+Computer dev test; cause 14 on 2026-12-14, from a failed production leg. Causes 9, 10, 11 and 12 are all later halves of cause 8 rather than new mechanisms: cause 9 is the same
 refusal classified correctly and then given a budget that could not act on the classification,
 cause 10 is the same refusal never classified at all because the evidence for it was never in the
 exception, cause 11 is the sensor built for cause 10 listening to a channel the evidence was not on,
@@ -1749,6 +1749,139 @@ cached about it (which also undoes a cached size of 0), and raises the last fail
 every verdict is the one it had before. An attempt with another to follow does not record the
 loader's abort line (`loader_failures.retried_read`), so an object that reads on a retry is never
 blamed. Radar reads go through odc's own reader and are not covered.
+
+## Cause 14 — a catalogue item missing its bands fails the whole day (optical), 2026-12-14
+
+**Not a read failure, but it ended the leg the way one would.** The optical ingest of UTM zone 55
+south for 2021 failed on production, identically on every retry, with `KeyError: ('preview', 3)`.
+It failed on the first date after 2021-04-23, the newest date its store held. The leg reads Earth
+Search's Sentinel-2 Collection 1 (`sentinel-2-c1-l2a`), the default source for 2021
+(`config/providers.py`, `DEFAULT_S2_SOURCE`).
+
+### The item
+
+Earth Search's item `S2A_T55JHM_20210424T000236_L2A` carries 7 assets where a normal Collection 1
+item carries 23: `coastal`, `nir09`, `preview`, `thumbnail` and three metadata documents. None of
+the eleven assets the ingest reads (ten reflectance bands and `scl`) is present. It reports
+`eo:cloud_cover` 0 and `s2:nodata_pixel_percentage` 82.7. It was built from product
+`S2A_MSIL2A_20210424T000241_N0500_R030_T55JHM_20230512T054740.SAFE` at baseline 05.00 and entered
+the catalogue on 2024-01-14. Collection 1 holds no other copy of tile 55JHM on that date. The legacy
+`sentinel-2-l2a` collection holds complete copies of the same image (`S2A_55JHM_20210424_2_L2A`,
+`_1` and `_0`), but a leg reads one collection.
+
+Three ingest behaviours put this item in front of the loader, first in its day:
+
+- Items are sorted by solar day, then cloud cover ascending, then id (`stac.solar_day_sort_key`),
+  and the loader keeps that order (`preserve_original_order`, set because the collection's
+  `fusion_order` is `clearest_scene`). A cloud cover of 0 sorts the item first in solar day
+  2021-04-24.
+- `stac._prune_item_dict` removes unread assets only when every requested asset is present, and
+  otherwise leaves the item whole; its docstring explains why. So this item kept its `preview`
+  asset. Every Collection 1 item has one, and pruning removes it from every complete item.
+- Duplicate selection ranks an asset-incomplete copy below a complete one, but it only chooses
+  between copies of one image. With no other copy in the collection, this one was kept.
+
+### How odc-stac turns it into a `KeyError`
+
+Cited against odc-stac 0.5.2, the pinned version.
+
+- `odc.stac.load` takes the load's band table from the first item. `_stac_load.py:409-414` parses
+  the items and calls `_collection(_parsed)`, which returns the first parsed item's collection
+  metadata (`_stac_load.py:48-51`), and then `resolve_bands`.
+- That metadata is built once, from the first item's own assets: `_CMDAssembler._bootstrap`,
+  `_mdtools.py:665-697`, "called on the very first item only".
+- The band table admits only assets that `is_raster_data` accepts (`_mdtools.py:510-523`, using
+  `_mdtools.py:195`). An asset with role `overview` is not raster data, so `preview` adds no bands.
+  The alias table, however, comes from `alias_map_from_eo` (`_mdtools.py:415-439`), which reads the
+  `eo:bands` of every asset, `preview` included. The third band of `preview` has
+  `common_name: blue`. An alias is blocked only when it is itself an asset name, and this item has
+  no `blue` asset.
+- `band_key("blue")` (`model.py:154-168`) finds no `('blue', 1)` band, looks up the alias and
+  returns `('preview', 3)`. `resolve_bands` (`model.py:140-152`) then indexes the band table with
+  that key, which is not in it, and raises `KeyError`.
+
+The failure depends on order. With the bad item second, the first item supplies the band table, the
+load succeeds, and the bad item contributes no pixels. An asset-incomplete item with no `preview`
+asset fails differently: `band_key` finds no alias, and odc raises `ValueError("No such
+band/alias")`. The ingest had a handler for that `ValueError` in `s2_roi._prepare_date`, which sent
+the date to the duplicate-copy fallback ladder. It did not catch the `KeyError`, so the leg failed.
+
+Reproduced locally. The bad item and a normal item from the same pass
+(`S2A_T55JGJ_20210424T000236_L2A`) were fetched, pruned as the ingest prunes them, and loaded
+lazily with `odc.stac.load`, which resolves bands without reading pixels. With the bad item first
+the load raised `KeyError ('preview', 3)`. With it second the load succeeded, and with it dropped
+the load succeeded.
+
+**Inferred, not verified: that this is the item the failed leg loaded.** The production flow
+run's logs were not read. The attribution rests on four facts: the date is the one after the last
+committed date, the item lies inside the zone, its cloud cover sorts it first in its day, and the
+exact error reproduces with it.
+
+### How widespread
+
+One bad item in about 239,700 scanned. Each scan queried Collection 1 directly and counted items
+missing any asset the ingest requests.
+
+| Sample | Items | Missing a requested asset |
+|---|---|---|
+| 12 zones on every continent, 10 single days each, 2020 to 2025, chosen at random | 7,515 | 0 |
+| zone 55 south, all of 2021, central strip 143.5-150.5 E | 52,558 | 0 |
+| zone 55 south, all of 2021, east edge 150.5-152.5 E | 17,127 | 1 (this item) |
+| zone 55 south, all of 2021, west edge 141.5-143.5 E | 16,432 | 0 |
+| zone 55 south, all of 2023, 143.5-150.5 E | 53,715 | 0 |
+| zone 33 north, all of 2021, 11.5-18.5 E | 92,392 | 0 |
+
+The rest of zone 55 south's 2021, from May to December, is clean, so dropping this one item lets the
+year finish. Of the 2,000 items that entered the catalogue in the same two minutes as the bad item
+(2024-01-14 11:27 to 11:29), it was the only one missing `blue`, so it is not a defective batch. It
+looks like a one-off partial ingest by Element 84. A sample this size cannot rule out rarer items
+of the same kind elsewhere, which is why the fix is a rule rather than an exclusion of one id.
+
+### Committed data is safe
+
+- The error arose while the next date was being prepared. `s2_roi._prepare_date` is side-effect
+  free by contract (`s2_roi.py:647`): it builds a graph and writes nothing.
+- In pipelined mode, `_pipeline.pipelined` raises a preparation error at `.result()`, which it
+  reaches only after the previous date was yielded and its write returned (`_pipeline.py:60-69`).
+  No write was in progress.
+- A batched write is one commit and commits nothing on failure (`s2_roi._write_batch`,
+  `s2_roi.py:882-886`).
+- Each retry resumed after the newest date held and failed identically on the same date, which is
+  consistent with a clean store ending on 2021-04-23.
+
+### The change
+
+`stac._walk_query_window` is the one place both the streamed and the single-query paths take items
+from the catalogue. It now drops any item lacking an asset of the pruning set (the configured
+bands, `scl` and any extra bands), and logs a WARNING naming the item and the assets it lacks. It
+does so only for collections whose band names are their asset keys (`band_names_are_asset_keys`,
+true for every Sentinel-2 collection read). Elsewhere a name absent as an asset key may be served
+under another key, the ambiguity `_prune_item_dict` documents.
+
+Dropping at the query cannot defeat a fallback that would otherwise have found a usable copy:
+
+- An item missing a read asset cannot supply that band, so dropping it loses at most its own tile.
+- Where a complete copy of the same image exists, duplicate selection already preferred it (term 1
+  of `duplicates._preference_key`). The dropped copy could only have been a rung on the fallback
+  ladder, and a rung that fails whenever it is reached.
+- Where no complete copy exists, as here, the old path lost the whole solar day for the zone at
+  best, and the whole leg at worst. The new one loses one tile.
+- The dropped item never reaches baselines, provenance or coverage, so nothing recorded names a
+  copy that was not loaded.
+
+With the drop in place, every Sentinel-2 item that reaches the loader carries every asset the load
+requests, so the `ValueError("No such band/alias")` handler in `s2_roi._prepare_date` could no
+longer fire. It was removed, with its test. Duplicate selection still ranks completeness first,
+for items handed to `load_stac_items` without passing through the query.
+
+### Rejected: catching the `KeyError`
+
+The narrower patch extended the `s2_roi` handler to catch this `KeyError` as well. It was rejected
+for two reasons. The error's message is only `('preview', 3)`, so recognising it would rest on the
+exception type alone, and odc raises `KeyError` for other reasons too. And the handler's remedy is
+the duplicate-copy ladder, which has nothing to offer here because Collection 1 holds no other copy
+of this tile: the date would have been recorded as unreadable for the whole zone, so one empty tile
+would have cost every other tile's imagery that day.
 
 ## What patience the imagery read path actually has — and the three options odc shadows
 
