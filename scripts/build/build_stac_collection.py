@@ -7,8 +7,7 @@ Uploading it beside the store is a separate step. Rerun when a year first comple
 ``geoemb:source_data`` changes; nothing else in the collection moves. Run from the REPOSITORY ROOT::
 
     uv run python scripts/build/build_stac_collection.py \
-        --uri s3://tessera-embeddings/v1.1/dclimate.icechunk --id tessera-v1.1 \
-        --title "TESSERA v1.1 global embeddings" --out collection.json
+        --uri s3://tessera-embeddings/v1.1/dclimate.icechunk --id tessera-v1.1 --out collection.json
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--uri", required=True, help="the store's s3:// address, which the collection links to")
     parser.add_argument("--region", default="us-west-2")
     parser.add_argument("--id", required=True, help="the collection id, e.g. tessera-v1.1")
-    parser.add_argument("--title", required=True)
     parser.add_argument("--out", type=Path, default=Path("collection.json"))
     args = parser.parse_args(argv)
 
@@ -38,7 +36,7 @@ def main(argv: list[str] | None = None) -> None:
     root = zarr.open_group(repo.readonly_session(branch="main").store, mode="r")
     years = sorted({int(y) for _, group in root.groups() for y in group.attrs.get("years_complete", [])})
     collection = build_stac_collection(
-        dict(root.attrs), years=years, href=args.uri, region=args.region, collection_id=args.id, title=args.title
+        dict(root.attrs), years=years, href=args.uri, region=args.region, collection_id=args.id
     )
     pystac.validation.validate_dict(collection)
     args.out.write_text(json.dumps(collection, indent=2) + "\n")

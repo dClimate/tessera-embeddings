@@ -620,14 +620,14 @@ def build_stac_collection(
     href: str,
     region: str,
     collection_id: str,
-    title: str,
 ) -> dict:
     """A STAC Collection describing an embedding store, mapped from its root ``geoemb:`` attributes.
 
     The collection is written beside the store, never into it, and carries nothing that changes
     when shards are written: no snapshot id, no ``updated`` time. *years* are the years at least one
     zone has completed (none leaves the interval open), so it changes only when a year first completes or the store's
-    ``geoemb:source_data`` changes. See ``context_docs/storage/conforming-to-the-zarr-conventions.md`` §7.
+    ``geoemb:source_data`` changes. The title names the encoder, the last part of ``geoemb:model``.
+    See ``context_docs/storage/conforming-to-the-zarr-conventions.md`` §7.
     """
     quantization = root_attrs["geoemb:quantization"]
     bucket = href.removeprefix("s3://").partition("/")[0]
@@ -636,7 +636,7 @@ def build_stac_collection(
         "stac_version": "1.1.0",
         "stac_extensions": list(STAC_EXTENSIONS),
         "id": collection_id,
-        "title": title,
+        "title": f"{root_attrs['geoemb:model'].rstrip('/').rpartition('/')[2]} global embeddings",
         "description": (
             f"Annual {root_attrs['geoemb:dimensions']}-dimensional per-pixel embeddings of land, at "
             f"{root_attrs['geoemb:gsd']:g} m, from Sentinel-1 and Sentinel-2, in one Icechunk "

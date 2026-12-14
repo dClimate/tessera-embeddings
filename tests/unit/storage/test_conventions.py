@@ -507,12 +507,13 @@ def test_the_stac_collection_restates_the_root_it_describes() -> None:
     """The collection beside a store is mapped from the root the writer stamps, so the two cannot drift."""
     root = build_geoemb_root_attrs(embedding_dim=128, gsd=10.0, model_version="v1.1")
     uri = "s3://bucket/v1.1/store.icechunk"
-    c = build_stac_collection(root, years=[2019, 2017], href=uri, region="us-west-2", collection_id="t", title="t")
+    c = build_stac_collection(root, years=[2019, 2017], href=uri, region="us-west-2", collection_id="t")
     assert (c["emb:type"], c["emb:dimensions"], c["data_type"], c["gsd"]) == ("pixel", [128], "int8", 10.0)
     assert (c["emb:quantization_method"], c["emb:original_data_type"]) == ("per_pixel_scale", "float32")
     assert c["extent"]["temporal"]["interval"] == [["2017-01-01T00:00:00Z", "2020-01-01T00:00:00Z"]]
     assert c["extent"]["spatial"]["bbox"] == [[-180.0, -59.45, 180.0, 83.65]]
-    empty = build_stac_collection(root, years=[], href=uri, region="us-west-2", collection_id="t", title="t")
+    assert c["title"] == "TESSERA-V-1.1 global embeddings"
+    empty = build_stac_collection(root, years=[], href=uri, region="us-west-2", collection_id="t")
     assert empty["extent"]["temporal"]["interval"] == [[None, None]], "a store with no completed year is open-ended"
     assert c["assets"]["embeddings"]["href"] == uri and c["storage:schemes"]["s3"]["bucket"] == "bucket"
     links = {(link["rel"], link["href"]) for link in c["links"]}
