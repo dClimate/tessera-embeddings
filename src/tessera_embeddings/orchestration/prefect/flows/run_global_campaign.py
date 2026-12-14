@@ -605,7 +605,7 @@ async def run_global_campaign(
     mask_name: str = "global",
     max_parallel_ingest: int = 60,
     max_dispatch_rounds: int = 2,
-    immediate_refill: bool = False,
+    immediate_refill: bool = True,
     inference_start_delay_minutes: float = 0.0,
     # Staging-reuse escape hatches. All THREE default off; see `_staging_code_identity`.
     force_staging_reuse: bool = False,
@@ -805,10 +805,9 @@ async def run_global_campaign(
             bounds the two budgets compounding on a cell that will never succeed. Set to 1 to
             disable retries.
         immediate_refill: Replace a settled chained fill's still-missing cells at once,
-            instead of waiting for the whole round to close. **Off by default, and off is
-            byte-for-byte today's behaviour** — nothing is ever added to the set of live
-            dispatches, so a round waits for every cluster and reports outcomes in the
-            clusters' original order.
+            instead of waiting for the whole round to close. **On by default.** Off restores
+            the barrier: nothing is ever added to the set of live dispatches, so a round
+            waits for every cluster and reports outcomes in the clusters' original order.
 
             The round is a BARRIER: a cluster owns a roster of zones, so when one dies early
             its whole roster waits on the slowest sibling before the store is re-read. On,
