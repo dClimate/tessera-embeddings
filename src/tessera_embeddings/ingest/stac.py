@@ -1406,7 +1406,15 @@ def _walk_query_window(
             # assembly step, and defaulting it would collapse EVERY such item into one entry.
             if raw.get("id") is None:
                 raise ValueError(f"STAC item without an 'id' from {provider.catalog_url} — cannot dedupe it")
-            node.items.append(Item.from_dict(_prune_item_dict(_rekey_assets(raw, collection_config), keep_assets)))
+            item = _prune_item_dict(_rekey_assets(raw, collection_config), keep_assets)
+            # Dropped, not loaded: an item lacking a band it is keyed by can supply none of it,
+            # and the loader takes its band table from a day's FIRST item, so one sorted first
+            # fails the whole solar day (context_docs/ingest/source-read-failures.md).
+            if collection_config.band_names_are_asset_keys and not keep_assets <= item["assets"].keys():
+                missing = sorted(keep_assets - item["assets"].keys())
+                logger.warning("Dropping asset-incomplete STAC item %s: it lacks %s", raw["id"], missing)
+                continue
+            node.items.append(Item.from_dict(item))
         # Sized off the first page's match count, so a window too deep to walk is
         # re-cut before any deep cursor is requested rather than after one is refused.
         if page_no == 1 and (shorter := split_query_window(win_start, win_end, _parts_for_depth(page))):

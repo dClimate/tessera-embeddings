@@ -28,6 +28,7 @@ from requests.exceptions import RetryError
 from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 
+from tessera_embeddings.config import S2_L2A_BANDS
 from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.ingest import stac
 from tessera_embeddings.ingest.catalogue_refusal import (
@@ -316,7 +317,7 @@ def _item(item_id: str) -> dict:
         "bbox": None,
         "properties": {"datetime": "2021-09-05T10:00:00Z"},
         "links": [],
-        "assets": {},
+        "assets": {b: {"href": f"s3://b/{item_id}-{b}.tif"} for b in (*S2_L2A_BANDS, "scl")},
         "collection": "sentinel-2-l2a",
     }
 

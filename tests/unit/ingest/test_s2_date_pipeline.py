@@ -689,30 +689,6 @@ def test_a_producer_conflict_is_isolated_to_its_own_date(run_ingest, caplog):
     assert "every catalogue copy" not in caplog.text
 
 
-def test_an_asset_incomplete_item_reaches_the_duplicate_ladder(run_ingest, caplog):
-    """A missing band is a property of the COPY, not of the day.
-
-    Earth Search publishes asset-incomplete items, and a different reprocessing of the
-    same tile-date routinely carries the full set. Returned as a plain skip, the whole
-    solar day was lost with a usable copy sitting one rung down — so it is carried back
-    as a read failure instead, onto the ladder an unreadable object already uses.
-    """
-    with caplog.at_level(logging.WARNING):
-        run = run_ingest(
-            {"2024-01-01": True},
-            pipeline_dates=False,
-            load_raises=ValueError("No such band/alias: scl"),
-        )
-
-    # The leg completed and the date is accounted for...
-    assert run.result.dates_filtered_coverage == 1
-    # ...but the distinguishing part is that it went through the LADDER and was recorded
-    # as a loss, rather than being dropped as an ordinary skip. A plain skip logs neither
-    # of these, and leaves the date indistinguishable from one the coverage gate rejected.
-    assert "DATA LOSS" in caplog.text
-    assert "2024-01-01" in caplog.text
-
-
 RESUME_CATALOGUE = {"2018-01-24": True, "2018-05-10": True, "2018-06-05": True}
 LAST_WRITTEN = "2018-05-27"
 

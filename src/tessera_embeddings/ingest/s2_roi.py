@@ -292,8 +292,8 @@ def _group_by_budget(weights: Sequence[int], cap: int, budget: int) -> list[list
 class _PreparedDate:
     """One date's write-ready state, or the reason it has none.
 
-    ``day_ds is None`` means the date was skipped before the write (asset-incomplete
-    items, coverage-gate failure, or no reachable live window); ``skip_reason`` says
+    ``day_ds is None`` means the date was skipped before the write (a producer conflict,
+    coverage-gate failure, or no reachable live window); ``skip_reason`` says
     which, for the consume-side counters. Everything a retry of the write needs is
     here, so preparation never re-runs on write failure.
     """
@@ -712,30 +712,6 @@ def ingest_s2_roi_reflectance(
                 "producer-conflict",
                 items=day_items,
                 baselines=baselines,
-            )
-        except ValueError as exc:
-            # Earth-search occasionally publishes asset-incomplete items (missing SCL and/or
-            # reflectance bands). odc.stac.load resolves bands eagerly, so one such item raises
-            # before any graph is built.
-            #
-            # Carried back as a read failure, NOT as a plain skip: a missing asset is a property of
-            # the COPY, not of the day — a different reprocessing of the same tile-date routinely
-            # publishes the full set, and the ladder that would try it is the one an unreadable
-            # object uses. A bare skip here loses the whole solar day while a usable copy sits one
-            # rung down.
-            if "No such band/alias" not in str(exc):
-                raise
-            log.warning("Load failed on asset-incomplete STAC item(s): %s", exc)
-            return _PreparedDate(
-                date,
-                None,
-                [],
-                time.monotonic() - stage_started,
-                0.0,
-                "asset-incomplete",
-                items=day_items,
-                baselines=baselines,
-                read_error=exc,
             )
 
         # The gate is where the graph is first COMPUTED, so it is where a source read actually
