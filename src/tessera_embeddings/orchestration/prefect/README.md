@@ -285,11 +285,19 @@ enough to infer that the rest of the window lands behind it, and inference is sl
 than ingest in almost every case, so the stream does not run dry and the fleet does
 not idle.
 
-**A small job can hold the request for a backlog.** That argument fails for a small,
-scattered job, such as a targeted update whose zone-years ingest in minutes to hours
-and infer in minutes: the first small mosaic boots the fleet, which finishes it, winds
-down to one actor after the 120 s idle grace, and regrows at the next landing, over
-and over. `inference_start_delay_minutes`, set per dispatch on `run_global_campaign`
+**When the stream does run dry, the fleet is held.** A cluster whose next zone-year
+is still ingesting keeps its whole GPU fleet idle until the mosaic lands, and releases
+it only when its roster is done. `hold_gpus_when_ingest_starved` (default `true`, set
+on `run_global_campaign` or `fill_zones_sequential_flow`) controls this, because GPUs
+given back under a capacity ceiling may not come back for hours. Set it `false` to
+wind the fleet down to one actor after the 120 s idle grace and regrow it at the next
+landing, which saves the idle cost when capacity is plentiful
+([`the-fleet-and-the-work-source.md`](../../../../context_docs/inference/the-fleet-and-the-work-source.md)).
+
+**A small job can hold the request for a backlog.** The density argument fails for a
+small, scattered job, such as a targeted update whose zone-years ingest in minutes to
+hours and infer in minutes: the first small mosaic boots the fleet, which finishes it
+and then idles (or, with the hold off, winds down and regrows) at every landing. `inference_start_delay_minutes`, set per dispatch on `run_global_campaign`
 (which forwards it to every chained fill) or on `fill_zones_sequential_flow`, keeps
 holding the request for that many minutes after the first landing, and ends the hold
 early once every ingest in the cluster has finished, landed or failed. The default, 0,

@@ -873,6 +873,7 @@ def test_explicit_direct_ref_is_verbatim_but_grandchildren_still_route(wired):
         ("ingest", False),
         # The hold is a per-cluster decision, so the chained fill carries it.
         ("inference_start_delay_minutes", 30.0),
+        ("hold_gpus_when_ingest_starved", False),
     ],
 )
 def test_a_campaign_setting_is_forwarded_to_the_fill(wired, name, value):

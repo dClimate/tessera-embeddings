@@ -1704,7 +1704,8 @@ def _process_chunks_work_stealing(
         _flush_idle_writes()
         # Retire when there is no inference work to be had — exhausted, or nothing to give right
         # now. NOT merely "unexhausted": a cluster waiting on an ingest held a full idle fleet
-        # for the whole wait. The session stays alive, so ingest and the assembly backlog carry
+        # for the whole wait. (A caller that WANTS that answers `source_has_work` true, as a
+        # chained fill does by default.) The session stays alive, so ingest and the assembly backlog carry
         # on and the pool re-grows through the batch machinery when work arrives.
         # A MID-RUN wind-down is only safe where the pool can grow back, and `batching_enabled`
         # is the whole of what recreates a retired slot. `actor_request_batch_size = 0` (request
