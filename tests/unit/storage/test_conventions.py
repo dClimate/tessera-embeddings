@@ -510,7 +510,7 @@ def test_the_stac_collection_restates_the_root_it_describes() -> None:
     c = build_stac_collection(root, years=[2019, 2017], href=uri, region="us-west-2", collection_id="t")
     assert (c["emb:type"], c["emb:dimensions"], c["data_type"], c["gsd"]) == ("pixel", [128], "int8", 10.0)
     assert (c["emb:quantization_method"], c["emb:original_data_type"]) == ("per_pixel_scale", "float32")
-    assert c["extent"]["temporal"]["interval"] == [["2017-01-01T00:00:00Z", "2020-01-01T00:00:00Z"]]
+    assert c["extent"]["temporal"]["interval"] == [["2017-01-01T00:00:00Z", "2019-12-31T23:59:59Z"]]
     assert c["extent"]["spatial"]["bbox"] == [[-180.0, -59.45, 180.0, 83.65]]
     assert c["title"] == "TESSERA-V-1.1 global embeddings"
     empty = build_stac_collection(root, years=[], href=uri, region="us-west-2", collection_id="t")

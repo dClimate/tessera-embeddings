@@ -650,7 +650,7 @@ def build_stac_collection(
             "spatial": {"bbox": [list(GLOBAL_BBOX)]},
             # Open at both ends until a year completes: a newly seeded store holds no year yet.
             "temporal": {
-                "interval": [[f"{min(years)}-01-01T00:00:00Z", f"{max(years) + 1}-01-01T00:00:00Z"]]
+                "interval": [[f"{min(years)}-01-01T00:00:00Z", f"{max(years)}-12-31T23:59:59Z"]]
                 if years
                 else [[None, None]]
             },
