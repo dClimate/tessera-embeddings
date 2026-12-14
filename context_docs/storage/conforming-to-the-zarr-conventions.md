@@ -185,6 +185,7 @@ states the bucket, region and anonymous access. The license is CC0-1.0, the READ
 | `emb:quantization_method`, `emb:original_data_type` | `geoemb:quantization.method` (`per_pixel_scale`), `.original_dtype` |
 | `emb:temporal_period` | `P1Y`: the store's calendar-year slots |
 | `emb:encoder_model` link | `geoemb:model` |
+| `title` | the last part of `geoemb:model`, then ` global embeddings` |
 | `derived_from` links | `geoemb:source_data` |
 | temporal extent | the union of the zone groups' `years_complete`; open at both ends while it is empty |
 | spatial extent | 59.45°S to 83.65°N, the product's extent ([ADR 017](../decisions/017-no-antarctic-coverage.md)) |
