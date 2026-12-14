@@ -129,8 +129,8 @@ campaign logs them at ERROR and moves on rather than burning a cluster per attem
 
 A dispatch round is a **barrier**: it collects every cluster's outcome before re-reading
 the store. Since a cluster owns a roster of zones, one dying early costs that whole
-roster the wait for the round's slowest sibling. `immediate_refill` (default **off**,
-and off is byte-for-byte the behaviour above) re-dispatches a settled cluster's
+roster the wait for the round's slowest sibling. `immediate_refill` (default **on**;
+off restores the barrier above) re-dispatches a settled cluster's
 still-missing cells into the slot it just vacated — so the replacement inherits its
 ingest share and its place under `max_parallel_clusters`, and the
 fleet's width and cost do not change.
