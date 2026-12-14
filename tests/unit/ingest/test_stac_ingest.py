@@ -720,6 +720,36 @@ class TestItemPruning:
         assert str(item.datetime)[:10] == "2024-06-03"
 
 
+def _c1_item(item_id: str, cloud: float, assets: dict) -> dict:
+    """A Collection 1 item on 2021-04-24, as Earth Search serves it."""
+    return {
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": item_id,
+        "geometry": None,
+        "bbox": None,
+        "properties": {"datetime": "2021-04-24T00:03:57.327000Z", "eo:cloud_cover": cloud},
+        "links": [],
+        "assets": {k: {"href": f"s3://b/{item_id}/{k}", **a} for k, a in assets.items()},
+    }
+
+
+def _query_c1(monkeypatch, features: list[dict], extra_bands: list[str] | None = None) -> list[str]:
+    page = {"features": features}
+    client = SimpleNamespace(search=lambda **_: SimpleNamespace(pages_as_dicts=lambda: iter([page])))
+    monkeypatch.setattr(stac_module.Client, "open", lambda *a, **k: client)
+    items = _query_stac_items(
+        _get_provider_config(C1[0]),
+        _get_collection_config(*C1),
+        None,
+        "2021-04-24",
+        "2021-04-24",
+        bbox=(150, -27, 152, -25),
+        extra_bands=extra_bands,
+    )
+    return [i.id for i in items]
+
+
 def test_an_item_lacking_a_requested_band_is_dropped_at_query_time(monkeypatch, caplog):
     """Earth Search's real `S2A_T55JHM_20210424T000236_L2A`, trimmed to what matters.
 
@@ -728,22 +758,10 @@ def test_an_item_lacking_a_requested_band_is_dropped_at_query_time(monkeypatch, 
     so loaded first it resolved `blue` to `('preview', 3)` and raised `KeyError`, failing a leg.
     """
 
-    def raw(item_id: str, cloud: float, assets: dict) -> dict:
-        return {
-            "type": "Feature",
-            "stac_version": "1.0.0",
-            "id": item_id,
-            "geometry": None,
-            "bbox": None,
-            "properties": {"datetime": "2021-04-24T00:03:57.327000Z", "eo:cloud_cover": cloud},
-            "links": [],
-            "assets": {k: {"href": f"s3://b/{item_id}/{k}", **a} for k, a in assets.items()},
-        }
-
     def bands(*pairs: str) -> list[dict]:
         return [{"name": n, "common_name": c} for n, c in zip(pairs[::2], pairs[1::2], strict=True)]
 
-    bad = raw(
+    bad = _c1_item(
         "S2A_T55JHM_20210424T000236_L2A",
         0,
         {
@@ -754,22 +772,17 @@ def test_an_item_lacking_a_requested_band_is_dropped_at_query_time(monkeypatch, 
             **{k: {"roles": ["metadata"]} for k in ("granule_metadata", "tileinfo_metadata", "product_metadata")},
         },
     )
-    good = raw("S2A_T55JGJ_20210424T000236_L2A", 12.5, {b: {"roles": ["data"]} for b in (*S2_L2A_BANDS, "scl")})
-    page = {"features": [bad, good]}
-    client = SimpleNamespace(search=lambda **_: SimpleNamespace(pages_as_dicts=lambda: iter([page])))
-    monkeypatch.setattr(stac_module.Client, "open", lambda *a, **k: client)
+    good = _c1_item("S2A_T55JGJ_20210424T000236_L2A", 12.5, {b: {"roles": ["data"]} for b in (*S2_L2A_BANDS, "scl")})
 
-    items = _query_stac_items(
-        _get_provider_config(C1[0]),
-        _get_collection_config(*C1),
-        None,
-        "2021-04-24",
-        "2021-04-24",
-        bbox=(150, -27, 152, -25),
-    )
-
-    assert [i.id for i in items] == [good["id"]]
+    assert _query_c1(monkeypatch, [bad, good]) == [good["id"]]
     assert f"Dropping asset-incomplete STAC item {bad['id']}" in caplog.text
+
+
+@pytest.mark.parametrize(("extra_bands", "kept"), [(None, True), (["scl"], False)])
+def test_completeness_is_judged_against_the_bands_read(monkeypatch, extra_bands, kept):
+    """An item lacking only `scl` is complete for a load that does not read it."""
+    no_scl = _c1_item("S2A_NO_SCL", 5, {b: {"roles": ["data"]} for b in S2_L2A_BANDS})
+    assert (_query_c1(monkeypatch, [no_scl], extra_bands) == [no_scl["id"]]) is kept
 
 
 def test_requested_extra_bands_survive_item_pruning(monkeypatch):

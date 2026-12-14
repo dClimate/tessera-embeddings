@@ -19,8 +19,9 @@ class is what decides the response:
 | **bad response body** | the service answers "success" and sends something else: an error page, or a truncated document | ask for the same page again |
 
 A catalogue item that lacks a band we read is none of these. The query drops it before anything
-is read and logs a warning naming it (`stac._walk_query_window`), so it costs its own tile and
-never the day.
+is read and logs a warning naming it (`stac._query_stac_items`), so it costs its own tile and
+never the day. An item that HAS the band's asset but in a form the loader will not read (an
+overview, or no raster metadata) is not dropped; it fails its leg loudly, with nothing written.
 
 Two pairs are dangerous. A provider system failure and data corruption need opposite responses:
 waiting fixes the first and wastes time on the second, switching copies fixes the second and does

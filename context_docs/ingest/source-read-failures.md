@@ -1851,9 +1851,12 @@ of the same kind elsewhere, which is why the fix is a rule rather than an exclus
 
 ### The change
 
-`stac._walk_query_window` is the one place both the streamed and the single-query paths take items
-from the catalogue. It now drops any item lacking an asset of the pruning set (the configured
-bands, `scl` and any extra bands), and logs a WARNING naming the item and the assets it lacks. It
+`stac._query_stac_items` is the one place both the streamed and the single-query paths take items
+from the catalogue. As it deduplicates them, it now drops any item lacking an asset the load will
+read (`_requested_assets`: the configured bands plus the caller's extra bands, which for the
+optical ingest are `scl`), and logs a WARNING naming the item and the assets it lacks, once per
+item. It checks the read set, not the pruning set, because pruning keeps `scl` even for a caller
+that does not read it, and an item lacking only `scl` is complete for that caller. It
 does so only for collections whose band names are their asset keys (`band_names_are_asset_keys`,
 true for every Sentinel-2 collection read). Elsewhere a name absent as an asset key may be served
 under another key, the ambiguity `_prune_item_dict` documents.
@@ -1869,10 +1872,19 @@ Dropping at the query cannot defeat a fallback that would otherwise have found a
 - The dropped item never reaches baselines, provenance or coverage, so nothing recorded names a
   copy that was not loaded.
 
-With the drop in place, every Sentinel-2 item that reaches the loader carries every asset the load
-requests, so the `ValueError("No such band/alias")` handler in `s2_roi._prepare_date` could no
-longer fire. It was removed, with its test. Duplicate selection still ranks completeness first,
-for items handed to `load_stac_items` without passing through the query.
+With the drop in place, every Sentinel-2 item that reaches the loader carries every asset KEY the
+load requests, so the `ValueError("No such band/alias")` handler in `s2_roi._prepare_date` lost
+the case it was written for. It was removed, with its test. Duplicate selection still ranks
+completeness first, for items handed to `load_stac_items` without passing through the query.
+
+One shape can still raise that `ValueError`: an item whose band asset is present under the right
+key but which odc does not admit as raster data, for instance an asset with the role `overview`, a
+non-image media type, or no `proj:` fields. Review of the change reproduced each of these against
+odc-stac 0.5.2; none has been seen in a catalogue. Such an item now fails its leg, repeatably and
+with nothing written, instead of reaching the removed handler. That is deliberate. The handler's
+remedy sent the date down the fallback ladder, and where Collection 1 holds no other copy, which is
+the usual case, the zone loses that solar day for good, because a store's time axis only grows. A
+loud failure costs a re-dispatch once someone has looked; a silent loss is not found.
 
 ### Rejected: catching the `KeyError`
 

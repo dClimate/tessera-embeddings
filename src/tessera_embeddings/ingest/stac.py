@@ -1406,15 +1406,7 @@ def _walk_query_window(
             # assembly step, and defaulting it would collapse EVERY such item into one entry.
             if raw.get("id") is None:
                 raise ValueError(f"STAC item without an 'id' from {provider.catalog_url} — cannot dedupe it")
-            item = _prune_item_dict(_rekey_assets(raw, collection_config), keep_assets)
-            # Dropped, not loaded: an item lacking a band it is keyed by can supply none of it,
-            # and the loader takes its band table from a day's FIRST item, so one sorted first
-            # fails the whole solar day (context_docs/ingest/source-read-failures.md).
-            if collection_config.band_names_are_asset_keys and not keep_assets <= item["assets"].keys():
-                missing = sorted(keep_assets - item["assets"].keys())
-                logger.warning("Dropping asset-incomplete STAC item %s: it lacks %s", raw["id"], missing)
-                continue
-            node.items.append(Item.from_dict(item))
+            node.items.append(Item.from_dict(_prune_item_dict(_rekey_assets(raw, collection_config), keep_assets)))
         # Sized off the first page's match count, so a window too deep to walk is
         # re-cut before any deep cursor is requested rather than after one is refused.
         if page_no == 1 and (shorter := split_query_window(win_start, win_end, _parts_for_depth(page))):
@@ -1553,14 +1545,27 @@ def _query_stac_items(
     # shorter windows that replaced it. Done HERE rather than as pages arrive because which page
     # arrives first is a matter of timing, and first-occurrence-wins has to mean first in the
     # WALK, not first off the wire.
+    # Checked against what the load READS, not the pruning set, which keeps `scl` unasked.
+    required = frozenset(_requested_assets(collection_config, extra_bands))
     items: list[Any] = []
     seen: set[str] = set()
     for root in roots:
         for node in root.preorder():
             for item in node.items:
-                if item.id not in seen:
-                    seen.add(item.id)
-                    items.append(item)
+                if item.id in seen:
+                    continue
+                seen.add(item.id)
+                # Dropped, not loaded: an item lacking a band it is keyed by can supply none of it,
+                # and the loader takes its band table from a day's FIRST item, so one sorted first
+                # fails the whole solar day (context_docs/ingest/source-read-failures.md).
+                if collection_config.band_names_are_asset_keys and not required <= item.assets.keys():
+                    logger.warning(
+                        "Dropping asset-incomplete STAC item %s: it lacks %s",
+                        item.id,
+                        sorted(required - item.assets.keys()),
+                    )
+                    continue
+                items.append(item)
     logger.info(f"STAC query returned {len(items)} items in {time.monotonic() - t0:.1f}s total")
 
     return items
