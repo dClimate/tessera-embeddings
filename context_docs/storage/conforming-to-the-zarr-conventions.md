@@ -106,10 +106,12 @@ collection we query, which indexes both the `sentinel-cogs` and `sentinel-s2-l2a
 ([ADR 021](../decisions/021-correct-the-boa-offset-per-image.md)), and the OPERA RTC-S1 DOI. They
 replace `s3://sentinel-cogs`, one of the two buckets, and an ASF datapool directory URL that 404s.
 
-**`geoemb:model` for v1.1 still 404s** (`https://geotessera.org/model/1.1`); v2's Hugging Face URL
-resolves. The spec asks only for a URI, so this is not a conformance failure. The value is part of
-the store's identity (`check_root_identity`), so changing it in code would make the published v1.1
-store refuse further fills. The fix is a page at that address.
+**`geoemb:model` names each model's Hugging Face repository**, which holds its checkpoints and
+model card: `geotessera/TESSERA-V-1.1` and `geotessera/TESSERA-V-2.0-2B-L`. v1.1 first carried
+`https://geotessera.org/model/1.1`, the pattern of the convention's own TESSERA example
+(`examples/tessera_example.json`, `/model/1.0`), which never resolved. The URL is part of the
+store's identity, so the old one stays readable as v1.1 (`former_encoder_urls` in
+`config/inference.py`), and the gates compare the model a URL names rather than the string.
 
 ## 4. What readers see
 
@@ -141,8 +143,15 @@ Repeating `proj:` on every array, or adding a CF `grid_mapping` variable, would 
 
 ## 6. The published v1.1 store
 
-Its groups were seeded before this audit, and repairing them is deferred. It differs from what the
-code now writes in five ways: the geoemb registration's commit-SHA URLs, no CF attributes on
-`northing`/`easting`, no `spatial:dimensions` on the arrays, `geoemb:spatial_layout: "utm_zones"`,
-and the earlier `geoemb:source_data`. All five are metadata. A repair would be one commit, made the
-way [ADR 024](../decisions/024-spatial-transform-origin-is-the-pixel-corner.md) made its own.
+Its groups were seeded before this audit. It differs from what the code now writes in six ways,
+all metadata: the geoemb registration's commit-SHA URLs, the old `geoemb:model` URL,
+`geoemb:spatial_layout: "utm_zones"` on hemisphere groups, the earlier `geoemb:source_data`, no CF
+attributes on `northing`/`easting`, and no `spatial:dimensions` on the arrays.
+
+The first four are on the root, and `scripts/maintenance/restamp_root_metadata.py` repairs them in
+one commit: dry run by default, the snapshot before it tagged `before-root-metadata-restamp`, and
+`--rollback` to restore it. The store is written only through the ETLWriter role, so it runs on a
+production box. Run it after the code with the new URL is deployed to the yield-embeddings images:
+older code reading the new URL would refuse the store. The last two touch all 120 zone groups and
+remain deferred; a repair would be one commit, made the way
+[ADR 024](../decisions/024-spatial-transform-origin-is-the-pixel-corner.md) made its own.

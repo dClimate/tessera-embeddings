@@ -157,12 +157,11 @@ def assert_encoder_matches(published: str | None, *, model_version: ModelVersion
     predates v2, so a store lacking it necessarily holds v1.1 embeddings. Treating absence as "no
     claim" is what let a v2 run append to a legacy store and restamp the whole thing.
     """
-    expected = encoder_url(model_version)
-    actual = published or encoder_url(model_version_for_encoder(None))
-    if actual != expected:
+    if model_version_for_encoder(published) != model_version:
+        actual = published or encoder_url(model_version_for_encoder(None))
         raise ValueError(
             f"Refusing to append to {where}: it was published by encoder {actual!r} and this run "
-            f"uses {expected!r}. Appending would mix two model families in one store and restamp "
+            f"uses {encoder_url(model_version)!r}. Appending would mix two model families in one store and restamp "
             "the whole thing with this run's encoder. Assemble into a store of the matching "
             "family, or a fresh path. (A store carrying no geoemb:model at all is read as v1.1 — "
             "the attr predates v2, so its absence dates the store rather than leaving it open.)"
