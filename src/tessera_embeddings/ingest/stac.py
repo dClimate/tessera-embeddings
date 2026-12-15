@@ -1545,14 +1545,27 @@ def _query_stac_items(
     # shorter windows that replaced it. Done HERE rather than as pages arrive because which page
     # arrives first is a matter of timing, and first-occurrence-wins has to mean first in the
     # WALK, not first off the wire.
+    # Checked against what the load READS, not the pruning set, which keeps `scl` unasked.
+    required = frozenset(_requested_assets(collection_config, extra_bands))
     items: list[Any] = []
     seen: set[str] = set()
     for root in roots:
         for node in root.preorder():
             for item in node.items:
-                if item.id not in seen:
-                    seen.add(item.id)
-                    items.append(item)
+                if item.id in seen:
+                    continue
+                seen.add(item.id)
+                # Dropped, not loaded: an item lacking a band it is keyed by can supply none of it,
+                # and the loader takes its band table from a day's FIRST item, so one sorted first
+                # fails the whole solar day (context_docs/ingest/source-read-failures.md).
+                if collection_config.band_names_are_asset_keys and not required <= item.assets.keys():
+                    logger.warning(
+                        "Dropping asset-incomplete STAC item %s: it lacks %s",
+                        item.id,
+                        sorted(required - item.assets.keys()),
+                    )
+                    continue
+                items.append(item)
     logger.info(f"STAC query returned {len(items)} items in {time.monotonic() - t0:.1f}s total")
 
     return items

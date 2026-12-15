@@ -88,7 +88,7 @@ context_docs/
 │   │                                              budget, live-tile cropping, region writes
 │   ├── planetary-computer-dev-tests.md         Sentinel-2 from Planetary Computer on dev: pixels
 │   │                                              agree, 3.5× slower, ~1.3 GB/s per address, costs
-│   ├── source-read-failures.md                 thirteen ways a source read fails, the guard each
+│   ├── source-read-failures.md                 fourteen ways a source read fails, the guard each
 │   │                                              earned, and the retry budget they share
 │   ├── solar-day-fusion-order.md               which scene or burst wins a contested pixel, and
 │   │                                              why the optical answer was inverted for the

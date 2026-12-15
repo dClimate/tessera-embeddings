@@ -249,7 +249,8 @@ def _preference_key(
     1. **Read-set completeness**, over ``read_keys`` — the assets THIS load will request. First,
        because a copy missing one cannot deliver the tile-date at any baseline, and a missing band
        is not one of the read failures the fallback ladder recognises, so an incomplete winner
-       fails that image outright.
+       fails that image outright. Ties for items from the query, which drops an asset-incomplete
+       item (``stac._query_stac_items``); it decides only among items supplied directly.
     2. **Whether the producer is decidable**, where it would matter. A copy from a bucket nobody
        has classified cannot have its correction decided, so it refuses its date at or above the
        correction threshold — and neither the generic path nor the read-failure ladder retries a
