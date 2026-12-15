@@ -750,6 +750,7 @@ def fill_zones_sequential_flow(
     branch: str | None = None,
     look_ahead: int = 2,
     inference_start_delay_minutes: float = 0.0,
+    hold_gpus_when_ingest_starved: bool = True,
     max_retained_failures: int = 100,
     attempts_per_cell_in_cluster: int = 2,
     inference_pause_gate: str | None = None,
@@ -892,6 +893,12 @@ def fill_zones_sequential_flow(
             ingest in minutes to hours and infer in minutes: without it the first small mosaic
             boots the fleet, which then idles and regrows between landings. Has no effect with
             ``ingest=False``, where the mosaics already exist.
+        hold_gpus_when_ingest_starved: Keep the whole GPU fleet while the cluster has inference
+            work still to come but none ready, as when its next zone-year is still ingesting.
+            ``True`` (the default) holds the fleet idle, because GPUs given back may not be
+            granted again for hours. ``False`` winds it down to one actor after the idle grace
+            and asks for the fleet again when work lands, which saves the idle cost when
+            capacity is plentiful. Either way the fleet is released once the roster is done.
         max_retained_failures: Failed cells holding mosaics off-budget before the feeder stops
             admitting and the run logs ``FAILURE CAP EXCEEDED``. A ceiling against a SYSTEMATIC
             fault, not a tripwire for a bad hour, so set it near the roster size: a value a bad
@@ -1532,8 +1539,9 @@ def fill_zones_sequential_flow(
             # The runner publishes its availability predicate on the source callable (see
             # `sequential_fill`), so the session contract stays two-argument. Without it a `[]`
             # poll is taken at face value and an operator pause holding real work would let the
-            # fleet go.
-            source_has_work=getattr(more_work, "has_work", None),
+            # fleet go. Holding through ingest starvation answers that work is always coming,
+            # which keeps the fleet until the source is exhausted.
+            source_has_work=((lambda: True) if hold_gpus_when_ingest_starved else getattr(more_work, "has_work", None)),
             on_item_done=on_item_done,
         )
 

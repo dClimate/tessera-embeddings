@@ -105,11 +105,30 @@ abandons the count, records the abandoned cells as failures and notifies.
 
 ## Winding the fleet down
 
-Retirement used to be gated on "the source is exhausted". A source answering `[]` is not
-exhausted — it has nothing to give right now, because its next cell is still ingesting or a failed
-cell is being re-ingested — so a cluster waiting on an ingest held a full idle fleet for the whole
-wait. Now, when there is no inference work to be had, the fleet winds down while ingest and the
-assembly backlog carry on. The session stays alive, so the pool re-grows through the ordinary
+A source answering `[]` is not exhausted. It has nothing to give right now, because its next cell
+is still ingesting or a failed cell is being re-ingested. What the fleet does through that wait is
+a setting, `hold_gpus_when_ingest_starved`, on `fill_zones_sequential` and forwarded by
+`run-global-campaign`.
+
+### Holding is the default
+
+Since 2026-12-14 a chained fill keeps its whole fleet idle through an ingest wait, and releases it
+only when the roster is exhausted. The fill does it by answering the scheduler's `source_has_work`
+with "yes" whenever the poll comes back empty, so nothing below the flow changes.
+
+The trade is idle GPU hours against getting the fleet back. In the v2 restart of 2026-12-11,
+cluster friendly-koala finished zone 17N's 2023 data at about 09:58Z on 2026-12-14 and wound down
+from about 55 GPUs to one at 10:01Z. Its 2024 mosaic landed at 11:52Z, so holding would have cost
+about 55 GPUs for 1 h 51 min. Instead AWS refused every request for g6e.xlarge and g7e.2xlarge
+capacity for the next two hours and more, and the cluster ran on 3 to 4 GPUs, at about a
+fifteenth of its usual chunk rate. Under a fleet-wide GPU ceiling, capacity given back is not
+reliably granted again.
+
+### Winding down, when asked
+
+With `hold_gpus_when_ingest_starved=False`, when there is no inference work to be had the fleet
+winds down while ingest and the assembly backlog carry on. This was the only behaviour from
+2026-09-10 to 2026-12-14; before that, retirement was gated on the source being exhausted. The session stays alive, so the pool re-grows through the ordinary
 batch machinery: no teardown, no second `ray up`, no re-created `ProgressTracker`, no fresh
 `wait_for_actors`, and the resume state, results and attempt counts all persist.
 

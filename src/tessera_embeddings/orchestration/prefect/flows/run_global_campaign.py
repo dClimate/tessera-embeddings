@@ -607,6 +607,7 @@ async def run_global_campaign(
     max_dispatch_rounds: int = 2,
     immediate_refill: bool = True,
     inference_start_delay_minutes: float = 0.0,
+    hold_gpus_when_ingest_starved: bool = True,
     # Staging-reuse escape hatches. All THREE default off; see `_staging_code_identity`.
     force_staging_reuse: bool = False,
     force_staging_restage: str = "",
@@ -842,6 +843,11 @@ async def run_global_campaign(
             as a targeted update, whose zone-years infer in minutes, so a fleet does not boot on
             the first small mosaic and idle between the rest
             (``-p inference_start_delay_minutes=30``).
+        hold_gpus_when_ingest_starved: Forwarded to every chained fill. ``True`` (the default)
+            keeps a cluster's GPU fleet through a wait for its next zone-year's ingest; ``False``
+            lets it wind down and ask again when the mosaic lands. Holding costs idle GPU hours;
+            letting go risks AWS refusing the fleet back. See
+            ``context_docs/inference/the-fleet-and-the-work-source.md``.
         ingest_limit_name: Prefect global concurrency limit backing ``max_parallel_ingest``.
             The campaign upserts it to that value at start; mid-campaign the limit itself is the
             control, and every fill follows its live value (until the next start rewrites it).
@@ -1454,6 +1460,7 @@ async def run_global_campaign(
                         "ingest_share_of": share_of,
                         "ingest_share_slot": share_slot,
                         "inference_start_delay_minutes": inference_start_delay_minutes,
+                        "hold_gpus_when_ingest_starved": hold_gpus_when_ingest_starved,
                         # This deployment runs on the 244 GiB `assembly_large` family; every
                         # other caller keeps the library default.
                         "n_assembly_workers": ASSEMBLY_WORKERS_ON_THE_LARGE_RUNNER,

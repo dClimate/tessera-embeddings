@@ -656,6 +656,23 @@ def test_session_sized_to_largest_cell_not_fleet_ceiling(wired, monkeypatch):
     assert captured["n"] == 5  # max cell request, not 20
 
 
+@pytest.mark.parametrize("hold", [True, False])
+def test_an_ingest_starved_session_holds_its_fleet_only_when_asked(wired, monkeypatch, hold):
+    """Holding answers the scheduler's availability predicate true, so an empty poll keeps the
+    fleet; letting go hands over the runner's own predicate, which says no while a cell ingests.
+    """
+    captured: dict = {}
+    monkeypatch.setattr(mod, "run_inference", lambda *a, **k: captured.update(k) or [])
+    _run(hold_gpus_when_ingest_starved=hold)
+
+    def more_work():
+        return []
+
+    more_work.has_work = lambda: False
+    wired["seq_kwargs"]["session"](more_work, lambda item, result: None)
+    assert captured["source_has_work"]() is hold
+
+
 @pytest.mark.parametrize("model", ["v1.1", "v2-large"])
 def test_the_shared_session_passes_the_runners_encoder_check(wired, monkeypatch, model):
     """The session's placeholder run id must name the store's encoder, or a v2 fill is refused."""
