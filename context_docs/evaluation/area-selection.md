@@ -123,14 +123,16 @@ keep the flows' default of deleting imagery after each run.
 
 ## The labels' licences
 
-Every set of labels may be used, changed and shared, including commercially, as long as its source
-is credited. Checked on 2026-11-12 against the Zenodo records and the licence section of each
-AlphaEarth label set's README.
+Every set of labels these areas use may be used, changed and shared, including commercially, as
+long as its source is credited. Checked on 2026-11-12 against the Zenodo records and the licence
+section of each AlphaEarth label set's README. One AlphaEarth set these areas do not use is
+narrower: `us_trees`, built from iNaturalist observations, is licensed for non-commercial use only
+(CC BY-NC 4.0).
 
 | labels | licence |
 |---|---|
 | PASTIS-R ([Zenodo 5735646](https://zenodo.org/records/5735646)) | CC BY 4.0 |
-| The AlphaEarth evaluation data as a whole ([Zenodo 16585402](https://zenodo.org/records/16585402)) | CC BY 4.0 (its code: Apache 2.0) |
+| The AlphaEarth evaluation data as a whole ([Zenodo 16585402](https://zenodo.org/records/16585402)) | CC BY 4.0 (its code: Apache 2.0), except `us_trees` (CC BY-NC 4.0) and `canada_crops` (below) |
 | `ethiopia_crops` (Ethiopian Crop Type 2020) | CC BY 4.0 |
 | `canada_crops_coarse` (AAFC Annual Crop Inventory ground truth) | Open Government Licence – Canada |
 | `lucas_lc`, `lucas_lu` (LUCAS Harmonised, JRC) | CC BY 4.0 |
