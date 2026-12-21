@@ -4,7 +4,7 @@ Satellite embeddings for the world's land from the TESSERA v2 model: 128 numbers
 per year, 2019 to 2025, summarising what that pixel looked like across the year. Use them as input
 features for classification, regression or change detection instead of handling raw imagery.
 
-This page is published as `README.md` in `s3://tessera-embeddings/v2/dclimate.icechunk/`. Its
+This page is published as `README.md` in `s3://tessera-embeddings/v2/`, beside the store. Its
 source is [`docs/store-v2.md`][self] in the tessera-embeddings repository, which built the store.
 Anyone can read the store anonymously from `us-west-2`.
 

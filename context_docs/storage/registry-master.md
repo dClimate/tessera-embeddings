@@ -32,7 +32,8 @@ package takes the schema from the dataset. `runs/` needs `registry.dataset_schem
 
 On a v2 store, `README.md` is [`docs/registry.md`](../../docs/registry.md), written by every run
 that publishes provenance wherever it is missing (`storage/readmes.py`), together with the store's
-README ([`docs/store-v2.md`](../../docs/store-v2.md), at the root of `<store-stem>.icechunk`) and the
+README ([`docs/store-v2.md`](../../docs/store-v2.md), in the folder holding both, never inside the
+store's Icechunk-owned prefix) and the
 provenance record's ([`docs/provenance.md`](../../docs/provenance.md)). It is never written over an
 existing copy, so a change that alters what readers are told is re-uploaded by hand, or the old copy
 deleted for the next run to replace. v1.1 publishes no provenance, so its README,

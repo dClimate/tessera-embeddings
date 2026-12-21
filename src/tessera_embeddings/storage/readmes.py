@@ -1,8 +1,9 @@
 """The READMEs published beside a store that carries a provenance record.
 
 Three pages of ``docs/`` become ``README.md`` files where a reader browsing the bucket lands: the
-store's (``store-v2.md``) at the root of ``<name>.icechunk``, the registry's (``registry.md``) at
-the root of ``<name>.registry``, and the provenance record's (``provenance.md``) in its
+store's (``store-v2.md``) in the folder holding ``<name>.icechunk`` and ``<name>.registry``, never
+inside the store, whose prefix Icechunk owns (``config/paths.py``); the registry's (``registry.md``)
+at the root of ``<name>.registry``; and the provenance record's (``provenance.md``) in its
 ``provenance/`` folder. The wheel carries the pages (``pyproject.toml``, ``force-include``); an
 editable install reads them from the checkout.
 
@@ -12,6 +13,7 @@ overwritten, and a deleted one comes back with the next run that publishes prove
 
 from __future__ import annotations
 
+import logging
 from importlib.resources import files
 from pathlib import Path
 
@@ -32,30 +34,30 @@ def page(name: str) -> bytes:
 
 
 def readme_uris(registry_root: str) -> dict[str, str]:
-    """Each ``docs/`` page's README address beside the registry at ``registry_root`` (``<name>.registry``).
-
-    The store is taken to be ``<name>.icechunk`` beside it, as every store the campaign fills is; for
-    any other name the store's README is never written.
-    """
+    """Each ``docs/`` page's README address for the registry at ``registry_root``."""
     root = registry_root.rstrip("/")
-    store = root.removesuffix(".registry") + ".icechunk"
     return {
-        "store-v2.md": f"{store}/README.md",
+        "store-v2.md": f"{root.rsplit('/', 1)[0]}/README.md",
         "registry.md": f"{root}/README.md",
         "provenance.md": f"{root}/provenance/README.md",
     }
 
 
-def publish_readmes(fs: AbstractFileSystem, registry_root: str) -> list[str]:
+def publish_readmes(
+    fs: AbstractFileSystem, registry_root: str, log: logging.Logger | logging.LoggerAdapter[logging.Logger]
+) -> list[str]:
     """Write each README that does not yet exist; the addresses written.
 
-    A conditional create (:func:`~.registry_master._put_if` with no version): of two runs racing to
-    write the same page, the second finds the first's and writes nothing. The store's README is
-    written only once the store's repository exists.
+    Each on its own, so a write refused for one, such as the store's folder lying outside a writer's
+    grant, is logged and the others still land; a README already there, by hand or by an earlier run,
+    is not asked for again. The write is a conditional create (:func:`~.registry_master._put_if` with
+    no version): of two runs racing to write the same page, the second writes nothing.
     """
-    uris = readme_uris(registry_root)
-    store = uris["store-v2.md"].removesuffix("/README.md")
-    if not fs.exists(f"{store}/repo"):
-        # Icechunk creates a repository only in an empty prefix, so the store's README waits for the store.
-        del uris["store-v2.md"]
-    return [uri for name, uri in uris.items() if _put_if(fs, uri, page(name), None, _CONTENT_TYPE)]
+    written = []
+    for name, uri in readme_uris(registry_root).items():
+        try:
+            if not fs.exists(uri) and _put_if(fs, uri, page(name), None, _CONTENT_TYPE):
+                written.append(uri)
+        except Exception:  # a missing README must not fail the record it describes
+            log.warning("Could not publish %s; upload docs/%s there by hand", uri, name, exc_info=True)
+    return written

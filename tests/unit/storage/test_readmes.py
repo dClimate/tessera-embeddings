@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import fsspec
+import pytest
 
+from tessera_embeddings.storage import readmes
 from tessera_embeddings.storage.readmes import page, publish_readmes, readme_uris
 
+_LOG = logging.getLogger(__name__)
 
-def test_each_readme_lands_beside_what_it_describes() -> None:
+
+def test_each_readme_lands_beside_what_it_describes_and_none_inside_the_store() -> None:
     assert readme_uris("s3://bucket/v2/dclimate.registry/") == {
-        "store-v2.md": "s3://bucket/v2/dclimate.icechunk/README.md",
+        "store-v2.md": "s3://bucket/v2/README.md",
         "registry.md": "s3://bucket/v2/dclimate.registry/README.md",
         "provenance.md": "s3://bucket/v2/dclimate.registry/provenance/README.md",
     }
@@ -19,17 +24,25 @@ def test_each_readme_lands_beside_what_it_describes() -> None:
 
 def test_missing_readmes_are_written_once_and_a_hand_edit_survives(tmp_path: Path) -> None:
     fs, root = fsspec.filesystem("file"), str(tmp_path / "dclimate.registry")
-    registry_readme = Path(readme_uris(root)["registry.md"])
-    registry_readme.parent.mkdir(parents=True)
-    registry_readme.write_text("refreshed by hand")
-    store = Path(readme_uris(root)["store-v2.md"]).parent
-    assert publish_readmes(fs, root) == [readme_uris(root)["provenance.md"]]  # no store yet, so no store README
-    store.mkdir()
-    (store / "repo").write_bytes(b"")
+    uris = readme_uris(root)
+    Path(uris["registry.md"]).parent.mkdir(parents=True)
+    Path(uris["registry.md"]).write_text("refreshed by hand")
 
-    written = publish_readmes(fs, root)
+    assert sorted(publish_readmes(fs, root, _LOG)) == sorted([uris["store-v2.md"], uris["provenance.md"]])
+    assert all(Path(uris[name]).read_bytes() == page(name) for name in ("store-v2.md", "provenance.md"))
+    assert Path(uris["registry.md"]).read_text() == "refreshed by hand"
+    assert publish_readmes(fs, root, _LOG) == []
 
-    assert written == [readme_uris(root)["store-v2.md"]]
-    assert all(Path(readme_uris(root)[name]).read_bytes() == page(name) for name in ("store-v2.md", "provenance.md"))
-    assert registry_readme.read_text() == "refreshed by hand"
-    assert publish_readmes(fs, root) == []
+
+def test_a_refused_readme_does_not_stop_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fs, root = fsspec.filesystem("file"), str(tmp_path / "dclimate.registry")
+    uris = readme_uris(root)
+    real = readmes._put_if
+
+    def refuse_the_store(fs, path, *args):
+        if path == uris["store-v2.md"]:
+            raise PermissionError("AccessDenied")
+        return real(fs, path, *args)
+
+    monkeypatch.setattr(readmes, "_put_if", refuse_the_store)
+    assert sorted(publish_readmes(fs, root, _LOG)) == sorted([uris["registry.md"], uris["provenance.md"]])

@@ -317,11 +317,8 @@ def publish_provenance(
         metadata=metadata | {"unrecorded_tiles": ",".join(unrecorded)},
     )
     summary = {"granules": granules, "shard_dates": shard_dates, "shards": len(shards), "unrecorded": unrecorded}
-    try:
-        if written := publish_readmes(_fs(), registry_root):
-            log.info("Published README(s) that were missing: %s", ", ".join(written))
-    except Exception:  # a missing README must not fail the record it describes
-        log.warning("Could not publish the store, registry and provenance READMEs", exc_info=True)
+    if written := publish_readmes(_fs(), registry_root, log):
+        log.info("Published README(s) that were missing: %s", ", ".join(written))
     log.info(
         "Provenance %s run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
         cell,
