@@ -18,10 +18,11 @@ what was tried and abandoned — you want [`context_docs/`](../context_docs/) in
 | run it on something other than AWS | [`providers/adding-your-own.md`](providers/adding-your-own.md) |
 | use a different orchestrator than Prefect | [`orchestrator-swap.md`](orchestrator-swap.md) |
 | know which names are stable to import | [`public-api.md`](public-api.md) |
-| read the published global dataset | [`global-store.md`](global-store.md) |
+| read the published global dataset | [`global-store.md`](global-store.md); the v2 store, [`store-v2.md`](store-v2.md) |
 | redo or fill part of a store you have already filled | [`updates.md`](updates.md) |
 | check a model or pipeline change on small labelled areas before a global run | [`evaluation.md`](evaluation.md) |
-| find out what the global dataset covers, and how well, without opening it | [`registry.md`](registry.md) |
+| find out what the global dataset covers, and how well, without opening it | [`registry.md`](registry.md) (v2), [`registry-v1-1.md`](registry-v1-1.md) (v1.1) |
+| find which satellite images went into a pixel's embedding | [`provenance.md`](provenance.md) |
 | see what other people have built with TESSERA embeddings | [`example-uses-of-tessera.md`](example-uses-of-tessera.md) |
 | choose between one area and the whole globe | [`single-vs-global.md`](single-vs-global.md) |
 | work out why an ingest failed or is slow, or how it handles solar days, radar, Sentinel-2 copies and offsets, credentials or zone masks | [`ingest/`](ingest/README.md) |
