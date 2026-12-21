@@ -148,7 +148,7 @@ where `store_group` is the zone's group opened with xarray, as in the store's
 | `run_id`, `assembled_at` | the run the row came from, and when it was written: the fill, or for a re-derived row the re-derivation |
 | `code_version`, `code_commit` | the build of the tessera-embeddings repository that ran the fill |
 | `update_name` | the targeted update that last rewrote the tile ([ADR 027](https://github.com/dClimate/tessera-embeddings/blob/main/context_docs/decisions/027-targeted-updates.md)), null where the tile is still the campaign's fill |
-| `source_runs` | on `master/` only: the runs whose pixels the tile holds, oldest first, for finding them in the provenance record below; null for v1.1 and wherever the tile has no complete record |
+| `source_runs` | on `master/` only: the runs whose pixels the tile holds, oldest first; null for v1.1 and wherever the tile has no complete record |
 
 The quality rule is the store's: a pixel is embedded only if it had at least `optical_min_obs`
 usable optical observations in the year: the store root's value, or a lower one a targeted update

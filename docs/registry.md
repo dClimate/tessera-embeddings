@@ -106,12 +106,12 @@ each tile is exactly one shard in the store. Its embeddings for a year are
 ```python
 tile, year = rows["tile"].iloc[0], 2024          # a row from the query above
 row, col = (int(n) for n in tile.removeprefix("chunk_").split("_"))
-pixels = ds.isel(time=year - 2017,
-                 y=slice(row * 2048, (row + 1) * 2048),
-                 x=slice(col * 2048, (col + 1) * 2048))
+pixels = column.isel(time=year - 2017,
+                     y=slice(row * 2048, (row + 1) * 2048),
+                     x=slice(col * 2048, (col + 1) * 2048))
 ```
 
-where `ds` is the column's level group, `utm33/0`, opened with xarray as in the store's README,
+where `column` is the column's level group, `utm33/0`, opened with xarray as in the store's README,
 [`store-v2.md`][store]. The time axis starts at 2017, two years before v2's first.
 
 ## The columns

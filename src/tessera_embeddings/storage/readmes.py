@@ -32,7 +32,11 @@ def page(name: str) -> bytes:
 
 
 def readme_uris(registry_root: str) -> dict[str, str]:
-    """Each ``docs/`` page's README address beside the registry at ``registry_root`` (``<name>.registry``)."""
+    """Each ``docs/`` page's README address beside the registry at ``registry_root`` (``<name>.registry``).
+
+    The store is taken to be ``<name>.icechunk`` beside it, as every store the campaign fills is; for
+    any other name the store's README is never written.
+    """
     root = registry_root.rstrip("/")
     store = root.removesuffix(".registry") + ".icechunk"
     return {
