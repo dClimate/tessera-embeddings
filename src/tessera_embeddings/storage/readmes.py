@@ -4,8 +4,9 @@ Three pages of ``docs/`` become ``README.md`` files where a reader browsing the 
 store's (``store-v2.md``) in the folder holding ``<name>.icechunk`` and ``<name>.registry``, never
 inside the store, whose prefix Icechunk owns (``config/paths.py``); the registry's (``registry.md``)
 at the root of ``<name>.registry``; and the provenance record's (``provenance.md``) in its
-``provenance/`` folder. The wheel carries the pages (``pyproject.toml``, ``force-include``); an
-editable install reads them from the checkout.
+``provenance/`` folder. The store's page describes the published v2 store; in a folder holding
+several stores, as a test bucket may, the first to publish provenance writes it. The wheel carries
+the pages (``pyproject.toml``, ``force-include``); an editable install reads them from the checkout.
 
 Each is written only where none exists, so a page refreshed or replaced by hand is never
 overwritten, and a deleted one comes back with the next run that publishes provenance.
@@ -37,7 +38,7 @@ def readme_uris(registry_root: str) -> dict[str, str]:
     """Each ``docs/`` page's README address for the registry at ``registry_root``."""
     root = registry_root.rstrip("/")
     return {
-        "store-v2.md": f"{root.rsplit('/', 1)[0]}/README.md",
+        "store-v2.md": f"{root.rpartition('/')[0] or '.'}/README.md",
         "registry.md": f"{root}/README.md",
         "provenance.md": f"{root}/provenance/README.md",
     }
