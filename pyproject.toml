@@ -183,6 +183,12 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/tessera_embeddings"]
 
+# The pages published as READMEs beside a store (`storage/readmes.py`), read from the wheel.
+[tool.hatch.build.targets.wheel.force-include]
+"docs/store-v2.md" = "tessera_embeddings/_docs/store-v2.md"
+"docs/registry.md" = "tessera_embeddings/_docs/registry.md"
+"docs/provenance.md" = "tessera_embeddings/_docs/provenance.md"
+
 [tool.pytest.ini_options]
 # Default invocation excludes integration / parity / slow / gpu;
 # CI workflows target those explicitly.

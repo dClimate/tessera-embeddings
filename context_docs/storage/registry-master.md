@@ -15,7 +15,7 @@ The v1.1 backfill that first filled `master/` is a separate record:
 
 ```
   <store-stem>.registry/
-  ├── README.md the readers' guide, a copy of docs/registry.md
+  ├── README.md the readers' guide: docs/registry.md (v2) or docs/registry-v1-1.md (v1.1)
   ├── runs/     zone=<Z>/year=<Y>/<run_id>.parquet
   │             each run's raw output, one file per zone-year per run. A re-run under the
   │             same run id replaces its own file; no run touches another's. Internal — the
@@ -30,11 +30,16 @@ The v1.1 backfill that first filled `master/` is a separate record:
 package takes the schema from the dataset. `runs/` needs `registry.dataset_schema()` stated, or
 `pyarrow` infers it from the first file and silently drops any column added later.
 
-`README.md` is a copy of [`docs/registry.md`](../../docs/registry.md), uploaded by hand, so a
-change that alters what readers are told is re-uploaded with it. The writer role trusts only the
-runner task's role, so the upload runs as a one-off task of the flow-runner task definition, under a
-session policy granting that one key. It is served as `text/plain; charset=utf-8` so a browser
-shows it rather than downloading it. Nothing reads it, and it sits outside both prefixes, so no
+On a v2 store, `README.md` is [`docs/registry.md`](../../docs/registry.md), written by every run
+that publishes provenance wherever it is missing (`storage/readmes.py`), together with the store's
+README ([`docs/store-v2.md`](../../docs/store-v2.md), at the root of `<store-stem>.icechunk`) and the
+provenance record's ([`docs/provenance.md`](../../docs/provenance.md)). It is never written over an
+existing copy, so a change that alters what readers are told is re-uploaded by hand, or the old copy
+deleted for the next run to replace. v1.1 publishes no provenance, so its README,
+[`docs/registry-v1-1.md`](../../docs/registry-v1-1.md), is uploaded by hand. The writer role trusts
+only the runner task's role, so a hand upload runs as a one-off task of the flow-runner task
+definition, under a session policy granting that one key. Each is served as
+`text/plain; charset=utf-8` so a browser shows it rather than downloading it. Nothing reads it, and it sits outside both prefixes, so no
 `ds.dataset` over either one sees it.
 
 ## How a fill keeps it current

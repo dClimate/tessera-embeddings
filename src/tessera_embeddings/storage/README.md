@@ -59,7 +59,9 @@ identities, like `campaign.py`.
 **`provenance.py`** lays out the provenance record published beside the registry for the public
 store: which satellite images went into each day's mosaic, and which one supplied every pixel on
 every date. **`provenance_reader.py`** reads it back as polars tables: a day's images, a tile's,
-and a pixel's from a latitude and longitude, following the registry's `source_runs`. The design is
+and a pixel's from a latitude and longitude, following the registry's `source_runs`.
+**`readmes.py`** writes the readers' guides, `docs/store-v2.md`, `docs/registry.md` and
+`docs/provenance.md`, as READMEs beside the store wherever one is missing. The design is
 in
 [`context_docs/storage/registry-provenance-plan.md`](../../../context_docs/storage/registry-provenance-plan.md).
 
