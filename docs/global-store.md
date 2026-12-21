@@ -184,10 +184,11 @@ finds no arrays and returns an empty dataset.
 ## Stores built with v2
 
 Everything above describes the published v1.1 store. The v2 store,
-`s3://tessera-embeddings/v2/dclimate.icechunk/`, is a different model on a different layout: whole
-UTM columns (`utm33`) projected in their northern EPSG code, the arrays in each column's level group
-`utm33/0`, spatial coordinates `y` and `x`, `embeddings` ordered `(time, band, y, x)`, and years 2019
-to 2025. Its README, [`store-v2.md`](store-v2.md), covers reading it and every difference from v1.1
+`s3://tessera-embeddings/v2/dclimate.icechunk/`, is a different model on a different layout: one
+group per whole UTM zone (`utm33`, both hemispheres) projected in its northern EPSG code, the arrays
+in each zone's subgroup `utm33/0`, spatial coordinates `y` and `x`, `embeddings` ordered
+`(time, band, y, x)`, and years 2019 to 2025. Its guide, [`store-v2.md`](store-v2.md), covers
+reading it and every difference from v1.1
 ([ADR 031](../context_docs/decisions/031-the-v2-store-chunks-the-band-axis-at-16.md),
 [ADR 037](../context_docs/decisions/037-v2-stores-use-the-utm-zones-layout.md)).
 
