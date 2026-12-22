@@ -73,7 +73,7 @@ class DayPlan:
 
     date: datetime.date
     blocks: tuple[Block, ...]
-    """The blocks some source reaches, among those asked for. The rest would be all fill."""
+    """The blocks some source reaches, among those asked for, slowest first. The rest would be all fill."""
     dtypes: Mapping[str, np.dtype]
     """Every variable the day yields and its dtype, in load order: the store's schema."""
 
@@ -153,6 +153,8 @@ def plan_day(items: list[Any], spec: BlockSpec, geobox: GeoBox, windows: Sequenc
             )
         )
 
+    # Most sources first. A date is done when its slowest block is, so the slow ones must not start last.
+    blocks.sort(key=lambda b: -sum(len(band.sources) for band in b.bands.values()))
     dtypes = {name: np.dtype(np.uint16 if spec.to_db else cfg.dtype) for name, cfg in load_cfg.items()}
     if native is not None:
         if not spec.to_db:

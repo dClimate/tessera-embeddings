@@ -204,8 +204,8 @@ def test_radar_blocks_are_the_lazy_load(radar_day, roi_mask, source_index) -> No
 def test_a_block_carries_only_the_sources_that_reach_it(optical_day) -> None:
     plan = plan_day(optical_day, BlockSpec(**S2, source_index=True, chunk_px=CHUNK), GRID, _whole(GRID.shape))
     per_block = [len(b.bands["blue"].sources) for b in plan.blocks]
-    assert min(per_block) == 1
-    assert max(per_block) == 3
+    assert per_block == sorted(per_block, reverse=True), "the slowest blocks must start first"
+    assert (per_block[0], per_block[-1]) == (3, 1)
     # A position is the granule's place in the DAY's fuse, whichever others reach the block.
     seen = {s.uri: s.driver_data["fusion_position"] for b in plan.blocks for s in b.bands[SCL].sources}
     assert [seen[i.assets[SCL].href] for i in optical_day] == [0, 1, 2]
@@ -220,7 +220,7 @@ def test_blocks_no_source_reaches_are_left_out(optical_day) -> None:
 
 def test_only_the_windows_asked_for_are_planned(optical_day) -> None:
     plan = plan_day(optical_day, BlockSpec(**S2, chunk_px=CHUNK), GRID, [(32, 64, 32, 96)])
-    assert [b.window for b in plan.blocks] == [(32, 64, 32, 64), (32, 64, 64, 96)]
+    assert sorted(b.window for b in plan.blocks) == [(32, 64, 32, 64), (32, 64, 64, 96)]
 
 
 def test_overlapping_windows_name_a_block_once() -> None:
