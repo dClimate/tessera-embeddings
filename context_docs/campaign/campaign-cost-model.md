@@ -1675,6 +1675,10 @@ a quantity in an unclosed month can still move. `campaign_cost_actuals.py` print
 
 ## 13. The next campaign: v2 with the optimisation stack, about $560,000
 
+> **THIS IS THE FORECAST. The v2 campaign has since run,** for seven years rather than nine, at about $51,600 per
+> global year against the $62,000 below. [`v2-campaign-cost.md`](v2-campaign-cost.md) is the record: cost new work
+> from its rates, not from this section.
+
 **On v2 Large with October 2026's optimisations, the nine-year campaign would cost about $560,000,
 a third less than §12's $828,364, and take about 10.5 days on §12's average fleet instead of 15.6.**
 Measured 2026-10-05 on the Iowa year on g6e.xlarge (L40S) cards; the factors are applied to the

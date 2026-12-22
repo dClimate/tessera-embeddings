@@ -70,6 +70,10 @@ context_docs/
 │   │                                              §11 is the authority map over everything else
 │   ├── campaign-cost-model.md                  every cost, rate, fleet size and GPU-hour, plus
 │   │                                              how work balances across N clusters (§5b)
+│   ├── v2-campaign-cost.md                     what the 2019–2025 v2 campaign cost, by line, stage,
+│   │                                              latitude, density, cloud and radar, and the rates
+│   │                                              for costing a new campaign, zone or update
+│   ├── v2-campaign-cost-by-zone.md             the same, for each of the 114 half-zones with land
 │   ├── campaign-validation-and-monitoring.md   how each published cell is checked, and how a
 │   │                                              finding reaches a person
 │   ├── latin-america-update.md                 filling Latin America's 2024–2025 gaps and small
