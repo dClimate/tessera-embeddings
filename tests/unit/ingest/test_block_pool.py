@@ -20,8 +20,9 @@ def _square(n: int) -> int:
     return n * n
 
 
-def _settings(_: int) -> dict[str, str | None]:
-    return {k: os.environ.get(k) for k in WORKER_ENV}
+def _settings(_: int) -> tuple[int, dict[str, str | None]]:
+    time.sleep(0.2)  # long enough that every worker takes one
+    return os.getpid(), {k: os.environ.get(k) for k in WORKER_ENV}
 
 
 def _die(n: int) -> int:
@@ -77,12 +78,13 @@ def test_payloads_are_drawn_only_as_slots_free_up(pool) -> None:
     results.close()
 
 
-def test_workers_start_in_the_pool_settings_and_this_process_keeps_its_own(pool) -> None:
+def test_every_worker_starts_in_the_pool_settings_and_this_process_keeps_its_own() -> None:
     before = {k: os.environ.get(k) for k in WORKER_ENV}
-    (seen,) = pool.run(_settings, [0])
-    assert seen == WORKER_ENV
-    assert {k: os.environ.get(k) for k in WORKER_ENV} == before
-    assert before != seen
+    with BlockPool(4) as four:
+        seen = dict(four.run(_settings, range(12)))
+    assert len(seen) == 4
+    assert all(settings == WORKER_ENV for settings in seen.values())
+    assert {k: os.environ.get(k) for k in WORKER_ENV} == before != WORKER_ENV
 
 
 def test_a_failed_read_arrives_with_its_cause_and_its_object(pool) -> None:

@@ -1732,6 +1732,19 @@ def query_stac_items(
     return items, baselines
 
 
+@dataclass(frozen=True, kw_only=True)
+class LoadSpec:
+    """Which imagery a load reads and how, the same for every day of a run."""
+
+    provider: str
+    collection: str
+    extra_bands: list[str] | None = None
+    resampling: str = "bilinear"
+    """For the primary bands; extra bands are always nearest-neighbour."""
+    source_index: bool = False
+    """Also record which granule supplied each pixel."""
+
+
 @dataclass(frozen=True)
 class LoadSelection:
     """What one load reads, decided before any graph or block exists: see :func:`select_for_load`."""
@@ -1784,14 +1797,11 @@ class LoadSelection:
 
 def select_for_load(
     items: list[Any],
-    provider: str,
-    collection: str,
+    spec: LoadSpec,
     *,
     baselines: dict[str, int] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
-    extra_bands: list[str] | None = None,
     selection_label: str | None = None,
-    source_index: bool = False,
 ) -> LoadSelection:
     """Reduce ``items`` to the copies to fuse, stamp their fusion positions, and build their parser.
 
@@ -1799,6 +1809,7 @@ def select_for_load(
     (:func:`load_stac_items`, whose arguments these are) and the block planner
     (:func:`~tessera_embeddings.ingest.block_load.plan_day`).
     """
+    provider, collection, extra_bands = spec.provider, spec.collection, spec.extra_bands
     collection_config = _get_collection_config(provider, collection)
 
     # Gated on there BEING an offset decision, not on the producer varying between items: both are
@@ -1841,8 +1852,8 @@ def select_for_load(
     else:
         supplied = items
 
-    index_asset = collection_config.source_index_band if source_index else None
-    if source_index and (index_asset is None or collection_config.fusion_order is None):
+    index_asset = collection_config.source_index_band if spec.source_index else None
+    if spec.source_index and (index_asset is None or collection_config.fusion_order is None):
         # Without a fusion order odc re-sorts each day by `(time, id)`, so a stamped position
         # would not be the granule's place in the fuse.
         raise ValueError(
@@ -1939,16 +1950,14 @@ def load_stac_items(
 
     """
     # jscpd:ignore-end
-    selection = select_for_load(
-        items,
-        provider,
-        collection,
-        baselines=baselines,
-        bbox=bbox,
+    spec = LoadSpec(
+        provider=provider,
+        collection=collection,
         extra_bands=extra_bands,
-        selection_label=selection_label,
+        resampling=resampling,
         source_index=source_index,
     )
+    selection = select_for_load(items, spec, baselines=baselines, bbox=bbox, selection_label=selection_label)
     data = _load_from_stac(
         selection.items,
         selection.config,

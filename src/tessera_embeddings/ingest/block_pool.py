@@ -18,6 +18,7 @@ deadlocks the children.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import multiprocessing
 import os
@@ -69,6 +70,9 @@ WORKER_ENV = {
 #: choice as the assembly's :data:`~tessera_embeddings.storage.shard_writer.FORK_STALL_TIMEOUT_S`:
 #: far past the slowest block, whose every read may be retried, because erring long costs little.
 STALL_TIMEOUT_S = 1800.0
+
+#: How long the slowest worker may take to start and import the package.
+_START_TIMEOUT_S = 300.0
 
 #: How often a wait checks for a stall.
 _POLL_S = 5.0
@@ -123,12 +127,17 @@ def _rebuild(failed: _Failed) -> BaseException:
     return links[0]
 
 
-def _start_worker() -> None:
-    """Ready one worker: logging, one zarr thread, and the rescues a failed read depends on."""
+def _start_worker(all_started: threading.Barrier) -> None:
+    """Ready one worker: logging, one zarr thread, and the rescues a failed read depends on.
+
+    Returns only once every worker has got here, which is what makes :meth:`BlockPool._start` start
+    them all.
+    """
     configure_gdal_environment()
     zarr.config.set({"threading.max_workers": 1})
     install_capture()
     keep_causes_picklable()
+    all_started.wait(_START_TIMEOUT_S)
 
 
 def _call(fn: Callable[[Any], Any], payload: Any) -> Any:  # noqa: ANN401
@@ -188,12 +197,15 @@ class BlockPool:
     def _start(self) -> ProcessPoolExecutor:
         if self.processes < 1:
             raise ValueError(f"processes must be >= 1, got {self.processes}")
+        ctx = multiprocessing.get_context("spawn")
         executor = ProcessPoolExecutor(
-            self.processes, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker
+            self.processes, mp_context=ctx, initializer=_start_worker, initargs=(ctx.Barrier(self.processes),)
         )
         with _environment(self.env):
-            # A spawn pool starts every process at its first submit, so they all start in here.
-            executor.submit(_pid).result()
+            # The executor starts a process per submit while none is idle. None can go idle before
+            # the last has started, so every process starts here, inside this environment.
+            for started in [executor.submit(_pid) for _ in range(self.processes)]:
+                started.result()
         self._last_finish = time.monotonic()
         return executor
 
@@ -235,34 +247,13 @@ class BlockPool:
         queue = iter(payloads)
         running: set[Future] = set()
         failure: BaseException | None = None
-        exhausted = False
         try:
             while True:
-                while failure is None and not exhausted and len(running) < limit:
-                    try:
-                        payload = next(queue)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    if not running:
-                        self._last_finish = time.monotonic()  # idle until now, which is not a stall
-                    try:
-                        running.add(executor.submit(_call, fn, payload))
-                    except RuntimeError as exc:  # broken, or shut down by another caller that lost it
-                        raise self._lose(executor, "it stopped accepting blocks") from exc
+                if failure is None:
+                    self._submit(executor, running, limit, fn, queue)
                 if not running:
                     break
-                done, running = wait(running, timeout=_POLL_S, return_when=FIRST_COMPLETED)
-                if done:
-                    self._last_finish = time.monotonic()
-                elif time.monotonic() - self._last_finish > self.stall_timeout_s:
-                    raise self._lose(executor, f"no block finished for {self.stall_timeout_s:.0f}s")
-                for future in done:
-                    if future.cancelled():
-                        if failure is None:  # not by this call: another caller lost the pool
-                            raise self._lose(executor, "another caller found it dead or stalled")
-                        continue
-                    result = future.result()
+                for result in self._finished(executor, running, cancelled_here=failure is not None):
                     if not isinstance(result, _Failed):
                         if failure is None:
                             yield result
@@ -271,12 +262,50 @@ class BlockPool:
                     logger.warning("A block failed in its worker:\n%s", result.trace)
                     if failure is None:
                         failure = exc
-                        for waiting in running:
-                            waiting.cancel()
-        except BrokenProcessPool as exc:
-            raise self._lose(executor, "a worker process died") from exc
+                        _cancel(running)
         finally:
-            for future in running:
-                future.cancel()
+            _cancel(running)
         if failure is not None:
             raise failure
+
+    def _submit(
+        self,
+        executor: ProcessPoolExecutor,
+        running: set[Future],
+        limit: int,
+        fn: Callable[[Any], Any],
+        queue: Iterator[Any],
+    ) -> None:
+        """Start payloads until ``limit`` are in flight or none are left."""
+        if not running:
+            self._last_finish = time.monotonic()  # idle until now, which is not a stall
+        for payload in itertools.islice(queue, limit - len(running)):
+            try:
+                running.add(executor.submit(_call, fn, payload))
+            except RuntimeError as exc:  # broken, or shut down by another caller that lost it
+                raise self._lose(executor, "it stopped accepting blocks") from exc
+
+    def _finished(self, executor: ProcessPoolExecutor, running: set[Future], *, cancelled_here: bool) -> list[Any]:
+        """Wait briefly, take the finished blocks out of ``running``, and return what they gave.
+
+        A cancelled block is skipped only if this caller cancelled it. Otherwise another caller found
+        the pool dead or stalled, and this one's blocks went with it.
+        """
+        done, _ = wait(running, timeout=_POLL_S, return_when=FIRST_COMPLETED)
+        running -= done
+        if done:
+            self._last_finish = time.monotonic()
+        elif time.monotonic() - self._last_finish > self.stall_timeout_s:
+            raise self._lose(executor, f"no block finished for {self.stall_timeout_s:.0f}s")
+        if not cancelled_here and any(future.cancelled() for future in done):
+            raise self._lose(executor, "another caller found it dead or stalled")
+        try:
+            return [future.result() for future in done if not future.cancelled()]
+        except BrokenProcessPool as exc:
+            raise self._lose(executor, "a worker process died") from exc
+
+
+def _cancel(running: Iterable[Future]) -> None:
+    """Drop the blocks no worker has started. One already running finishes and is ignored."""
+    for future in running:
+        future.cancel()

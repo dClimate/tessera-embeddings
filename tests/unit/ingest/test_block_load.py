@@ -21,7 +21,7 @@ from rasterio.transform import from_origin
 from tessera_embeddings.config.ingest import SOURCE_INDEX_VAR
 from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.ingest import block_load
-from tessera_embeddings.ingest.block_load import SCL, blocks_in, count_valid, plan_day, read_block, scl_valid
+from tessera_embeddings.ingest.block_load import SCL, BlockSpec, blocks_in, count_valid, plan_day, read_block, scl_valid
 from tessera_embeddings.ingest.stac import HeterogeneousProducerError, load_stac_items
 from tessera_embeddings.ingest.transforms import amplitude_to_db
 
@@ -177,9 +177,7 @@ def test_optical_blocks_are_the_lazy_load(optical_day, roi_mask, source_index) -
     for var in lazy.data_vars:
         lazy[var] = lazy[var].where(roi_mask if var in (SCL, SOURCE_INDEX_VAR) else keep, other=0)
 
-    plan = plan_day(
-        optical_day, **S2, geobox=GRID, windows=_whole(GRID.shape), source_index=source_index, chunk_px=CHUNK
-    )
+    plan = plan_day(optical_day, BlockSpec(**S2, source_index=source_index, chunk_px=CHUNK), GRID, _whole(GRID.shape))
 
     assert plan.dtypes["blue"] == np.uint16
     _agree(_by_blocks(plan, roi_mask), lazy)
@@ -197,16 +195,14 @@ def test_radar_blocks_are_the_lazy_load(radar_day, roi_mask, source_index) -> No
     for var in lazy.data_vars:
         lazy[var] = lazy[var].where(roi_mask, other=0)
 
-    plan = plan_day(
-        radar_day, **S1, geobox=GRID, windows=_whole(GRID.shape), source_index=source_index, to_db=True,
-        chunk_px=CHUNK,
-    )  # fmt: skip
+    spec = BlockSpec(**S1, source_index=source_index, to_db=True, chunk_px=CHUNK)
+    plan = plan_day(radar_day, spec, GRID, _whole(GRID.shape))
 
     _agree(_by_blocks(plan, roi_mask), lazy)
 
 
 def test_a_block_carries_only_the_sources_that_reach_it(optical_day) -> None:
-    plan = plan_day(optical_day, **S2, geobox=GRID, windows=_whole(GRID.shape), source_index=True, chunk_px=CHUNK)
+    plan = plan_day(optical_day, BlockSpec(**S2, source_index=True, chunk_px=CHUNK), GRID, _whole(GRID.shape))
     per_block = [len(b.bands["blue"].sources) for b in plan.blocks]
     assert min(per_block) == 1
     assert max(per_block) == 3
@@ -217,13 +213,13 @@ def test_a_block_carries_only_the_sources_that_reach_it(optical_day) -> None:
 
 def test_blocks_no_source_reaches_are_left_out(optical_day) -> None:
     far = GeoBox.from_bbox((EAST, NORTH - 960, EAST + 6400, NORTH), UTM, resolution=10)
-    plan = plan_day(optical_day[:1], **S2, geobox=far, windows=_whole(far.shape), chunk_px=CHUNK)
+    plan = plan_day(optical_day[:1], BlockSpec(**S2, chunk_px=CHUNK), far, _whole(far.shape))
     assert plan.blocks
     assert max(b.window[3] for b in plan.blocks) < 200
 
 
 def test_only_the_windows_asked_for_are_planned(optical_day) -> None:
-    plan = plan_day(optical_day, **S2, geobox=GRID, windows=[(32, 64, 32, 96)], chunk_px=CHUNK)
+    plan = plan_day(optical_day, BlockSpec(**S2, chunk_px=CHUNK), GRID, [(32, 64, 32, 96)])
     assert [b.window for b in plan.blocks] == [(32, 64, 32, 64), (32, 64, 64, 96)]
 
 
@@ -235,10 +231,10 @@ def test_a_day_that_cannot_be_decided_refuses_while_planning(optical_day, monkey
     monkeypatch.setattr("tessera_embeddings.ingest.stac.asset_bucket", lambda _href: "a-bucket-nobody-classified")
     monkeypatch.setattr(block_load, "_fill_nd_slice", lambda *_a, **_k: pytest.fail("a pixel was read"))
     with pytest.raises(HeterogeneousProducerError):
-        plan_day(optical_day, **S2, geobox=GRID, windows=_whole(GRID.shape), chunk_px=CHUNK)
+        plan_day(optical_day, BlockSpec(**S2, chunk_px=CHUNK), GRID, _whole(GRID.shape))
 
 
 def test_items_from_two_solar_days_are_refused(optical_day) -> None:
     optical_day[1].datetime = optical_day[1].datetime.replace(day=16)
     with pytest.raises(ValueError, match="one solar day"):
-        plan_day(optical_day, **S2, geobox=GRID, windows=_whole(GRID.shape), chunk_px=CHUNK)
+        plan_day(optical_day, BlockSpec(**S2, chunk_px=CHUNK), GRID, _whole(GRID.shape))

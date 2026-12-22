@@ -34,7 +34,7 @@ from odc.stac._stac_load import _collection, _group_items, _tyx_bins
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, SOURCE_INDEX_VAR
 from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest.provenance import unpack
-from tessera_embeddings.ingest.stac import bands_and_resampling, select_for_load, source_reader
+from tessera_embeddings.ingest.stac import LoadSpec, bands_and_resampling, select_for_load, source_reader
 from tessera_embeddings.ingest.transforms import amplitude_to_db_pixels
 
 Window = tuple[int, int, int, int]
@@ -64,7 +64,7 @@ class Block:
     index_asset: str | None = None
     index_native: tuple[np.dtype, float] | None = None
     to_db: bool = False
-    """Radar: convert linear amplitude to scaled dB, as the lazy load's post-load transform does."""
+    """See :attr:`BlockSpec.to_db`."""
 
 
 @dataclass(frozen=True)
@@ -88,19 +88,16 @@ def blocks_in(windows: Iterable[Window], chunk_px: int = INGEST_CHUNK_SIZE) -> l
     return list(seen)
 
 
-def plan_day(
-    items: list[Any],
-    provider: str,
-    collection: str,
-    *,
-    geobox: GeoBox,
-    windows: Sequence[Window],
-    extra_bands: list[str] | None = None,
-    resampling: str = "bilinear",
-    source_index: bool = False,
-    to_db: bool = False,
-    chunk_px: int = INGEST_CHUNK_SIZE,
-) -> DayPlan:
+@dataclass(frozen=True, kw_only=True)
+class BlockSpec(LoadSpec):
+    """A load read block by block."""
+
+    to_db: bool = False
+    """Radar: convert linear amplitude to scaled dB, as the lazy load's post-load transform does."""
+    chunk_px: int = INGEST_CHUNK_SIZE
+
+
+def plan_day(items: list[Any], spec: BlockSpec, geobox: GeoBox, windows: Sequence[Window]) -> DayPlan:
     """Plan the blocks of ``windows`` for one solar day's ``items``. Reads no imagery.
 
     ``items`` must already be normalised to their solar day, and all belong to one.
@@ -111,8 +108,8 @@ def plan_day(
     """
     if not items:
         raise ValueError("No items to plan")
-    selection = select_for_load(items, provider, collection, extra_bands=extra_bands, source_index=source_index)
-    bands, band_resampling = bands_and_resampling(selection.config, extra_bands, resampling)
+    selection = select_for_load(items, spec)
+    bands, band_resampling = bands_and_resampling(selection.config, spec.extra_bands, spec.resampling)
     driver = selection.driver or RioDriver()
 
     parsed = list(parse_items(selection.items, md_plugin=selection.parser))
@@ -131,13 +128,13 @@ def plan_day(
     if len(groups) != 1:
         raise ValueError(f"plan_day plans one solar day; these items hold {len(groups)}")
 
-    tiles = GeoboxTiles(geobox, (chunk_px, chunk_px))
+    tiles = GeoboxTiles(geobox, (spec.chunk_px, spec.chunk_px))
     reach = {(iy, ix): found for (_, iy, ix), found in _tyx_bins(groups, parsed, tiles)}
     sources = [item.resolve_bands(names) for item in parsed]
     env, native = driver.capture_env(), selection.index_native()
 
     blocks = []
-    for iy, ix in blocks_in(windows, chunk_px):
+    for iy, ix in blocks_in(windows, spec.chunk_px):
         if not (found := reach.get((iy, ix))):
             continue
         ys, xs = tiles.roi[iy, ix]
@@ -152,13 +149,13 @@ def plan_day(
                 env=env,
                 index_asset=selection.index_asset,
                 index_native=native,
-                to_db=to_db,
+                to_db=spec.to_db,
             )
         )
 
-    dtypes = {name: np.dtype(np.uint16 if to_db else cfg.dtype) for name, cfg in load_cfg.items()}
+    dtypes = {name: np.dtype(np.uint16 if spec.to_db else cfg.dtype) for name, cfg in load_cfg.items()}
     if native is not None:
-        if not to_db:
+        if not spec.to_db:
             dtypes[cast("str", selection.index_asset)] = native[0]
         dtypes[SOURCE_INDEX_VAR] = np.dtype(np.uint16)
     return DayPlan(selection.items[0].datetime.date(), tuple(blocks), dtypes)
