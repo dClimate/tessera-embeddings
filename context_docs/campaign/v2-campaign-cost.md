@@ -90,9 +90,12 @@ Per global year. The forecast is `campaign-cost-model.md` §13, divided by its n
 - **Requests are the one line that rose,** and they came in 60% above forecast. Reads per tile-year roughly doubled,
   from 9,200 to 17,900.
 
-**GPUs were almost never idle.** The time spent on tiles is 99.8% of the GPU-hours billed over the settled days,
+**GPUs almost always had a tile to work on.** The time spent on tiles is 99.8% of the GPU-hours billed over the settled days,
 9 to 20 December. Ingest stayed ahead, so machines had a queue throughout. The fleet averaged 377 GPUs over the 321
 hours between the first tile and the last. A run that starves its GPUs will cost more than the rates here.
+
+Within that tile time, the GPU sat idle for 10%, or about 12,100 GPU-hours ($26,000 at §5's rate), waiting for a
+tile's first imagery to arrive from S3. The rates include this wait.
 
 ## 4. What makes a tile-year cheap or expensive
 
@@ -288,7 +291,8 @@ provenance cost $0.0011 per tile-year in containers.
 **Very little work was wasted.**
 
 - **Stray containers cost $2,100.** Four fill containers did not exit when their run was cancelled on 11 December, and
-  they sat idle until they were stopped by hand on 22 December. Prefect showed the runs as cancelled, so only the container list reveals
+  they ran until they were stopped by hand on 22 December. Three of them kept writing shards for up to 80 minutes
+  after the cancel; none were committed. Prefect showed the runs as cancelled, so only the container list reveals
   them. **After cancelling a campaign, list the running containers, not just the runs.**
 - **Restarts lost almost no ingest.** The campaign was cancelled and restarted on 8, 10 and 11 December, which
   interrupted 16,900 worker-hours of ingest. Ingest resumes from the dates already written: the interrupted large zone-years took

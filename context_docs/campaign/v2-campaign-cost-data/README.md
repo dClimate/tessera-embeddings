@@ -10,8 +10,8 @@ that AWS deletes after 30 days, so this is the only lasting copy. Both files are
 | `zone`, `half`, `year` | the UTM zone, its half (`n` or `s`) and the year |
 | `row`, `col` | the tile's position in the zone's grid; `chunk_<row>_<col>` is its `tile` name in the registry |
 | `total_s` | GPU seconds the tile took |
-| `infer_s` | of those, seconds in the inference loop |
-| `prologue_s` | seconds spent waiting for the tile's first data |
+| `prologue_s` | of those, seconds before inference started: reading the tile's cloud mask and first strip of imagery from S3 into the machine's memory, with the GPU idle. Near zero where this was fetched during the previous tile |
+| `infer_s` | of those, seconds running inference: batching pixels on the CPU, copying them to the GPU and running the model, which were not timed apart |
 | `t_kept`, `t_s1_asc`, `t_s1_desc` | dates used: optical, ascending radar, descending radar. Empty where the tile was skipped |
 | `valid_px` | pixels embedded |
 
