@@ -36,8 +36,9 @@ These are in two public tables, which need no AWS account. Both join to `gpu_tim
 and `tile`.
 
 - **The registry** (`master/`) has one row per tile-year, with its bounding box in degrees and its median optical count.
-- **The provenance table** (`provenance/shard_dates/`) has one row per tile, sensor and date, with the pixels usable on
-  that date. It gives the inputs the cost formula needs.
+- **The provenance table** (`provenance/shard_dates/`) has one row per run, tile, sensor and date, with the pixels
+  usable on that date. It gives the inputs the cost formula needs. An update adds its own rows for the tiles it changes,
+  so keep one run per tile, as the example does, or dates will be counted twice.
 
 This example puts the formula's inputs beside the measured GPU time, for one zone and year. It reads about two million
 rows.
@@ -50,10 +51,20 @@ ROOT = "s3://tessera-embeddings/v2/dclimate.registry"
 part = f"zone={ZONE}/year={YEAR}/*.parquet"
 opts = {"storage_options": {"aws_region": "us-west-2", "skip_signature": "true"}, "hive_partitioning": False}
 
+registry = (
+    pl.scan_parquet(f"{ROOT}/master/{part}", **opts)
+    .select(
+        "tile",
+        latitude=(pl.col("bbox_south") + pl.col("bbox_north")) / 2,
+        run_id=pl.col("source_runs").list.first(),  # the run that computed the whole tile
+    )
+    .collect()
+)
 optical = pl.col("sensor") == "s2"
 inputs = (
     pl.scan_parquet(f"{ROOT}/provenance/shard_dates/{part}", **opts)
-    .group_by("tile")
+    .join(registry.lazy(), on=["tile", "run_id"])
+    .group_by("tile", "latitude")
     .agg(
         optical_dates=optical.sum(),
         optical_obs=pl.col("valid_px").filter(optical).sum() / TILE_PX,
@@ -61,17 +72,12 @@ inputs = (
     )
     .collect()
 )
-latitude = (
-    pl.scan_parquet(f"{ROOT}/master/{part}", **opts)
-    .select("tile", latitude=(pl.col("bbox_south") + pl.col("bbox_north")) / 2)
-    .collect()
-)
 gpu = (
     pl.read_parquet("gpu_time_per_tile.parquet")
     .filter(pl.col("zone") == ZONE, pl.col("year") == YEAR)
     .with_columns(tile=pl.format("chunk_{}_{}", "row", "col"))
 )
-tiles = gpu.join(inputs, on="tile").join(latitude, on="tile").with_columns(
+tiles = gpu.join(inputs, on="tile").with_columns(
     estimated_s=14.8 + 1.06 * pl.col("optical_obs") + 1.27 * pl.col("radar_obs") + 0.16 * pl.col("optical_dates")
 )
 print(tiles.select("tile", "latitude", "optical_dates", "optical_obs", "radar_obs", "total_s", "estimated_s"))
