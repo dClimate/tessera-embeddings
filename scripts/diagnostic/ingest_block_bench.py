@@ -45,7 +45,7 @@ import zarr
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, INGEST_CHUNKS, INGEST_MANIFEST_SPLIT
 from tessera_embeddings.ingest._pipeline import pipelined
 from tessera_embeddings.ingest.block_load import Block, BlockSpec, DayPlan, count_valid, plan_day, read_block
-from tessera_embeddings.ingest.block_pool import BlockPool
+from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool
 from tessera_embeddings.ingest.live_windows import run_live_windows, windows_for_date
 from tessera_embeddings.ingest.roi import ROIMetadata, _open_roi_mask, read_roi_metadata
 from tessera_embeddings.ingest.solar_days import (
@@ -182,6 +182,7 @@ class _Run:
     spec: BlockSpec
     run_windows: list[Any]
     window_cost: int
+    worker_env: dict[str, str]
     roi_pixels: int = 0
 
     def prepare(self, pool: BlockPool, date: str) -> _Date:
@@ -195,7 +196,7 @@ class _Run:
         return _Date(date, plan, built - started, time.monotonic() - built, valid)
 
 
-def _load_run(args: argparse.Namespace) -> _Run:
+def _load_run(args: argparse.Namespace, worker_env: dict[str, str]) -> _Run:
     roi = read_roi_metadata(args.roi)
     provider, collection = s2_source_for_window(args.start, args.end, (None, None), None, None)
     mid = solar_grouping_longitude(roi)
@@ -210,7 +211,7 @@ def _load_run(args: argparse.Namespace) -> _Run:
     log.info("%d item(s) on %d date(s) in %.0fs", len(owned), len(by_date), time.monotonic() - started)
     cost, windows, _ = run_live_windows(args.roi, overlapped=True)
     spec = BlockSpec(provider=provider, collection=collection, extra_bands=["scl"], source_index=args.provenance)
-    return _Run(args, roi, by_date, spec, windows, cost)
+    return _Run(args, roi, by_date, spec, windows, cost, worker_env)
 
 
 def _write_date(run: _Run, pool: BlockPool, store: str, day: _Date) -> dict[str, Any]:
@@ -253,7 +254,7 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
     store, sampler = f"{run.args.out}/p{processes}/reflectance.zarr", BoxSampler()
     sampler.start()
     launched = time.monotonic()
-    with BlockPool(processes) as pool:
+    with BlockPool(processes, env={**WORKER_ENV, **run.worker_env}) as pool:
         start_s = time.monotonic() - launched
         windows = [(w.y0, w.y1, w.x0, w.x1) for w in run.run_windows]
         run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in _tiles(windows))))
@@ -372,18 +373,21 @@ def main() -> None:
         rows.append(row)
         print("RESULT " + json.dumps(row), flush=True)
 
-    from tessera_embeddings.providers.aws.credentials import iam_icechunk_credentials
+    from tessera_embeddings.providers.aws.credentials import iam_icechunk_credentials, shared_role_credentials
 
     # The production credential path: every fork a worker unpickles resolves the box's role through it.
     on_s3 = args.out.startswith("s3://")
     role = credentials_provider(iam_icechunk_credentials) if on_s3 else contextlib.nullcontext()
-    with role, manifest_split(INGEST_MANIFEST_SPLIT):
+    shared = shared_role_credentials() if on_s3 else contextlib.nullcontext({})
+    with role, shared as worker_env, manifest_split(INGEST_MANIFEST_SPLIT):
         if args.compare:
+            os.environ.update(worker_env)
             _compare(args, emit)
         elif args.reference:
+            os.environ.update(worker_env)  # inherited by the cluster's workers
             _reference(args, emit)
         else:
-            run = _load_run(args)
+            run = _load_run(args, worker_env)
             for processes in map(int, args.processes.split(",")):
                 _sweep(run, processes, emit)
     with fsspec.open(f"{args.out}/results-{int(time.time())}.jsonl", "w") as out:
