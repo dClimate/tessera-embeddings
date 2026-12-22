@@ -13,7 +13,7 @@ version 1.1 of the model is **the v1.1 campaign**.
 | to cost | use | eight in ten estimates fall within |
 |---|---|---|
 | one more global year | **$60,000**: what 2025 cost, $58,000, plus radar for the full year (§2.4). Years with one radar satellite, 2022 to 2024, cost $47,000 | not tested; we suggest a 10% margin (§2.4) |
-| one half-zone for a year | [the per-zone tables](v2-campaign-cost-by-zone.md), which give the cost of 2025 and of an average year | 2025 is measured; other years 7% for more than 1,000 tiles |
+| one half-zone for a year | [the per-zone tables](v2-campaign-cost-by-zone.md), which give the cost of 2025, of a future year and of an average year | 2025 is measured; 2019–2024 7% for more than 1,000 tiles; a future year is not tested |
 | any other set of tiles | the method in §2 | 6% to 30%, by size (§2.4) |
 | an update that fills gaps in existing tiles | §2.6 | not measured on v2: add 25%, or double it for scattered islands |
 
@@ -46,7 +46,7 @@ how it was measured.
 |---|---|---|
 | number of tiles in each zone-year | the per-zone tables; for part of a zone, count its tiles in the [public registry](v2-campaign-cost-data/README.md) | required |
 | share of tiles above 50° latitude, north or south | the per-zone tables | use the zone's share |
-| optical dates, optical observations and radar observations | the per-zone tables. **For a future year use the 2025 table,** not the average. For single tiles, the [public provenance table](v2-campaign-cost-data/README.md) | use the zone's averages, or GPU seconds from §3.2 |
+| optical dates, optical observations and radar observations | the per-zone tables. **For a future year use the 2025 table,** with its full-year radar column, not the average. For single tiles, the [public provenance table](v2-campaign-cost-data/README.md) | use the zone's averages, or GPU seconds from §3.2 |
 | for an update, the share of pixels to fill | the update's plan | cost it at a low and a high share |
 
 ### 2.2 Rates
@@ -110,6 +110,8 @@ cost. The 2025 adjustment was not applied.
   low without the 2025 adjustment. That is why we suggest a 10% margin for a future global year.
 - **Why $60,000 for a future year.** The second radar satellite returned only partway through 2025, which averaged 55
   radar observations per pixel. Two satellites gave about 63 in 2019–2021. By the formula, the other 8 add about $2,300.
+  The effect differs by place, from nothing to 14%, so [the per-zone table](v2-campaign-cost-by-zone.md#2025-and-a-future-year)
+  gives a future-year cost for each half-zone.
 - **The per-zone averages, times the ratio for the year,** give a single year to within about 7% for half-zones above
   1,000 tiles, and 15% for those of 251–1,000.
 
