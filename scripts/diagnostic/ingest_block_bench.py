@@ -1,9 +1,9 @@
 r"""Time the block-worker S2 ingest on one box: the Phase 0 go/no-go for moving ingest off Dask.
 
 Drives the library's own pieces, ``block_load`` and ``block_pool``, over real imagery: one catalogue
-query, then for each process count a fresh store, and for each date a plan, a coverage gate and a
-write that ends in one icechunk commit. The next date is planned and gated while the current one
-writes, as the ingest will do it. One JSON line per date and one per process count go to
+query, then for each process count a fresh store, and for each batch of dates a plan, a coverage gate
+and a write that ends in one icechunk commit. The next batch is planned and gated while the current
+one writes, as the ingest will do it. One JSON line per batch and one per process count go to
 ``<out>/results.jsonl``, with every worker's CPU and wall time, the box's CPU, memory and network,
 the size of a pickled fork and the time spent merging.
 
@@ -44,10 +44,11 @@ import zarr
 
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, INGEST_CHUNKS, INGEST_MANIFEST_SPLIT
 from tessera_embeddings.ingest._pipeline import pipelined
-from tessera_embeddings.ingest.block_load import Block, BlockSpec, DayPlan, count_valid, plan_day, read_block
+from tessera_embeddings.ingest.block_load import Block, BlockSpec, DayPlan, blocks_in, count_valid, plan_day, read_block
 from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool
 from tessera_embeddings.ingest.live_windows import run_live_windows, windows_for_date
 from tessera_embeddings.ingest.roi import ROIMetadata, _open_roi_mask, read_roi_metadata
+from tessera_embeddings.ingest.s2_roi import _group_by_budget
 from tessera_embeddings.ingest.solar_days import (
     normalize_to_solar_day,
     owned_items,
@@ -99,10 +100,9 @@ def _measured(started: tuple[float, float]) -> _Cost:
     )
 
 
-def _gate(job: tuple[str, Block]) -> tuple[int, _Cost]:
-    started = time.monotonic(), time.process_time()
-    roi_path, block = job
-    return count_valid(block, _roi_block(roi_path, block)), _measured(started)
+def _gate(job: tuple[str, Block, int]) -> tuple[int, int]:
+    roi_path, block, i = job
+    return i, count_valid(block, _roi_block(roi_path, block))
 
 
 def _write(job: tuple[str, Block, bytes, int]) -> tuple[bytes, _Cost]:
@@ -166,12 +166,18 @@ class BoxSampler(threading.Thread):
 
 
 @dataclass
-class _Date:
-    date: str
-    plan: DayPlan
+class _Batch:
+    days: list[tuple[str, DayPlan]]
+    """The dates that pass the coverage gate, with their plans."""
+    rejected: int
     build_s: float
     gate_s: float
-    valid: int
+
+    @property
+    def blocks(self) -> list[tuple[int, Block]]:
+        """Every block with its date's position, heaviest first across the whole batch."""
+        jobs = [(i, b) for i, (_, plan) in enumerate(self.days) for b in plan.blocks]
+        return sorted(jobs, key=lambda job: -sum(len(band.sources) for band in job[1].bands.values()))
 
 
 @dataclass
@@ -185,15 +191,36 @@ class _Run:
     worker_env: dict[str, str]
     roi_pixels: int = 0
 
-    def prepare(self, pool: BlockPool, date: str) -> _Date:
-        items, started = self.dates[date], time.monotonic()
+    def windows(self, date: str) -> list[tuple[int, int, int, int]]:
+        """The live windows the date's imagery reaches."""
         narrowed = windows_for_date(
-            self.run_windows, [i.bbox for i in items], self.roi.geobox, window_cost_in_chunks=self.window_cost
+            self.run_windows,
+            [i.bbox for i in self.dates[date]],
+            self.roi.geobox,
+            window_cost_in_chunks=self.window_cost,
         )
-        plan = plan_day(items, self.spec, self.roi.geobox, [(w.y0, w.y1, w.x0, w.x1) for w in narrowed])
-        built = time.monotonic()
-        valid = sum(n for n, _ in pool.run(_gate, ((self.args.roi, b) for b in plan.blocks)))
-        return _Date(date, plan, built - started, time.monotonic() - built, valid)
+        return [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
+
+    def batches(self, processes: int) -> list[list[str]]:
+        """Consecutive dates per commit, up to the block budget; one dense date is a batch alone."""
+        dates = list(self.dates)
+        weights = [len(blocks_in(self.windows(d))) for d in dates]
+        budget = self.args.blocks_per_process * processes
+        return [[dates[i] for i in group] for group in _group_by_budget(weights, self.args.batch_dates, budget)]
+
+    def prepare(self, pool: BlockPool, batch: list[str]) -> _Batch:
+        """Plan a batch's dates and count each one's usable pixels."""
+        started = time.monotonic()
+        plans = [plan_day(self.dates[d], self.spec, self.roi.geobox, self.windows(d)) for d in batch]
+        built, valid = time.monotonic(), [0] * len(batch)
+        for i, n in pool.run(_gate, ((self.args.roi, b, i) for i, plan in enumerate(plans) for b in plan.blocks)):
+            valid[i] += n
+        passing = [
+            (d, plan)
+            for d, plan, n in zip(batch, plans, valid, strict=True)
+            if 100.0 * n / self.roi_pixels >= MIN_COVERAGE
+        ]
+        return _Batch(passing, len(batch) - len(passing), built - started, time.monotonic() - built)
 
 
 def _load_run(args: argparse.Namespace, worker_env: dict[str, str]) -> _Run:
@@ -214,13 +241,13 @@ def _load_run(args: argparse.Namespace, worker_env: dict[str, str]) -> _Run:
     return _Run(args, roi, by_date, spec, windows, cost, worker_env)
 
 
-def _write_date(run: _Run, pool: BlockPool, store: str, day: _Date) -> dict[str, Any]:
-    """One date's blocks into one commit, and what each part of it cost."""
-    started, costs, merge_s, returned = time.monotonic(), [], 0.0, 0
-    with batched_region_writes(store, message=f"date {day.date}") as batch:
-        t_index = batch.append_time_slot(np.datetime64(day.date, "ns"))
+def _write_batch(run: _Run, pool: BlockPool, store: str, ready: _Batch) -> dict[str, Any]:
+    """A batch's blocks into one commit, and what each part of it cost."""
+    started, costs, merge_s, returned, blocks = time.monotonic(), [], 0.0, 0, ready.blocks
+    with batched_region_writes(store, message=f"dates {ready.days[0][0]}..{ready.days[-1][0]}") as batch:
+        slots = [batch.append_time_slot(np.datetime64(date, "ns")) for date, _ in ready.days]
         fork = pickle.dumps(batch.session.fork())
-        for back, cost in pool.run(_write, ((run.args.roi, b, fork, t_index) for b in day.plan.blocks)):
+        for back, cost in pool.run(_write, ((run.args.roi, b, fork, slots[i]) for i, b in blocks)):
             costs.append(cost)
             merging = time.monotonic()
             batch.session.merge(pickle.loads(back))
@@ -228,26 +255,18 @@ def _write_date(run: _Run, pool: BlockPool, store: str, day: _Date) -> dict[str,
         written = time.monotonic()
     done = time.monotonic()
     return {
+        "blocks": len(blocks),
         "write_s": round(written - started, 1),
         "commit_s": round(done - written, 2),
         "merge_s": round(merge_s, 2),
         "fork_kb": round(len(fork) / 1e3, 1),
         "fork_back_kb": round(returned / max(len(costs), 1) / 1e3, 1),
-        "block_pickle_kb": round(float(np.mean([len(pickle.dumps(b)) for b in day.plan.blocks[:20]])) / 1e3, 1),
         "block_cpu_s": round(float(np.mean([c.cpu_s for c in costs])), 2),
         "block_wall_s": round(float(np.mean([c.wall_s for c in costs])), 2),
         "block_wall_max_s": round(max(c.wall_s for c in costs), 1),
         "worker_rss_mb": round(float(np.mean([c.rss_mb for c in costs]))),
         "worker_peak_mb": round(max(c.peak_mb for c in costs)),
     }
-
-
-def _passing(run: _Run, pool: BlockPool) -> Iterator[tuple[_Date, float]]:
-    for day, stall in pipelined(run.dates, functools.partial(run.prepare, pool)):
-        if 100.0 * day.valid / run.roi_pixels >= MIN_COVERAGE:
-            yield day, stall
-        else:
-            log.info("%s fails the coverage gate", day.date)
 
 
 def _worker_env(run: _Run) -> dict[str, str]:
@@ -266,29 +285,38 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
         windows = [(w.y0, w.y1, w.x0, w.x1) for w in run.run_windows]
         run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in _tiles(windows))))
         first = last = time.monotonic()
-        walls = []
-        for day, stall in _passing(run, pool):
-            if not walls:
+        written = 0
+        for ready, stall in pipelined(run.batches(processes), functools.partial(run.prepare, pool)):
+            if ready.rejected:
+                log.info("%d date(s) failed the coverage gate", ready.rejected)
+            if not ready.days:
+                continue
+            if not written:
                 create_empty_store(
-                    store, roi=run.roi, times=np.array([], dtype="datetime64[ns]"), var_dtypes=dict(day.plan.dtypes),
-                    tile_id=run.args.roi, crs=run.roi.native_crs, chunks=INGEST_CHUNKS, baselines={}, manifest=None,
+                    store,
+                    roi=run.roi,
+                    times=np.array([], dtype="datetime64[ns]"),
+                    var_dtypes=dict(ready.days[0][1].dtypes),
+                    tile_id=run.args.roi,
+                    crs=run.roi.native_crs,
+                    chunks=INGEST_CHUNKS,
+                    baselines={},
+                    manifest=None,
                     repo=open_or_create_repo(store)[0],
-                )  # fmt: skip
-            row = _write_date(run, pool, store, day)
+                )
+            row = _write_batch(run, pool, store, ready)
             now = time.monotonic()
-            walls.append(now - last)
+            written += len(ready.days)
             emit(
                 {
-                    "kind": "date",
+                    "kind": "batch",
                     "variant": name,
                     "processes": processes,
-                    "date": day.date,
-                    "blocks": len(day.plan.blocks),
-                    "items": len(run.dates[day.date]),
-                    "build_s": round(day.build_s, 1),
-                    "gate_s": round(day.gate_s, 1),
+                    "dates": [d for d, _ in ready.days],
+                    "build_s": round(ready.build_s, 1),
+                    "gate_s": round(ready.gate_s, 1),
                     "stall_s": round(stall, 1),
-                    "cycle_s": round(walls[-1], 1),
+                    "cycle_s": round(now - last, 1),
                     **row,
                     **sampler.over(last, now),
                 }
@@ -297,12 +325,18 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
     sampler.stop()
     emit(
         {
-            "kind": "sweep", "variant": name, "processes": processes, "store": store, "pool_start_s": round(start_s, 1),
-            "dates": len(walls), "total_s": round(last - first, 1), "s_per_date": round((last - first) / len(walls), 1),
-            "usd_per_date": round((last - first) / len(walls) / 3600 * run.args.usd_per_hour, 4),
+            "kind": "sweep",
+            "variant": name,
+            "processes": processes,
+            "store": store,
+            "pool_start_s": round(start_s, 1),
+            "dates": written,
+            "total_s": round(last - first, 1),
+            "s_per_date": round((last - first) / written, 1),
+            "usd_per_date": round((last - first) / written / 3600 * run.args.usd_per_hour, 4),
             **sampler.over(first, last),
         }
-    )  # fmt: skip
+    )
 
 
 def _tiles(windows: list[tuple[int, int, int, int]]) -> Iterator[tuple[int, int, int, int]]:
@@ -376,6 +410,8 @@ def main() -> None:
     p.add_argument("--end", default="2024-01-07")
     p.add_argument("--out", required=True, help="prefix for the stores and results.jsonl")
     p.add_argument("--processes", default="192", help="comma-separated process counts to sweep")
+    p.add_argument("--blocks-per-process", type=int, default=4, help="a batch's budget, in blocks a process")
+    p.add_argument("--batch-dates", type=int, default=16, help="the most dates one commit holds")
     p.add_argument("--label", default="", help="names this variant's store and rows")
     p.add_argument(
         "--worker-env", action="append", default=[], metavar="K=V", help="override a pool setting; K= drops it"
