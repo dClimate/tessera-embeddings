@@ -154,7 +154,7 @@ The first eight columns were measured in 2025. The share of tiles above 50° is 
 
 The last two are estimates for a year with two radar satellites throughout. **Radar, full year** is the half-zone's 2025
 figure or its 2019–2021 average, whichever is higher. **Cost, future year** adds the GPU time for the extra radar, by the
-formula in the guide. The rise over 2025 runs from nothing to about 14%, and the column adds up to $60,000.
+formula in the guide. The rise over 2025 runs from nothing to about 16%, and the column adds up to $60,000.
 
 | half-zone | tiles | dates | optical | radar | GPU-hours | worker-hours | cost in 2025 | radar, full year | cost, future year |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
