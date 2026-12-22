@@ -250,11 +250,18 @@ def _passing(run: _Run, pool: BlockPool) -> Iterator[tuple[_Date, float]]:
             log.info("%s fails the coverage gate", day.date)
 
 
+def _worker_env(run: _Run) -> dict[str, str]:
+    """The pool's settings with this variant's overrides; an empty value drops the setting."""
+    env = {**WORKER_ENV, **run.worker_env, **dict(pair.split("=", 1) for pair in run.args.worker_env)}
+    return {k: v for k, v in env.items() if v}
+
+
 def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
-    store, sampler = f"{run.args.out}/p{processes}/reflectance.zarr", BoxSampler()
+    name = f"p{processes}" + (f"-{run.args.label}" if run.args.label else "")
+    store, sampler = f"{run.args.out}/{name}/reflectance.zarr", BoxSampler()
     sampler.start()
     launched = time.monotonic()
-    with BlockPool(processes, env={**WORKER_ENV, **run.worker_env}) as pool:
+    with BlockPool(processes, env=_worker_env(run)) as pool:
         start_s = time.monotonic() - launched
         windows = [(w.y0, w.y1, w.x0, w.x1) for w in run.run_windows]
         run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in _tiles(windows))))
@@ -272,16 +279,25 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
             walls.append(now - last)
             emit(
                 {
-                    "kind": "date", "processes": processes, "date": day.date, "blocks": len(day.plan.blocks),
-                    "items": len(run.dates[day.date]), "build_s": round(day.build_s, 1), "gate_s": round(day.gate_s, 1),
-                    "stall_s": round(stall, 1), "cycle_s": round(walls[-1], 1), **row, **sampler.over(last, now),
+                    "kind": "date",
+                    "variant": name,
+                    "processes": processes,
+                    "date": day.date,
+                    "blocks": len(day.plan.blocks),
+                    "items": len(run.dates[day.date]),
+                    "build_s": round(day.build_s, 1),
+                    "gate_s": round(day.gate_s, 1),
+                    "stall_s": round(stall, 1),
+                    "cycle_s": round(walls[-1], 1),
+                    **row,
+                    **sampler.over(last, now),
                 }
-            )  # fmt: skip
+            )
             last = now
     sampler.stop()
     emit(
         {
-            "kind": "sweep", "processes": processes, "store": store, "pool_start_s": round(start_s, 1),
+            "kind": "sweep", "variant": name, "processes": processes, "store": store, "pool_start_s": round(start_s, 1),
             "dates": len(walls), "total_s": round(last - first, 1), "s_per_date": round((last - first) / len(walls), 1),
             "usd_per_date": round((last - first) / len(walls) / 3600 * run.args.usd_per_hour, 4),
             **sampler.over(first, last),
@@ -360,6 +376,10 @@ def main() -> None:
     p.add_argument("--end", default="2024-01-07")
     p.add_argument("--out", required=True, help="prefix for the stores and results.jsonl")
     p.add_argument("--processes", default="192", help="comma-separated process counts to sweep")
+    p.add_argument("--label", default="", help="names this variant's store and rows")
+    p.add_argument(
+        "--worker-env", action="append", default=[], metavar="K=V", help="override a pool setting; K= drops it"
+    )
     p.add_argument("--usd-per-hour", type=float, default=8.34624, help="the box's price (c9g.48xlarge on demand)")
     p.add_argument("--provenance", action="store_true")
     mode = p.add_mutually_exclusive_group()
