@@ -1,5 +1,8 @@
 # Global TESSERA campaign — full cost model
 
+> **To cost new work, use [`v2-campaign-cost.md`](v2-campaign-cost.md).** It records what the v2 campaign cost in December
+> 2026, about $51,600 per global year, and gives the rates. This document covers the v1.1 campaign and the forecast for v2.
+
 **Dated 2026-07-29.** Extends the July-27 ingest cost estimate — which costed **ingest
 only** — to the whole campaign: ingest, inference, assembly, and the permanent output
 store. Nine years × **112 land zones**. The ingest measurements it rests on are recorded in
