@@ -12,8 +12,8 @@ version 1.1 of the model is **the v1.1 campaign**.
 
 | to cost | use | eight in ten estimates fall within |
 |---|---|---|
-| one more global year | **$58,000**, the cost of 2025. Years with one radar satellite, 2022 to 2024, cost $47,000 | not tested; we suggest a 10% margin (§2.4) |
-| one large zone for a year | its row in [the per-zone table](v2-campaign-cost-by-zone.md), times the ratio for the year | 7% |
+| one more global year | **$60,000**: what 2025 cost, $58,000, plus radar for the full year (§2.4). Years with one radar satellite, 2022 to 2024, cost $47,000 | not tested; we suggest a 10% margin (§2.4) |
+| one half-zone for a year | [the per-zone tables](v2-campaign-cost-by-zone.md), which give the cost of 2025 and of an average year | 2025 is measured; other years 7% for more than 1,000 tiles |
 | any other set of tiles | the method in §2 | 6% to 30%, by size (§2.4) |
 | an update that fills gaps in existing tiles | §2.6 | not measured on v2: add 25%, or double it for scattered islands |
 
@@ -44,9 +44,9 @@ how it was measured.
 
 | input | where to find it | if you do not know it |
 |---|---|---|
-| number of tiles in each zone-year | the per-zone table; for part of a zone, count its tiles in the [public registry](v2-campaign-cost-data/README.md) | required |
-| share of tiles above 50° latitude, north or south | the per-zone table | use the zone's share |
-| optical dates, optical observations and radar observations | the per-zone table for an average year; the [public provenance tables](v2-campaign-cost-data/README.md) for single tiles | use the zone's averages, or GPU seconds from §3.2 |
+| number of tiles in each zone-year | the per-zone tables; for part of a zone, count its tiles in the [public registry](v2-campaign-cost-data/README.md) | required |
+| share of tiles above 50° latitude, north or south | the per-zone tables | use the zone's share |
+| optical dates, optical observations and radar observations | the per-zone tables. **For a future year use the 2025 table,** not the average. For single tiles, the [public provenance table](v2-campaign-cost-data/README.md) | use the zone's averages, or GPU seconds from §3.2 |
 | for an update, the share of pixels to fill | the update's plan | cost it at a low and a high share |
 
 ### 2.2 Rates
@@ -83,14 +83,15 @@ the whole zone.
 
 | tiles ingested in the zone-year | tiles below 50° latitude | tiles above 50° |
 |---|---:|---:|
-| up to 250 | 770 | 770 |
+| up to 250 | 770 | 770 (assumed: too few to measure) |
 | 251–1,000 | 570 | 960 |
 | 1,001–3,000 | 370 | 650 |
 | over 3,000 | 295 | 465 |
 
 - **For 2025 or later, add 11% to the worker-seconds.** A third Sentinel-2 satellite supplied images throughout 2025,
   so there are more dates to download.
-- **For a very small zone-year, allow at least 5 worker-hours,** about $1.40. Starting up takes most of the time.
+- **For a zone-year of up to 25 tiles, use 5 worker-hours instead,** about $1.40. Most took 2 to 4, mainly to start up.
+- **Near a boundary between rows, cost both.** Real costs do not jump there.
 
 ### 2.4 How accurate it is
 
@@ -106,36 +107,37 @@ cost. The 2025 adjustment was not applied.
 
 - **These figures assume you know the observations.** A future year's are unknown until it has been imaged.
 - **A new year is harder than a new zone.** Fitted on 2019–2024 and given 2025's observations, the method came out 5%
-  low. That is why we suggest a 10% margin for a future global year.
-- **A year with full radar would cost about $60,000.** In 2025 radar had not fully returned to its level of 2019–2021
-  (§3.1).
-- **The per-zone table** gives a single year to within about 7% for half-zones above 1,000 tiles, and 15% for those of
-  251–1,000. This compares it with the campaign's own years, so a new year may be further out.
+  low without the 2025 adjustment. That is why we suggest a 10% margin for a future global year.
+- **Why $60,000 for a future year.** The second radar satellite returned only partway through 2025, which averaged 55
+  radar observations per pixel. Two satellites gave about 63 in 2019–2021. By the formula, the other 8 add $2,200.
+- **The per-zone averages, times the ratio for the year,** give a single year to within about 7% for half-zones above
+  1,000 tiles, and 15% for those of 251–1,000.
 
 ### 2.5 Worked examples
 
-For `utm35n` in 2025, 20% of the 10,067 tiles are above 50°. They average 78.7 optical and 93.4 radar observations and
-134 optical dates.
+For `utm35n` in 2025, 20% of the 10,067 tiles are above 50°. They average 79 optical and 93 radar observations and 134
+optical dates.
 
 ```text
-GPU seconds per tile = 14.8 + 1.06 × 78.7 + 1.27 × 93.4 + 0.16 × 134 = 238
+GPU seconds per tile = 14.8 + 1.06 × 79 + 1.27 × 93 + 0.16 × 134     = 238
 GPU-hours            = 10,067 × 238 ÷ 3,600                          = 666
 worker-seconds       = (0.80 × 295 + 0.20 × 465) × 1.11              = 365
 worker-hours         = 10,067 × 365 ÷ 3,600                          = 1,021
 cost                 = 666 × $2.14 + 1,021 × $0.275 + 10,067 × $0.0106 = $1,810, against $1,850 measured
 ```
 
-| zone-year | tiles | GPU-hours, estimated and measured | worker-hours, estimated and measured | cost, estimated and measured |
-|---|---:|---:|---:|---:|
-| `utm35n` 2025: dense, Europe to central Africa | 10,067 | 666 / 691 | 1,021 / 970 | $1,810 / $1,850 |
-| `utm35n` 2023: the same with one radar satellite | 10,067 | 472 / 474 | 922 / 761 | $1,370 / $1,330 |
-| `utm20s` 2025: dense, Amazon and Chaco | 7,083 | 290 / 296 | 649 / 578 | $870 / $870 |
-| `utm27n` 2025: sparse, mostly far north | 864 | 50 / 51 | 245 / 322 | $184 / $207 |
-| `utm24n` 2025: Greenland, no radar | 1,046 | 37 / 38 | 210 / 289 | $148 / $173 |
+| zone-year | tiles | optical, radar, dates | GPU-hours, estimated and measured | worker-hours, estimated and measured | cost, estimated and measured |
+|---|---:|---:|---:|---:|---:|
+| `utm35n` 2025: dense, Europe to central Africa | 10,067 | 79, 93, 134 | 666 / 691 | 1,021 / 970 | $1,810 / $1,850 |
+| `utm35n` 2023: the same with one radar satellite | 10,067 | 63, 55, 110 | 472 / 474 | 922 / 761 | $1,370 / $1,330 |
+| `utm20s` 2025: dense, Amazon and Chaco | 7,083 | 57, 43, 113 | 290 / 296 | 649 / 578 | $870 / $870 |
+| `utm27n` 2025: sparse, mostly far north | 864 | 95, 49, 196 | 50 / 51 | 245 / 322 | $184 / $207 |
+| `utm24n` 2025: Greenland, no radar | 1,046 | 75, 0, 209 | 37 / 38 | 210 / 289 | $148 / $173 |
 
 ### 2.6 Updates
 
-**An update that reprocesses whole tiles** is costed as in §2.3. Its zone-years are usually small, so ingest is dear.
+**An update that reprocesses whole tiles** is costed as in §2.3, plus the allowance below. Its zone-years are
+usually small, so ingest costs more per tile.
 
 **An update that fills gaps** in existing tiles still downloads and reads each tile's whole year, but computes only the
 missing pixels. Scale the two observation terms by the share of the tile to be filled:
@@ -157,8 +159,9 @@ GPU-hours and the ingest rows for tiles below 50°. It tests the rates but not t
 | Latin America | 13,029 | 326 | 201 | $1,140 | $1,430 |
 | Latin American islands | 743 | 20 | 35 | $127 | $225 |
 
-**So add 25% to an estimate for hundreds of tiles per zone-year, and double it for scattered islands.** Small, scattered
-work spends more on starting up and on the containers that direct it.
+**So for either kind of update, add 25% to the estimate where zone-years hold hundreds of tiles, and double it for
+scattered islands.** Small, scattered work spends more on starting up and on the containers that direct it. Two updates are
+little evidence, so treat the result as a rough figure.
 
 ### 2.7 Variations
 
@@ -168,8 +171,9 @@ work spends more on starting up and on the containers that direct it.
 - **Provenance only.** $0.0011 per tile-year.
 - **A different GPU price.** Change only the $1.875 in the GPU-hour rate.
 - **Faster or slower inference.** Storage requests follow the tiles, not the hours. Use $1.94 per GPU-hour plus
-  $0.0088 per tile-year in place of $2.14. About 10% of GPU time is spent waiting for data, and a faster GPU will not
-  shorten that.
+  $0.0088 per tile-year in place of $2.14. About 10% of GPU time is spent waiting for data, which a faster GPU will
+  not shorten: new GPU-hours = old GPU-hours × (0.1 + 0.9 ÷ speed-up), where a speed-up of 1.3 means 30% more tiles in
+  each hour of model time. If the price changes too, add the difference to the $1.94.
 - **Mosaics kept longer or shorter than 3.2 days.** Add or subtract $0.0027 per tile-year for each day.
 - **Finishing sooner.** Adding machines does not raise the cost, as long as AWS can supply them. A global year is 17,300
   to 19,600 GPU-hours: about two days on this campaign's average of 377 GPUs.
@@ -182,7 +186,7 @@ work spends more on starting up and on the containers that direct it.
 - **Other imagery, or another region.** These costs are for the sources v2 used, read from machines in `us-west-2`.
 - **Another rule for which pixels to embed.** v2 embeds every pixel with at least one optical observation.
 
-## 3. What makes a tile-year cheap or expensive
+## 3. What drives the cost of a tile-year
 
 **Radar coverage matters most, then latitude, then how many tiles the zone holds.** GPU time was measured on every
 tile. Ingest was measured on every zone-year, retries included, and shared among its tiles by their dates.
@@ -207,9 +211,9 @@ more than inference and ingest added together.
 
 - **2022 to 2024 are cheap because radar was sparse.** The satellite Sentinel-1B failed in December 2021, which cut
   radar observations by about 40%. That accounts for all of the fall in GPU time.
-- **2025 is dearest.** Sentinel-1C brought much of the radar back. A third optical satellite, Sentinel-2C, was also
+- **2025 cost the most.** Sentinel-1C brought much of the radar back. A third optical satellite, Sentinel-2C, was also
   supplying images, and optical observations rose by 16%.
-- **Cost a future year from 2025, not from the average.**
+- **Cost a future year from 2025, not from the average,** and allow for a full year of radar (§2.4).
 
 ### 3.2 Latitude
 
@@ -222,10 +226,10 @@ more than inference and ingest added together.
 | 60–70° | 10% | 167 | 40% | 66 | 46 | 171 | $102 | $42 | **$154** |
 | above 70° | 4% | 206 | 44% | 89 | 12 | 159 | $95 | $53 | **$158** |
 
-- **Low latitudes are cheapest.** Satellite orbits overlap least there, so there are fewest dates, and near the
-  equator cloud leaves few of them usable.
-- **Mid latitudes have the dearest GPU time.** Radar is densest at 30–50° north, above all over Europe.
-- **High latitudes have the dearest ingest.** Overlapping orbits more than double the dates, and all are downloaded.
+- **Low latitudes are cheapest.** Satellite orbits overlap least there, so there are fewest dates to download and
+  read. The band covers both cloudy forest near the equator and clear desert.
+- **Mid latitudes need the most GPU time.** Radar is densest at 30–50° north, above all over Europe.
+- **High latitudes cost the most to ingest.** Overlapping orbits more than double the dates, and all are downloaded.
   GPU time does not follow, because only about 40% of a tile is clear on a typical date and radar is sparse.
 
 ### 3.3 Dense and sparse zones
@@ -249,7 +253,7 @@ By the number of tiles in the zone-year.
 - **Sparse zones barely matter to a campaign.** The 42 half-zones with up to 1,000 tiles are 4.3% of its cost.
   They matter to an island or coastal update, where ingest can cost as much as inference.
 
-The two effects combine, and sparse high-latitude zones are the dearest per tile (all-in per 1,000 tiles):
+The two effects combine, and sparse high-latitude zones cost the most per tile (all-in per 1,000 tiles):
 
 | | sparse, up to 1,000 tiles | medium, 1,001–6,000 | dense, over 6,000 |
 |---|---:|---:|---:|
@@ -273,7 +277,7 @@ Mean GPU seconds per tile, with ingest worker-seconds in brackets.
   at any cloudiness.
 - **Cloud lowers GPU time but not ingest.** With other things equal, a pixel usable on 70% rather than 30% of 110
   dates adds 47 GPU seconds. The table shows a smaller effect because cloudy places tend to be at high latitudes,
-  where there are more dates. That is also why ingest is dearest in the cloudy rows: it follows the dates.
+  where there are more dates. That is also why ingest costs most in the cloudy rows: it follows the dates.
 - **Do not cost from tokens per second.** Model throughput is often quoted as dates × pixels per second, but that counts
   dates on which most pixels were cloudy. By that measure a GPU handles 5.3 million a second on tiles 10–20% clear and
   3.3 million on tiles over 90% clear. The campaign average is 4.15 million.
@@ -330,7 +334,8 @@ $0.40 per million; storage $0.023, $0.022 and $0.021 per GB-month in its three t
 ## 5. Against v1.1 and the forecast
 
 Costs are per global year. v1.1 is from [`campaign-cost-model.md`](campaign-cost-model.md) §12, and the forecast from its
-§13. v1.1 cost $0.255 per tile-year and v2 cost $0.134.
+§13. v1.1 cost $0.255 per tile-year and v2 cost $0.134. Lines are rounded, so they may not add up exactly
+to the totals.
 
 | line | v1.1 measured | v2 forecast | **v2 measured** |
 |---|---:|---:|---:|
@@ -347,7 +352,7 @@ Costs are per global year. v1.1 is from [`campaign-cost-model.md`](campaign-cost
   covered different years, and embedded pixels with a single optical observation, which v1.1 did not. More than half
   of v1.1's GPU-hours were on the slower g5.2xlarge.
 - **Storage came in below forecast** because mosaics were consumed sooner.
-- **Requests are the one line that rose,** and they came in 60% above forecast. Reads per tile-year roughly doubled,
+- **Only requests cost more than in v1.1,** and they were 60% above forecast. Reads per tile-year roughly doubled,
   from 9,200 to 17,900.
 
 ## 6. Waste, and what a cleaner run would save
