@@ -109,7 +109,7 @@ cost. The 2025 adjustment was not applied.
 - **A new year is harder than a new zone.** Fitted on 2019–2024 and given 2025's observations, the method came out 5%
   low without the 2025 adjustment. That is why we suggest a 10% margin for a future global year.
 - **Why $60,000 for a future year.** The second radar satellite returned only partway through 2025, which averaged 55
-  radar observations per pixel. Two satellites gave about 63 in 2019–2021. By the formula, the other 8 add $2,200.
+  radar observations per pixel. Two satellites gave about 63 in 2019–2021. By the formula, the other 8 add about $2,300.
 - **The per-zone averages, times the ratio for the year,** give a single year to within about 7% for half-zones above
   1,000 tiles, and 15% for those of 251–1,000.
 
