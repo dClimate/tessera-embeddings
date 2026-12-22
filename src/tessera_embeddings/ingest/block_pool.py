@@ -60,10 +60,13 @@ WORKER_ENV = {
     # cannot stop the other's I/O. Icechunk's `max_concurrent_requests` is NOT lowered to match: at 1
     # it deadlocks.
     "TOKIO_WORKER_THREADS": "2",
-    # Block-sized buffers go back to the OS when freed, instead of staying in per-thread arenas that
-    # never shrink, which over a long-lived worker grows by gigabytes.
-    "MALLOC_ARENA_MAX": "2",
-    "MALLOC_MMAP_THRESHOLD_": str(1 << 20),
+    # Keep freed image buffers for the next block. By default glibc maps each one afresh and unmaps it on
+    # free, and faulting in and zeroing those pages was a quarter of a dense block's CPU. A process then
+    # holds its peak, about 0.9 GB, so the process count is what bounds the box's memory. One arena,
+    # because only the main heap can hold a buffer this size without a mapping of its own.
+    "MALLOC_MMAP_MAX_": "0",
+    "MALLOC_TRIM_THRESHOLD_": str(4 << 30),
+    "MALLOC_ARENA_MAX": "1",
 }
 
 #: No block finished for this long, with some in flight, and the pool is wedged. The same one-sided
