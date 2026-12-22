@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import os
 import pickle
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -40,7 +43,6 @@ from tessera_embeddings.ingest.boa_offset import OffsetDecision, source_decision
 from tessera_embeddings.ingest.stac import (
     BoaOffsetParser,
     HeterogeneousProducerError,
-    _forget_cached_object,
     _SourceDriver,
     collection_harmonisation,
     load_stac_items,
@@ -522,6 +524,18 @@ class TestASourceReadIsRetried:
             self._load([item], monkeypatch, tiles=1)
         assert {href.rsplit(":", 1)[0] for href in loader_failures.drain_local()} == {item.assets["blue"].href}
 
-    def test_forgetting_a_remote_object_reaches_gdal(self) -> None:
-        """The cache clear goes through ctypes, so a renamed GDAL symbol would fail only at a failed read."""
-        _forget_cached_object("https://example.invalid/T15_B02.tif?sig=1")
+    def test_a_retry_looks_a_failed_host_up_again(self) -> None:
+        """Curl remembers a failed lookup, so without the clear every retry fails on the first one's answer."""
+        source = (
+            "import rasterio\n"
+            "from tessera_embeddings.ingest.stac import _forget_remote_state\n"
+            "for clear in (False, False, True):\n"
+            "    if clear: _forget_remote_state()\n"
+            "    try: rasterio.open('https://tessera-no-such-host.invalid/B02.tif')\n"
+            "    except rasterio.errors.RasterioIOError: pass\n"
+        )
+        env = {**os.environ, "CPL_CURL_VERBOSE": "YES", "GDAL_HTTP_MAX_RETRY": "0"}
+        done = subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, timeout=60)
+        assert done.stderr.count("Store negative name resolve") == 2, (
+            "one lookup for two opens, then one after the clear"
+        )

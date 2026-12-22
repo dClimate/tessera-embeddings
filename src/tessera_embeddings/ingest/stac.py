@@ -882,15 +882,17 @@ class BoaOffsetParser(SourceParser):
 _SOURCE_READ_TRIES = 4
 
 
-def _forget_cached_object(uri: str) -> None:
-    """Drop what GDAL cached about the remote object ``uri``, so the next open asks the server again.
+def _forget_remote_state() -> None:
+    """Drop everything GDAL and curl remember about remote objects and hosts, so a retry asks again.
 
-    A failed open can leave the object's size cached as zero, and every later open of it in this
-    process then reports an unrecognised format without a request. Called through the GDAL that
-    rasterio links, as :mod:`tessera_embeddings.ingest.loader_failures` does.
+    Two things they remember turn a passing failure into a lasting one. A failed open can leave the
+    object's size cached as zero, and later opens then report an unrecognised format without a
+    request. And curl caches a failed name lookup, so for some 30 s, longer than this ladder, every
+    open in the process fails on the remembered answer without a new query. Clearing one object
+    leaves the second in place. Called through the GDAL that rasterio links, as
+    :mod:`tessera_embeddings.ingest.loader_failures` does.
     """
-    if uri.startswith(("http://", "https://")):
-        ctypes.CDLL(rasterio._base.__file__).VSICurlPartialClearCache(f"/vsicurl/{uri}".encode())
+    ctypes.CDLL(rasterio._base.__file__).VSICurlClearCache()
 
 
 class _SourceReader(RioReader):
@@ -922,9 +924,9 @@ class _SourceReader(RioReader):
         a connection lost while it reads a file's header is reported as the file being in no
         supported format, and logged nowhere. Retried here, one failure costs this source a few
         seconds; raised, it costs a retry of the whole write, every source of every date in it.
-        Each retry re-signs the URL and clears what GDAL cached about the object. The last failure
-        is raised unchanged, so every verdict on it is the one it had before. See
-        ``context_docs/ingest/source-read-failures.md``, Cause 13.
+        Each retry re-signs the URL and clears what GDAL and curl remember (:func:`_forget_remote_state`).
+        The last failure is raised unchanged, so every verdict on it is the one it had before. See
+        ``context_docs/ingest/source-read-failures.md``, Causes 13 and 15.
         """
         for attempt in range(1, _SOURCE_READ_TRIES + 1):
             self._src = replace(self._src, uri=sign_azure_href(self._src.uri))
@@ -935,7 +937,7 @@ class _SourceReader(RioReader):
             except RasterioError:
                 if last:
                     raise
-                _forget_cached_object(self._src.uri)
+                _forget_remote_state()
                 logger.warning(
                     "Source read failed (try %d of %d), retrying: %s",
                     attempt,

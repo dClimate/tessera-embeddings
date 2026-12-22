@@ -60,6 +60,10 @@ WORKER_ENV = {
     # cannot stop the other's I/O. Icechunk's `max_concurrent_requests` is NOT lowered to match: at 1
     # it deadlocks.
     "TOKIO_WORKER_THREADS": "2",
+    # A dropped DNS query is asked again after 1 s, up to ten times. The VPC resolver drops queries past
+    # 1024 packets/s from one machine, which a box's workers reach when they all start reading, and
+    # glibc's default gives up after two 5 s waits.
+    "RES_OPTIONS": "timeout:1 attempts:10",
     # Keep freed image buffers for the next block. By default glibc maps each one afresh and unmaps it on
     # free, and faulting in and zeroing those pages was a quarter of a dense block's CPU. A process then
     # holds its peak, about 0.9 GB, so the process count is what bounds the box's memory. One arena,
