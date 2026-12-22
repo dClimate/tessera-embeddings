@@ -570,6 +570,19 @@ def normalize_odc_dims(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
+def bands_and_resampling(
+    config: CollectionConfig, extra_bands: list[str] | None, resampling: str
+) -> tuple[list[str], str | dict[str, str]]:
+    """Every band a load reads, primary bands first, and how each is resampled.
+
+    Extra bands are always read nearest-neighbour, whatever ``resampling`` says: they are categorical.
+    """
+    bands = [*config.bands, *(extra_bands or ())]
+    if not extra_bands or resampling == "nearest":
+        return bands, resampling
+    return bands, {**dict.fromkeys(config.bands, resampling), **dict.fromkeys(extra_bands, "nearest")}
+
+
 def _load_from_stac(
     items: list[Any],
     collection_config: CollectionConfig,
@@ -630,18 +643,7 @@ def _load_from_stac(
 
     load_chunks = chunks_to_odc(chunks if chunks is not None else INGEST_CHUNKS)
 
-    # Merge extra bands with primary bands
-    all_bands = list(collection_config.bands)
-    if extra_bands:
-        all_bands.extend(extra_bands)
-
-    # Build per-band resampling dict if extra bands need different resampling
-    if extra_bands and resampling != "nearest":
-        resampling_dict: dict[str, str] = dict.fromkeys(collection_config.bands, resampling)
-        resampling_dict.update(dict.fromkeys(extra_bands, "nearest"))
-        effective_resampling: str | dict[str, str] = resampling_dict
-    else:
-        effective_resampling = resampling
+    all_bands, effective_resampling = bands_and_resampling(collection_config, extra_bands, resampling)
 
     load_kwargs: dict[str, Any] = {
         "bands": all_bands,
@@ -1011,7 +1013,12 @@ class _SourceDriver(RioDriver):
 
     def open(self, src: Any, ctx: Any) -> RioReader:  # noqa: ANN401 — odc's RasterSource/LocalContext
         """Open ``src`` as a rio reader that corrects or packs its own pixels."""
-        return _SourceReader(src, ctx)
+        return source_reader(src, ctx)
+
+
+def source_reader(src: Any, ctx: Any) -> RioReader:  # noqa: ANN401 — odc's RasterSource/LocalContext
+    """A reader that applies whatever the parser stamped on ``src``; a plain rio read where it stamped nothing."""
+    return _SourceReader(src, ctx)
 
 
 # =============================================================================
@@ -1725,71 +1732,73 @@ def query_stac_items(
     return items, baselines
 
 
-# jscpd:ignore-start: explicit keyword signature and Args, mirroring the per-collection loader it wraps
-def load_stac_items(
+@dataclass(frozen=True)
+class LoadSelection:
+    """What one load reads, decided before any graph or block exists: see :func:`select_for_load`."""
+
+    collection: str
+    config: CollectionConfig
+    items: list[Any]
+    """The copies to fuse, in the order given, each stamped with its fusion position if indexed."""
+    index_asset: str | None
+    """The source-index band, or ``None`` when the load records no index."""
+    parser: SourceParser | None
+    """Stamps each source with its offset and position as odc parses it; ``None`` when neither applies."""
+
+    @property
+    def driver(self) -> "_SourceDriver | None":
+        """The reader driver that applies what ``parser`` stamped, or ``None`` for odc's own."""
+        return None if self.parser is None else _SourceDriver(self.parser)
+
+    def index_native(self) -> tuple[np.dtype, float] | None:
+        """The index band's published dtype and fill, for splitting it from the index. Known once parsed."""
+        if self.index_asset is None or self.parser is None or (native := self.parser.native) is None:
+            return None
+        return np.dtype(native.data_type or _ODC_FALLBACK_DTYPE), _native_fill(native)
+
+    def report_offsets(self) -> None:
+        """Say how many sources the offset reached. Call once odc has parsed the items."""
+        if isinstance(self.parser, BoaOffsetParser) and not self.parser.stamped:
+            # The no-silent-no-op check: a correction that reaches no source corrects nothing and
+            # produces plausible pixels 1000 too high. A warning rather than an error, because a
+            # caller that replaces the loader also reports zero and must not be failed for it — and
+            # the failure cannot be silent anywhere else, since an unclassifiable source refuses and
+            # an unresolvable band name fails the load.
+            logger.warning(
+                "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
+                "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
+                self.collection,
+                len(self.items),
+                self.config.baseline_threshold,
+                abs(self.config.baseline_offset),
+            )
+        elif isinstance(self.parser, BoaOffsetParser):
+            logger.info(
+                "BOA offset decided per source for %s: %d of %d reflectance source(s) owed the %d offset.",
+                self.collection,
+                self.parser.owed,
+                self.parser.stamped,
+                self.config.baseline_offset,
+            )
+
+
+def select_for_load(
     items: list[Any],
     provider: str,
     collection: str,
+    *,
     baselines: dict[str, int] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
-    chunks: dict[str, int] | None = None,
     extra_bands: list[str] | None = None,
-    resampling: str = "bilinear",
-    crs: str | None = None,
-    resolution: int | None = None,
-    post_load_fn: Callable[[xr.Dataset], xr.Dataset] | None = None,
-    groupby: str = "solar_day",
-    geobox: GeoBox | None = None,
     selection_label: str | None = None,
     source_index: bool = False,
-) -> xr.Dataset:
-    """Load STAC items into an xarray Dataset with corrections applied.
+) -> LoadSelection:
+    """Reduce ``items`` to the copies to fuse, stamp their fusion positions, and build their parser.
 
-    Wraps ``_load_from_stac`` and adds baseline correction and post-load transforms. The load half
-    of ``ingest_tile``; pair with ``query_stac_items`` for the full workflow.
-
-    Args:
-        items: pystac Items to load; must be non-empty.
-        provider: Provider name (e.g. "earth-search").
-        collection: Collection alias (e.g. "sentinel-2-l2a").
-        baselines: Date -> baseline map. PROVENANCE only — the correction is derived from
-            ``items``, so this decides no pixel.
-        bbox: Optional bounding box for spatial subsetting.
-        chunks: Optional chunk sizes for odc.stac.load.
-        extra_bands: Additional bands to load (e.g. ``["scl"]``).
-        resampling: Resampling for primary bands, default "bilinear".
-        crs: Explicit CRS override for odc.stac.load.
-        resolution: Pixel resolution override, in metres.
-        post_load_fn: Optional function applied after loading and correction.
-        groupby: Must be "solar_day" — :func:`_load_from_stac` rejects anything else and says why.
-        geobox: Optional output grid specification.
-        selection_label: What to call this call's area in the duplicate-selection audit log. A
-              caller that queried by TILE must pass one, since the tile id never reaches this
-              function and concurrent same-collection tile ingests otherwise log identical lines.
-              Defaults to the bbox, which is per region of interest.
-        source_index: Also return the per-pixel source index as a ``source_index`` variable, built
-              from the collection's ``source_index_band`` as it is read
-              (:mod:`~tessera_embeddings.ingest.provenance`). Every item loaded is stamped with
-              its fusion position, which is how a caller lists the granules behind each slot.
-
-    Returns:
-        The corrected xarray Dataset.
-
-    Expects items that have already passed ``normalize_to_solar_day`` and, for a collection whose
-    harmonisation varies by item, duplicate selection — both of which :func:`query_stac_items`
-    does. Selection runs again below, idempotently, because the documented ``query_stac_items``
-    -> ``load_stac_items`` workflow is the one path that has had neither; it groups by
-    ``solar_day_of``, which refuses an un-normalised item rather than deriving a
-    plausible-looking wrong day from its UTC stamp.
-
-    **A refusal belongs to the ITEM LIST this is called with, not to a day inside it.**
-    ``HeterogeneousProducerError`` is raised while ``odc.stac.load`` parses that list
-    synchronously, so it abandons the whole call. Pass ONE SOLAR DAY at a time wherever a day that
-    cannot be decided should be skipped alone — which is what ``s2_roi`` does. A multi-day list
-    handed straight to this function forfeits every day in it, sound or not.
-
+    The part of a load that is decided over the whole day, shared by the lazy load
+    (:func:`load_stac_items`, whose arguments these are) and the block planner
+    (:func:`~tessera_embeddings.ingest.block_load.plan_day`).
     """
-    # jscpd:ignore-end
     collection_config = _get_collection_config(provider, collection)
 
     # Gated on there BEING an offset decision, not on the producer varying between items: both are
@@ -1862,10 +1871,87 @@ def load_stac_items(
             collection_harmonisation(collection_config),
             index_asset,
         )
+    return LoadSelection(collection, collection_config, items, index_asset, parser)
 
-    data = _load_from_stac(
+
+# jscpd:ignore-start: explicit keyword signature and Args, mirroring the per-collection loader it wraps
+def load_stac_items(
+    items: list[Any],
+    provider: str,
+    collection: str,
+    baselines: dict[str, int] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+    chunks: dict[str, int] | None = None,
+    extra_bands: list[str] | None = None,
+    resampling: str = "bilinear",
+    crs: str | None = None,
+    resolution: int | None = None,
+    post_load_fn: Callable[[xr.Dataset], xr.Dataset] | None = None,
+    groupby: str = "solar_day",
+    geobox: GeoBox | None = None,
+    selection_label: str | None = None,
+    source_index: bool = False,
+) -> xr.Dataset:
+    """Load STAC items into an xarray Dataset with corrections applied.
+
+    Wraps ``_load_from_stac`` and adds baseline correction and post-load transforms. The load half
+    of ``ingest_tile``; pair with ``query_stac_items`` for the full workflow.
+
+    Args:
+        items: pystac Items to load; must be non-empty.
+        provider: Provider name (e.g. "earth-search").
+        collection: Collection alias (e.g. "sentinel-2-l2a").
+        baselines: Date -> baseline map. PROVENANCE only — the correction is derived from
+            ``items``, so this decides no pixel.
+        bbox: Optional bounding box for spatial subsetting.
+        chunks: Optional chunk sizes for odc.stac.load.
+        extra_bands: Additional bands to load (e.g. ``["scl"]``).
+        resampling: Resampling for primary bands, default "bilinear".
+        crs: Explicit CRS override for odc.stac.load.
+        resolution: Pixel resolution override, in metres.
+        post_load_fn: Optional function applied after loading and correction.
+        groupby: Must be "solar_day" — :func:`_load_from_stac` rejects anything else and says why.
+        geobox: Optional output grid specification.
+        selection_label: What to call this call's area in the duplicate-selection audit log. A
+              caller that queried by TILE must pass one, since the tile id never reaches this
+              function and concurrent same-collection tile ingests otherwise log identical lines.
+              Defaults to the bbox, which is per region of interest.
+        source_index: Also return the per-pixel source index as a ``source_index`` variable, built
+              from the collection's ``source_index_band`` as it is read
+              (:mod:`~tessera_embeddings.ingest.provenance`). Every item loaded is stamped with
+              its fusion position, which is how a caller lists the granules behind each slot.
+
+    Returns:
+        The corrected xarray Dataset.
+
+    Expects items that have already passed ``normalize_to_solar_day`` and, for a collection whose
+    harmonisation varies by item, duplicate selection — both of which :func:`query_stac_items`
+    does. Selection runs again below, idempotently, because the documented ``query_stac_items``
+    -> ``load_stac_items`` workflow is the one path that has had neither; it groups by
+    ``solar_day_of``, which refuses an un-normalised item rather than deriving a
+    plausible-looking wrong day from its UTC stamp.
+
+    **A refusal belongs to the ITEM LIST this is called with, not to a day inside it.**
+    ``HeterogeneousProducerError`` is raised while ``odc.stac.load`` parses that list
+    synchronously, so it abandons the whole call. Pass ONE SOLAR DAY at a time wherever a day that
+    cannot be decided should be skipped alone — which is what ``s2_roi`` does. A multi-day list
+    handed straight to this function forfeits every day in it, sound or not.
+
+    """
+    # jscpd:ignore-end
+    selection = select_for_load(
         items,
-        collection_config,
+        provider,
+        collection,
+        baselines=baselines,
+        bbox=bbox,
+        extra_bands=extra_bands,
+        selection_label=selection_label,
+        source_index=source_index,
+    )
+    data = _load_from_stac(
+        selection.items,
+        selection.config,
         bbox=bbox,
         chunks=chunks,
         extra_bands=extra_bands,
@@ -1874,38 +1960,14 @@ def load_stac_items(
         groupby=groupby,
         resolution=resolution,
         geobox=geobox,
-        driver=None if parser is None else _SourceDriver(parser),
+        driver=selection.driver,
     )
 
-    if isinstance(parser, BoaOffsetParser) and not parser.stamped:
-        # The no-silent-no-op check: a correction that reaches no source corrects nothing and
-        # produces plausible pixels 1000 too high. A warning rather than an error, because a
-        # caller that replaces the loader also reports zero and must not be failed for it — and
-        # the failure cannot be silent anywhere else, since an unclassifiable source refuses and
-        # an unresolvable band name fails the load.
-        logger.warning(
-            "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
-            "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
-            collection,
-            len(items),
-            collection_config.baseline_threshold,
-            abs(collection_config.baseline_offset),
-        )
-    elif isinstance(parser, BoaOffsetParser):
-        logger.info(
-            "BOA offset decided per source for %s: %d of %d reflectance source(s) owed the %d offset.",
-            collection,
-            parser.owed,
-            parser.stamped,
-            collection_config.baseline_offset,
-        )
+    selection.report_offsets()
 
     index: xr.DataArray | None = None
-    if index_asset is not None and parser is not None and parser.native is not None:
-        native = parser.native
-        data[index_asset], index = unpack(
-            data[index_asset], np.dtype(native.data_type or _ODC_FALLBACK_DTYPE), _native_fill(native)
-        )
+    if (native := selection.index_native()) is not None:
+        data[selection.index_asset], index = unpack(data[selection.index_asset], *native)
 
     if post_load_fn is not None:
         data = post_load_fn(data)
