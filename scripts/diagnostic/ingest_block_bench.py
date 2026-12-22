@@ -404,7 +404,9 @@ def main() -> None:
             os.environ.update(worker_env)
             _compare(args, emit)
         elif args.reference:
-            os.environ.update(worker_env)  # inherited by the cluster's workers
+            # Inherited by the cluster's workers. GDAL's threads are a fleet worker's four: the library asks
+            # for one per CPU, which on this box is 192 a worker, and their lookups exhaust the box's DNS.
+            os.environ.update(worker_env, GDAL_NUM_THREADS="4")
             _reference(args, emit)
         else:
             run = _load_run(args, worker_env)
