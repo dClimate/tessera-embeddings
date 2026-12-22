@@ -430,6 +430,20 @@ def read_local_refusals() -> list[tuple[float, str]]:
         return [(now - at, message) for at, message in _refused]
 
 
+def absorb_evidence(hrefs: Iterable[str], refusals: Iterable[tuple[float, str]]) -> None:
+    """Record here what a worker process recorded about a read that failed there.
+
+    ``refusals`` are ``(age, message)`` as :func:`read_local_refusals` gives them, so no clock is
+    compared between processes.
+    """
+    now = time.monotonic()
+    with _lock:
+        _aborted.extend(hrefs)
+        merged = sorted({*_refused, *((now - age, message) for age, message in refusals)})
+        _refused.clear()
+        _refused.extend(merged)
+
+
 #: Exception classes whose cause cannot be serialised out of the worker that raised it, and the one line to extend
 #: when another turns up. One entry suffices because every read-only ``args`` in the read stack belongs to a
 #: ``CPLE_BaseError`` subclass — a census rather than a guess, recorded in the design doc. Patching the base covers

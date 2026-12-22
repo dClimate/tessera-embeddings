@@ -345,7 +345,7 @@ def _await_forks(
     return [future.result() for future in futures]
 
 
-def _terminate_pool(ex: ProcessPoolExecutor) -> None:
+def terminate_pool(ex: ProcessPoolExecutor) -> None:
     """Tear a fork pool down without waiting on it, then kill whatever is still alive.
 
     Never joined, even on the clean path: a worker's fork is already the parent's, so
@@ -416,7 +416,7 @@ def _fork_stall_watchdog(
             stalled_min = (time.monotonic() - last_change) / 60.0
             stalled.set()
             with suppress(Exception):
-                _terminate_pool(ex)
+                terminate_pool(ex)
             with suppress(Exception):
                 logger.critical(
                     "ASSEMBLY FORK PHASE STALLED: no shard progress for %.0f min (%d shards "
@@ -554,8 +554,8 @@ def run_forked(
                 )
         finally:
             # A `finally` rather than an enumeration of exits, so a path added later cannot leak
-            # the pool. See `_terminate_pool` for why the clean path terminates too.
-            _terminate_pool(ex)
+            # the pool. See `terminate_pool` for why the clean path terminates too.
+            terminate_pool(ex)
 
     # NO FINAL CATCH-UP HERE: it would sit outside `ticking` with nothing bounding it. The
     # residual is at most one CATCH_UP_INTERVAL_S of commits, which the commit's own rebase

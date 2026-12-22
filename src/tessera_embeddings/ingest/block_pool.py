@@ -1,0 +1,282 @@
+"""A long-lived pool of worker processes for one ingest leg's blocks.
+
+One process reads one block at a time, from source read to stored object, so the pool is both the
+leg's parallelism and its memory bound. What a plain ``ProcessPoolExecutor`` lacks for that, and this
+adds:
+
+* **Settings for many processes on one box.** GDAL, zarr, icechunk and glibc each size a cache or a
+  thread pool for a process that owns the machine (:data:`WORKER_ENV`).
+* **Failures that keep their reason.** Pickling an exception drops its ``__cause__``, which is where
+  a read failure says why, so a failed block sends its whole chain, with the object it gave up on and
+  the refusals GDAL only logged (:mod:`~tessera_embeddings.ingest.loader_failures`).
+* **An end to every wait.** A pool that finishes nothing for ``stall_timeout_s`` is killed, as is one
+  that lost a process. It is rebuilt once, for the caller's retry; the second loss is final.
+
+Workers are **spawned**, never forked: forking after icechunk and zarr have started their threads
+deadlocks the children.
+"""
+
+from __future__ import annotations
+
+import logging
+import multiprocessing
+import os
+import pickle
+import threading
+import time
+import traceback
+from collections.abc import Callable, Generator, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import zarr
+
+from tessera_embeddings.config.environment import configure_gdal_environment
+from tessera_embeddings.ingest.loader_failures import (
+    absorb_evidence,
+    drain_local,
+    install_capture,
+    keep_causes_picklable,
+    read_local_refusals,
+)
+from tessera_embeddings.storage.shard_writer import terminate_pool
+
+logger = logging.getLogger(__name__)
+
+#: The environment every worker starts in. Set before the process exists, because glibc, GDAL and
+#: the storage library's runtime read theirs once, at or soon after start.
+WORKER_ENV = {
+    # MB. A block's sources are read once each, so the cache has little to hit, and the 1024 MB a
+    # single large worker uses would come to 240 GB across 240 processes.
+    "GDAL_CACHEMAX": "64",
+    # One process is one core's work. "ALL_CPUS" would give each of them a thread per core of the box.
+    "GDAL_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    # Icechunk's runtime, which otherwise starts a thread per core. Two, so one blocked thread
+    # cannot stop the other's I/O. Icechunk's `max_concurrent_requests` is NOT lowered to match: at 1
+    # it deadlocks.
+    "TOKIO_WORKER_THREADS": "2",
+    # Block-sized buffers go back to the OS when freed, instead of staying in per-thread arenas that
+    # never shrink, which over a long-lived worker grows by gigabytes.
+    "MALLOC_ARENA_MAX": "2",
+    "MALLOC_MMAP_THRESHOLD_": str(1 << 20),
+}
+
+#: No block finished for this long, with some in flight, and the pool is wedged. The same one-sided
+#: choice as the assembly's :data:`~tessera_embeddings.storage.shard_writer.FORK_STALL_TIMEOUT_S`:
+#: far past the slowest block, whose every read may be retried, because erring long costs little.
+STALL_TIMEOUT_S = 1800.0
+
+#: How often a wait checks for a stall.
+_POLL_S = 5.0
+
+
+class PoolLostError(RuntimeError):
+    """The pool died or stalled, so every block in flight is lost and the write must be retried."""
+
+
+@dataclass(frozen=True)
+class _Failed:
+    """A block's failure in a form that survives pickling whole."""
+
+    chain: list[tuple[bytes, bool]]
+    """Each exception, outermost first, and whether the next one is its ``__cause__`` (else ``__context__``)."""
+    trace: str
+    hrefs: list[str]
+    refusals: list[tuple[float, str]]
+
+
+def _pickled(exc: BaseException) -> bytes:
+    """``exc`` alone, or a stand-in naming its type and message if it cannot make the round trip."""
+    try:
+        blob = pickle.dumps(exc)
+        pickle.loads(blob)
+        return blob
+    except Exception:
+        return pickle.dumps(RuntimeError(f"{type(exc).__name__}: {exc}"))
+
+
+def _capture_failure(exc: BaseException) -> _Failed:
+    chain: list[tuple[bytes, bool]] = []
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        chain.append((_pickled(link), link.__cause__ is not None))
+        link = link.__cause__ or link.__context__
+    trace = "".join(traceback.format_exception(exc))
+    return _Failed(chain, trace, drain_local(), read_local_refusals())
+
+
+def _rebuild(failed: _Failed) -> BaseException:
+    """The exception the worker raised, with its chain, and its evidence put where this process looks."""
+    absorb_evidence(failed.hrefs, failed.refusals)
+    links = [pickle.loads(blob) for blob, _ in failed.chain]
+    for (_, is_cause), outer, inner in zip(failed.chain, links, links[1:], strict=False):
+        if is_cause:
+            outer.__cause__ = inner
+        else:
+            outer.__context__ = inner
+    return links[0]
+
+
+def _start_worker() -> None:
+    """Ready one worker: logging, one zarr thread, and the rescues a failed read depends on."""
+    configure_gdal_environment()
+    zarr.config.set({"threading.max_workers": 1})
+    install_capture()
+    keep_causes_picklable()
+
+
+def _call(fn: Callable[[Any], Any], payload: Any) -> Any:  # noqa: ANN401
+    try:
+        return fn(payload)
+    except Exception as exc:
+        return _capture_failure(exc)
+
+
+def _pid() -> int:
+    return os.getpid()
+
+
+@contextmanager
+def _environment(env: dict[str, str]) -> Generator[None]:
+    """Set ``env`` for the processes started inside, and put this process's own values back after."""
+    before = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for key, value in before.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@dataclass
+class BlockPool:
+    """``processes`` workers that run blocks until closed. Use as a context manager.
+
+    ``processes`` is always given, never read from the machine: a container sees every core of the
+    box it shares, not its own share of them.
+    """
+
+    processes: int
+    stall_timeout_s: float = STALL_TIMEOUT_S
+    env: dict[str, str] = field(default_factory=lambda: dict(WORKER_ENV))
+    _executor: ProcessPoolExecutor | None = field(default=None, init=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _losses: int = field(default=0, init=False)
+    _last_finish: float = field(default=0.0, init=False)
+
+    def __enter__(self) -> BlockPool:
+        """Start every worker."""
+        self._executor = self._start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Kill the workers; any block still running is abandoned."""
+        with self._lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            terminate_pool(executor)
+
+    def _start(self) -> ProcessPoolExecutor:
+        if self.processes < 1:
+            raise ValueError(f"processes must be >= 1, got {self.processes}")
+        executor = ProcessPoolExecutor(
+            self.processes, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker
+        )
+        with _environment(self.env):
+            # A spawn pool starts every process at its first submit, so they all start in here.
+            executor.submit(_pid).result()
+        self._last_finish = time.monotonic()
+        return executor
+
+    def _lose(self, executor: ProcessPoolExecutor, why: str) -> PoolLostError:
+        """Kill ``executor``, rebuild it if this is the first loss, and return the error to raise.
+
+        Two callers can be waiting on one pool, and both see it die; only the first replaces it.
+        """
+        with self._lock:
+            if self._executor is executor:
+                self._losses += 1
+                self._executor = None
+                terminate_pool(executor)
+                if self._losses == 1:
+                    logger.error("Block pool lost (%s); starting a new one", why)
+                    self._executor = self._start()
+                else:
+                    logger.error("Block pool lost again (%s); not replacing it", why)
+        return PoolLostError(f"the block pool was lost: {why}")
+
+    def run(
+        self, fn: Callable[[Any], Any], payloads: Iterable[Any], *, max_in_flight: int | None = None
+    ) -> Iterator[Any]:
+        """Run ``fn`` on each payload in a worker, yielding results as they finish, in no order.
+
+        ``fn`` must be a module-level function. Payloads are drawn as slots free up, at most
+        ``max_in_flight`` ahead (twice the processes by default), so a lazy iterable is never held
+        whole. On a failure no more are started, and those running are waited for, so that one
+        failure reports every object that would not read; then the first is raised.
+
+        Raises:
+            PoolLostError: a worker died, or none finished a block for ``stall_timeout_s``.
+        """
+        with self._lock:
+            executor = self._executor
+        if executor is None:
+            raise PoolLostError("the block pool is closed, or was lost twice")
+        limit = max_in_flight or 2 * self.processes
+        queue = iter(payloads)
+        running: set[Future] = set()
+        failure: BaseException | None = None
+        exhausted = False
+        try:
+            while True:
+                while failure is None and not exhausted and len(running) < limit:
+                    try:
+                        payload = next(queue)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    if not running:
+                        self._last_finish = time.monotonic()  # idle until now, which is not a stall
+                    try:
+                        running.add(executor.submit(_call, fn, payload))
+                    except RuntimeError as exc:  # broken, or shut down by another caller that lost it
+                        raise self._lose(executor, "it stopped accepting blocks") from exc
+                if not running:
+                    break
+                done, running = wait(running, timeout=_POLL_S, return_when=FIRST_COMPLETED)
+                if done:
+                    self._last_finish = time.monotonic()
+                elif time.monotonic() - self._last_finish > self.stall_timeout_s:
+                    raise self._lose(executor, f"no block finished for {self.stall_timeout_s:.0f}s")
+                for future in done:
+                    if future.cancelled():
+                        if failure is None:  # not by this call: another caller lost the pool
+                            raise self._lose(executor, "another caller found it dead or stalled")
+                        continue
+                    result = future.result()
+                    if not isinstance(result, _Failed):
+                        if failure is None:
+                            yield result
+                        continue
+                    exc = _rebuild(result)
+                    logger.warning("A block failed in its worker:\n%s", result.trace)
+                    if failure is None:
+                        failure = exc
+                        for waiting in running:
+                            waiting.cancel()
+        except BrokenProcessPool as exc:
+            raise self._lose(executor, "a worker process died") from exc
+        finally:
+            for future in running:
+                future.cancel()
+        if failure is not None:
+            raise failure
