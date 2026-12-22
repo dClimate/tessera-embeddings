@@ -288,7 +288,7 @@ provenance cost $0.0011 per tile-year in containers.
 **Very little work was wasted.**
 
 - **Stray containers cost $2,100.** Four fill containers did not exit when their run was cancelled on 11 December, and
-  they ran on to the end of the window. Prefect showed the runs as cancelled, so only the container list reveals
+  they sat idle until they were stopped by hand on 22 December. Prefect showed the runs as cancelled, so only the container list reveals
   them. **After cancelling a campaign, list the running containers, not just the runs.**
 - **Restarts lost almost no ingest.** The campaign was cancelled and restarted on 8, 10 and 11 December, which
   interrupted 16,900 worker-hours of ingest. Ingest resumes from the dates already written: the interrupted large zone-years took
@@ -324,8 +324,9 @@ The other two need their peaks measured before any change, because these are ave
   GPU-hour. They are about 6% of the total, so an error of a tenth in them would move it by 0.6%. To check, run
   `scripts/scoping/campaign_cost_actuals.py --start 2026-12-07 --end 2026-12-23`. It counts everything in the account,
   including a small always-on service (about $120) that this document leaves out.
-- **The per-tile analysis cannot be repeated from the logs after about 21 January 2027,** when their 30-day retention
-  ends.
+- **The timings are kept in [`v2-campaign-cost-data/`](v2-campaign-cost-data/README.md),** because AWS deletes the logs
+  after 30 days. That folder holds the GPU time of every tile-year and the length and width of every ingest run. The
+  observations are in the public registry.
 - **A v1.1 update to Cameroon ran on 10 December.** Its tiles are excluded, but its cost, about 6 GPU-hours, is not.
 - **Zone and latitude costs are allocations.** GPU time is measured per tile. Ingest is measured per zone-year and
   requests per day, and both are then shared out as §2 and §4 describe.

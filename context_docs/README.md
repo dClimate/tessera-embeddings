@@ -74,6 +74,8 @@ context_docs/
 │   │                                              latitude, density, cloud and radar, and the rates
 │   │                                              for costing a new campaign, zone or update
 │   ├── v2-campaign-cost-by-zone.md             the same, for each of the 114 half-zones with land
+│   ├── v2-campaign-cost-data/                  the timings behind both: every tile's GPU time and
+│   │                                              every ingest run, as Parquet
 │   ├── campaign-validation-and-monitoring.md   how each published cell is checked, and how a
 │   │                                              finding reaches a person
 │   ├── latin-america-update.md                 filling Latin America's 2024–2025 gaps and small
