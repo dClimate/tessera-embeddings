@@ -16,6 +16,7 @@ The patterns key off real log markers in the ingest path:
   are read, so this counts failed reads as well as store pressure.
 - **S3 SlowDown** — 503s from the object store, keyed on the error code and excluding catalog
   retry lines (which also carry ``HTTP 503``).
+- **Pool health** — each leg's ``Block pool: busy=...`` line, every 30 s.
 - **Lost pools** — ``ingest/block_pool.py`` logs an error when a worker process dies or none finishes a
   block in time.
 
@@ -91,6 +92,19 @@ QUERIES: dict[str, tuple[str, str]] = {
         r" hidden=(?<hidden_s>[\d.]+)s stall=(?<stall_s>[\d.]+)s/"
         r" | display @timestamp, date, prepare_s, hidden_s, stall_s"
         r" | sort date asc",
+    ),
+    "pool_health": (
+        "Each leg's worker pool per 5-minute bin, averaged: processes with a block, blocks waiting for one, "
+        "blocks finished a second, memory held and network. `busy` well under the pool's size with an empty queue "
+        "is a pool short of work, not a slow one. rx/tx are the interface's, which legs on one box may share.",
+        r"fields @timestamp, @logStream"
+        r" | filter @message like /Block pool: busy=/"
+        r" | parse @message /busy=(?<busy>\d+)\/(?<processes>\d+) queued=(?<queued>\d+)"
+        r" blocks\/s=(?<blocks_s>[\d.]+) mem=(?<mem_gib>[\d.]+)GiB rx=(?<rx_gbs>[\d.]+)GB\/s tx=(?<tx_gbs>[\d.]+)GB\/s/"
+        r" | stats avg(busy) as busy_avg, max(processes) as size, avg(queued) as queued_avg,"
+        r" avg(blocks_s) as blocks_per_s, max(mem_gib) as mem_gib_max, avg(rx_gbs) as rx_avg, avg(tx_gbs) as tx_avg"
+        r" by @logStream, bin(5m) as period"
+        r" | sort period asc",
     ),
     "http_retries_by_service": (
         "Catalog HTTP retry count by service (CMR vs STAC/earth-search) — the "

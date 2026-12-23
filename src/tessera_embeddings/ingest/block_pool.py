@@ -16,6 +16,8 @@ adds:
   so the starting process keeps the credential and each block takes the current one along
   (:meth:`BlockPool.lending`).
 
+A line every half minute says how busy the pool is and what it holds (:meth:`BlockPool._health`).
+
 Workers are **spawned**, never forked: forking after icechunk and zarr have started their threads
 deadlocks the children.
 """
@@ -37,6 +39,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import psutil
 import zarr
 
 from tessera_embeddings.config.environment import configure_gdal_environment
@@ -89,6 +92,9 @@ _START_TIMEOUT_S = 300.0
 
 #: How often a wait checks for a stall.
 _POLL_S = 5.0
+
+#: Seconds between the pool's health lines.
+_HEALTH_INTERVAL_S = 30.0
 
 
 class PoolLostError(RuntimeError):
@@ -219,14 +225,24 @@ class BlockPool:
     _losses: int = field(default=0, init=False)
     _last_finish: float = field(default=0.0, init=False)
     _loan: _Loan | None = field(default=None, init=False)
+    _in_flight: dict[int, set[Future]] = field(default_factory=dict, init=False)
+    """What each run now has submitted and not collected. Keyed, so runs on two threads can come and go."""
+    _finished_blocks: int = field(default=0, init=False)
+    _closed: threading.Event = field(default_factory=threading.Event, init=False)
+    _reporter: threading.Thread | None = field(default=None, init=False)
 
     def __enter__(self) -> BlockPool:
         """Start every worker."""
         self._executor = self._start()
+        self._reporter = threading.Thread(target=self._report_health, name="block-pool-health", daemon=True)
+        self._reporter.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
         """Kill the workers; any block still running is abandoned."""
+        self._closed.set()
+        if self._reporter is not None:
+            self._reporter.join()
         with self._lock:
             executor, self._executor = self._executor, None
         if executor is not None:
@@ -262,6 +278,36 @@ class BlockPool:
                 started.result()
         self._last_finish = time.monotonic()
         return executor
+
+    def _report_health(self) -> None:
+        """Log :meth:`_health` until the pool closes."""
+        since, blocks, net = time.monotonic(), self._finished_blocks, psutil.net_io_counters()
+        while not self._closed.wait(_HEALTH_INTERVAL_S):
+            try:
+                now, done, net_now = time.monotonic(), self._finished_blocks, psutil.net_io_counters()
+                line = self._health(
+                    now - since, done - blocks, net_now.bytes_recv - net.bytes_recv, net_now.bytes_sent - net.bytes_sent
+                )
+                logger.info(line)
+                since, blocks, net = now, done, net_now
+            except Exception:  # a report must never cost the run it reports on
+                logger.warning("Could not report the block pool's health", exc_info=True)
+
+    def _health(self, seconds: float, blocks: int, received: int, sent: int) -> str:
+        """One line on the pool now and over the last ``seconds``. A stable format: log queries parse it.
+
+        ``busy`` counts processes with a block and ``queued`` blocks waiting for one, so a pool short of
+        work shows up as itself. ``mem`` is what this process and its workers hold, libraries they share
+        left out. ``rx`` and ``tx`` are the whole network interface's, which legs may share.
+        """
+        # Not the finished ones still waiting for their caller: no process is working on those.
+        submitted = sum(not block.done() for run in tuple(self._in_flight.values()) for block in tuple(run))
+        held = sum(_private_bytes(p) for p in (psutil.Process(), *psutil.Process().children()))
+        return (
+            f"Block pool: busy={min(submitted, self.processes)}/{self.processes} "
+            f"queued={max(submitted - self.processes, 0)} blocks/s={blocks / seconds:.2f} "
+            f"mem={held / 2**30:.1f}GiB rx={received / seconds / 1e9:.2f}GB/s tx={sent / seconds / 1e9:.2f}GB/s"
+        )
 
     def _lose(self, executor: ProcessPoolExecutor, why: str) -> PoolLostError:
         """Kill ``executor``, rebuild it if this is the first loss, and return the error to raise.
@@ -303,6 +349,7 @@ class BlockPool:
         queue = iter(payloads)
         running: set[Future] = set()
         failure: BaseException | None = None
+        self._in_flight[id(running)] = running
         try:
             while True:
                 if failure is None:
@@ -321,6 +368,7 @@ class BlockPool:
                         _cancel(running)
         finally:
             _cancel(running)
+            self._in_flight.pop(id(running), None)
         if failure is not None:
             raise failure
 
@@ -353,6 +401,7 @@ class BlockPool:
         running -= done
         if done:
             self._last_finish = time.monotonic()
+            self._finished_blocks += len(done)  # two runs may race here, which costs a health line a block
         elif time.monotonic() - self._last_finish > self.stall_timeout_s:
             raise self._lose(executor, f"no block finished for {self.stall_timeout_s:.0f}s")
         if not cancelled_here and any(future.cancelled() for future in done):
@@ -361,6 +410,15 @@ class BlockPool:
             return [future.result() for future in done if not future.cancelled()]
         except BrokenProcessPool as exc:
             raise self._lose(executor, "a worker process died") from exc
+
+
+def _private_bytes(process: psutil.Process) -> int:
+    """The memory only this process holds, or 0 if it has just exited."""
+    try:
+        memory = process.memory_info()
+    except psutil.Error:
+        return 0
+    return memory.rss - getattr(memory, "shared", 0)  # Linux only; elsewhere shared libraries count
 
 
 def _cancel(running: Iterable[Future]) -> None:
