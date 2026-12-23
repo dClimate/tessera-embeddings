@@ -37,6 +37,7 @@ from tessera_embeddings.ingest.provenance import unpack
 from tessera_embeddings.ingest.roi import RoiMask
 from tessera_embeddings.ingest.stac import LoadSpec, bands_and_resampling, select_for_load, source_reader
 from tessera_embeddings.ingest.transforms import amplitude_to_db_pixels
+from tessera_embeddings.storage.zarr_store import BlockWrite
 
 Window = tuple[int, int, int, int]
 
@@ -236,6 +237,11 @@ class RoiBlock:
 
     mask: RoiMask
     block: Block
+
+
+def blocks_to_write(plan: DayPlan, mask: RoiMask) -> list[BlockWrite]:
+    """A day's blocks as the store's writer takes them, for :func:`read_in_roi` to read."""
+    return [BlockWrite(block.window, RoiBlock(mask, block), block.cost) for block in plan.blocks]
 
 
 def count_roi(job: tuple[RoiMask, Window]) -> int:

@@ -43,7 +43,7 @@ from tessera_embeddings.ingest.asset_locations import Harmonisation
 from tessera_embeddings.ingest.auth import LentSasTokens, adopt_sas_tokens
 from tessera_embeddings.ingest.block_load import (
     BlockSpec,
-    RoiBlock,
+    blocks_to_write,
     count_roi,
     count_valid_in_roi,
     plan_day,
@@ -94,7 +94,6 @@ from tessera_embeddings.ingest.stac import (
 )
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import (
-    BlockWrite,
     DayBlocks,
     MosaicTarget,
     StorageOptions,
@@ -268,6 +267,28 @@ class _PreparedDate:
     def skipped(self, reason: str, **changes: Any) -> _PreparedDate:  # noqa: ANN401 — field values
         """This date with nothing to write, and why."""
         return replace(self, day=None, windows=[], skip_reason=reason, **changes)
+
+    def gated(self, passes: bool) -> _PreparedDate:
+        """This date once its coverage is known: unchanged if it is kept, or skipped for its reason."""
+        if self.read_error is not None:
+            return self.skipped("unreadable")
+        if not passes:
+            return self.skipped("coverage")
+        # No live cell is reachable today. Reached only under a zero threshold, since an
+        # empty footprint counts zero pixels; writing no windows would commit an empty date.
+        return self if self.windows else self.skipped("no-live-window", items=())
+
+
+def _days_of(dates: Sequence[_PreparedDate]) -> list[DayBlocks]:
+    """What each date writes. Every date must have something: a skipped one is never handed to a write."""
+    days = [prepared.day for prepared in dates if prepared.day is not None]
+    assert len(days) == len(dates), f"nothing to write for one of {[p.date for p in dates]}"
+    return days
+
+
+def _hrefs(items: Iterable[Any]) -> list[str]:
+    """Every asset the items offer."""
+    return [asset.href for item in items for asset in item.assets.values()]
 
 
 def expected_s2_manifest(
@@ -629,7 +650,7 @@ def ingest_s2_roi_reflectance(
             )
             return prepared(None, "producer-conflict")
 
-        tokens.cover(asset.href for item in day_items for asset in item.assets.values())
+        tokens.cover(_hrefs(day_items))
         # Listed now, from the positions THIS plan stamped: a fallback copy is planned afresh and
         # re-stamps, and its list must describe its own fuse.
         granules = day_granules([*day_items, *dropped_by_day.get(date, ())], **source)[date] if provenance else None
@@ -637,7 +658,7 @@ def ingest_s2_roi_reflectance(
             DayBlocks(
                 date=date,
                 dtypes=plan.dtypes,
-                blocks=[BlockWrite(b.window, RoiBlock(mask, b), b.cost) for b in plan.blocks],
+                blocks=blocks_to_write(plan, mask),
                 baselines=extract_baselines(day_items),
                 granules=granules,
             )
@@ -667,16 +688,7 @@ def ingest_s2_roi_reflectance(
             if not is_unreadable_source(exc):
                 raise
             read_error = exc
-        gated = replace(planned, gate_s=time.monotonic() - started, read_error=read_error)
-        if read_error is not None:
-            gated = gated.skipped("unreadable")
-        elif not passes:
-            gated = gated.skipped("coverage")
-        elif not gated.windows:
-            # No live cell is reachable today. Reached only under a zero threshold, since an
-            # empty footprint counts zero above; writing no windows would commit an empty date.
-            gated = gated.skipped("no-live-window", items=())
-        return gated
+        return replace(planned, gate_s=time.monotonic() - started, read_error=read_error).gated(passes)
 
     def _prepare_date(day_items: list) -> _PreparedDate:
         return _gate_date(_plan_date(day_items))
@@ -711,8 +723,7 @@ def ingest_s2_roi_reflectance(
         write_started = time.monotonic()
         first, last = dates[0], dates[-1]
         span = first.date if first is last else f"{first.date}..{last.date}"
-        days = [prepared.day for prepared in dates if prepared.day is not None]
-        assert len(days) == len(dates), f"{span} holds a date with nothing to write"
+        days = _days_of(dates)
         with read_failure_context(log, roi=roi_label, date=span, items=first.items if first is last else ()):
             for attempt in store_write_retrying(log):
                 with attempt:

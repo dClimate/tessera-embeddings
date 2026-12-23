@@ -475,7 +475,7 @@ def test_dense_dates_are_written_at_once_and_prepared_one_ahead(run_ingest, monk
         ([1, 9, 1, 1], {"batch_blocks_per_process": 5}, [1, 1, 2]),  # one over the budget on its own writes alone
     ],
 )
-def test_a_batch_holds_sparse_dates_up_to_its_block_budget(run_ingest, monkeypatch, caplog, chunks, batching, sizes):
+def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypatch, caplog, chunks, batching, sizes):
     """A batch is sized by the blocks each date writes, up to so many per process of the pool."""
     per_date = iter(chunks)
     one_chunk = SimpleNamespace(y0=0, y1=SIZE, x0=0, x1=SIZE)
