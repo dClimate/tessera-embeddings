@@ -183,33 +183,14 @@ finds no arrays and returns an empty dataset.
 
 ## Stores built with v2
 
-Everything above describes the published v1.1 store. A store built with the v2 model differs in
-four ways ([ADR 031](../context_docs/decisions/031-the-v2-store-chunks-the-band-axis-at-16.md)):
-
-- **Zones are full UTM columns**, `utm01` to `utm60`, each spanning both hemispheres
-  ([ADR 037](../context_docs/decisions/037-v2-stores-use-the-utm-zones-layout.md)), so there is no
-  `33N`; the campaign fills each column as two halves, `utm33n` and `utm33s`.
-- **The arrays sit one group deeper**, in each zone's level group `0`: open `group="utm33/0"`. The
-  column group `utm33` keeps the attributes (`crs`, `proj:`, `spatial:`, `years_complete`,
-  `halves_complete`, `runs`, `updates`) and declares itself a `multiscales` pyramid whose only
-  level so far is `0`. The library's own `open_store(path, group="utm33")` descends into `0` for
-  you and carries the column's attributes onto the dataset.
-- **`embeddings` is `(time, band, y, x)`**, in shards of 16 dimensions cut into 512 × 512-pixel
-  chunks of 4. v2's first 16, 32 and 64 dimensions each work as a shorter embedding, listed in the
-  root's `embedding_prefixes`, and a read of the first 16 fetches an eighth of what all 128 cost.
-  `embeddings * scales` still broadcasts by name. `scales` and the other arrays keep their 2,048²
-  shards, in 512 × 512-pixel chunks.
-- **Spatial coordinates are `y` and `x`.**
-
-Read with zarr 3.3 or later, which fetches a shard's neighbouring chunks in a few merged requests.
-With Dask, give it one task per shard rather than one per chunk, which halves the time even for
-full vectors:
-
-```python
-ds = xr.open_zarr(session.store, group="utm33/0", consolidated=False,
-                  chunks={"time": 1, "band": 16, "y": 2048, "x": 2048})
-first16 = ds.embeddings.isel(band=slice(0, 16)) * ds.scales
-```
+Everything above describes the published v1.1 store. The v2 store,
+`s3://tessera-embeddings/v2/dclimate.icechunk/`, is a different model on a different layout: one
+group per whole UTM zone (`utm33`, both hemispheres) projected in its northern EPSG code, the arrays
+in each zone's subgroup `utm33/0`, spatial coordinates `y` and `x`, `embeddings` ordered
+`(time, band, y, x)`, and years 2019 to 2025. Its guide, [`store-v2.md`](store-v2.md), covers
+reading it and every difference from v1.1
+([ADR 031](../context_docs/decisions/031-the-v2-store-chunks-the-band-axis-at-16.md),
+[ADR 037](../context_docs/decisions/037-v2-stores-use-the-utm-zones-layout.md)).
 
 ## Input data
 
@@ -276,12 +257,17 @@ per year, with its WGS84 bounding box, whether it was embedded, how many of its 
 rule refused and why, and how deep the imagery was where it fell short. Every fill keeps it
 current, and a zone-year query takes about 1.7 seconds in-region, so use it to screen areas before
 committing to a read. Read `refused_px` alongside `embedded`, since a tile can be marked embedded
-and still be largely holes. [`registry.md`](registry.md) is the guide: the columns, example
-queries, the traps, and how it is maintained.
+and still be largely holes. [`registry-v1-1.md`](registry-v1-1.md) is the guide: the columns, example
+queries, the traps, and how it is maintained. The v2 store's registry is at
+`s3://tessera-embeddings/v2/dclimate.registry/master/` ([`registry.md`](registry.md)), with a record
+of which satellite images made each embedding beside it ([`provenance.md`](provenance.md)).
 
 ## Going deeper
 
-- The coverage registry beside the store: [`registry.md`](registry.md).
+- The coverage registry beside the store: [`registry-v1-1.md`](registry-v1-1.md) for v1.1,
+  [`registry.md`](registry.md) for v2.
+- The v2 store: [`store-v2.md`](store-v2.md); which images made a v2 embedding:
+  [`provenance.md`](provenance.md).
 - The model and the method: [`ucam-eo/tessera`](https://github.com/ucam-eo/tessera), the
   University of Cambridge repository and papers.
 - One area versus the whole world, and when to use which:

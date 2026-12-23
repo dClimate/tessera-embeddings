@@ -67,6 +67,7 @@ from tessera_embeddings.storage.provenance import (
     update_pixels_uri,
     write_table,
 )
+from tessera_embeddings.storage.readmes import publish_readmes
 from tessera_embeddings.storage.shard_writer import (
     PROGRESS_INTERVAL_S,
     commit_with_rebase,
@@ -316,6 +317,8 @@ def publish_provenance(
         metadata=metadata | {"unrecorded_tiles": ",".join(unrecorded)},
     )
     summary = {"granules": granules, "shard_dates": shard_dates, "shards": len(shards), "unrecorded": unrecorded}
+    if written := publish_readmes(_fs, registry_root, log):
+        log.info("Published README(s) that were missing: %s", ", ".join(written))
     log.info(
         "Provenance %s run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
         cell,

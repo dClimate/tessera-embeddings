@@ -501,14 +501,18 @@ def _on_s3(fs: AbstractFileSystem) -> bool:
     return hasattr(fs, "call_s3")
 
 
-def _put_if(fs: AbstractFileSystem, path: str, data: bytes, version: str | None) -> bool:
-    """Write ``data`` at ``path`` only if the object there is still at ``version``."""
+def _put_if(
+    fs: AbstractFileSystem, path: str, data: bytes, version: str | None, content_type: str | None = None
+) -> bool:
+    """Write ``data`` at ``path`` only if the object there is still at ``version``; on S3 as ``content_type``."""
     if not _on_s3(fs) and "file" not in fs.protocol:
         raise ValueError(f"no conditional write for a {fs.protocol} filesystem; the master needs S3 or local")
     if _on_s3(fs):
         # s3fs-only methods on a generic fsspec handle; this branch is S3 only.
         bucket, key, _ = fs.split_path(path)  # ty: ignore[unresolved-attribute]
         condition = {"IfMatch": version} if version else {"IfNoneMatch": "*"}
+        if content_type:
+            condition["ContentType"] = content_type
         try:
             fs.call_s3("put_object", Bucket=bucket, Key=key, Body=data, **condition)  # ty: ignore[unresolved-attribute]
         except OSError as error:
