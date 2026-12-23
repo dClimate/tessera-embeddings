@@ -257,6 +257,7 @@ def test_a_pool_that_finishes_nothing_is_killed_for_every_caller(monkeypatch) ->
         for caller in callers:
             caller.join(timeout=30)
         assert len(raised) == 2, "a caller whose blocks were lost must be told, not handed a short result"
+        stuck.stall_timeout_s = 60.0  # a new worker's first block imports this module, which takes a second
         assert list(stuck.run(_square, [3])) == [9]
 
 

@@ -49,7 +49,7 @@ from tessera_embeddings.ingest.loader_failures import (
     keep_causes_picklable,
     read_local_refusals,
 )
-from tessera_embeddings.storage.shard_writer import terminate_pool
+from tessera_embeddings.utils import terminate_pool
 
 logger = logging.getLogger(__name__)
 

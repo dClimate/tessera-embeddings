@@ -68,6 +68,7 @@ from tessera_embeddings.storage.session_catch_up import (
 )
 from tessera_embeddings.storage.time_axis import read_time_values, year_of
 from tessera_embeddings.storage.zone_grid import Half, group_and_half
+from tessera_embeddings.utils import terminate_pool
 
 _log = logging.getLogger(__name__)
 
@@ -343,23 +344,6 @@ def _await_forks(
                 (time.monotonic() - started) / 60.0,
             )
     return [future.result() for future in futures]
-
-
-def terminate_pool(ex: ProcessPoolExecutor) -> None:
-    """Tear a fork pool down without waiting on it, then kill whatever is still alive.
-
-    Never joined, even on the clean path: a worker's fork is already the parent's, so
-    ``shutdown(wait=True)`` on one that will not exit is an unbounded park that would make the
-    watchdog inert. Safe because an unmerged ``ForkSession`` is icechunk's own way to orphan
-    chunks — a kill costs unreferenced objects, never committed data. ``_processes`` is private
-    (no public terminate API) and read BEFORE ``shutdown``, which nulls it; guarded so a rename
-    degrades to a wait-free shutdown.
-    """
-    procs = list((getattr(ex, "_processes", None) or {}).values())
-    ex.shutdown(wait=False, cancel_futures=True)
-    for proc in procs:
-        if proc.is_alive():
-            proc.terminate()
 
 
 @contextmanager
