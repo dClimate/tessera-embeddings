@@ -10,8 +10,9 @@ import dask.array as da
 import dask.distributed
 import numpy as np
 import xarray as xr
-from tenacity import Retrying, before_sleep_log, stop_after_attempt, wait_exponential
+from tenacity import Retrying, before_sleep_log, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
+from tessera_embeddings.errors import PoolClosedError
 from tessera_embeddings.ingest.duplicates import cause_was_flattened
 from tessera_embeddings.ingest.loader_failures import carry_logged_refusal
 
@@ -40,7 +41,8 @@ def source_read_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Log
     Scoped to ONE date deliberately: a task-level retry would re-run the entire multi-day loop,
     which is why the ingest task refuses ``@task(retries=...)``. Not narrowed by exception type
     either — reads fail through rasterio, GDAL/CPL, botocore and plain socket timeouts, and
-    enumerating those is how a new transient class silently becomes fatal.
+    enumerating those is how a new transient class silently becomes fatal. The one exception is a
+    worker pool that is gone for good, which no wait brings back.
 
     Reads are idempotent, so retrying a permanent failure is safe but not free: the ladder is
     :data:`SOURCE_READ_ATTEMPTS` attempts over seven exponential sleeps, ~61 s of backoff per
@@ -50,6 +52,7 @@ def source_read_retrying(log: logging.Logger | logging.LoggerAdapter[logging.Log
         stop=stop_after_attempt(SOURCE_READ_ATTEMPTS),
         wait=wait_exponential(multiplier=1, min=2, max=15),
         before_sleep=before_sleep_log(cast("logging.Logger", log), logging.WARNING),
+        retry=retry_if_not_exception_type(PoolClosedError),
         reraise=True,
     )
 

@@ -41,6 +41,7 @@ import zarr
 
 from tessera_embeddings.config.environment import configure_gdal_environment
 from tessera_embeddings.config.fault_injection import hard_exit_after_flush
+from tessera_embeddings.errors import PoolClosedError
 from tessera_embeddings.ingest.loader_failures import (
     absorb_evidence,
     drain_local,
@@ -237,7 +238,9 @@ class BlockPool:
 
         For what a read needs and a long run outlives, such as a source's token. ``current`` is called
         in this process as each block is sent, from whichever thread sends it, so it must be cheap
-        while nothing changed. ``adopt`` is a module-level function. An error from either fails the run.
+        while nothing changed. ``adopt`` is a module-level function. The loan is the whole pool's, so
+        enter this around every run that overlaps it, not once per thread. An error from ``adopt`` fails
+        its block; one from ``current`` ends the run at once, abandoning the blocks in flight.
         """
         before, self._loan = self._loan, _Loan(current, adopt)
         try:
@@ -288,12 +291,14 @@ class BlockPool:
         failure reports every object that would not read; then the first is raised.
 
         Raises:
-            PoolLostError: a worker died, or none finished a block for ``stall_timeout_s``.
+            PoolLostError: a worker died, or none finished a block for ``stall_timeout_s``. A retry
+                gets a new pool.
+            PoolClosedError: there is no pool, and there will not be one.
         """
         with self._lock:
             executor = self._executor
         if executor is None:
-            raise PoolLostError("the block pool is closed, or was lost twice")
+            raise PoolClosedError("the block pool is closed, or was lost twice")
         limit = max_in_flight or 2 * self.processes
         queue = iter(payloads)
         running: set[Future] = set()

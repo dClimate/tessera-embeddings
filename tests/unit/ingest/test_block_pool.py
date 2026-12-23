@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tessera_embeddings.errors import PoolClosedError
 from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool, PoolLostError
 from tessera_embeddings.ingest.duplicates import is_provider_refusal, is_unreadable_source
 from tessera_embeddings.ingest.loader_failures import clear_local_refusals, collect_aborted_hrefs, refusal_wait_out
@@ -235,7 +236,7 @@ def test_a_dead_worker_loses_the_pool_once_and_the_retry_has_a_new_one() -> None
         assert sorted(fragile.run(_square, range(4))) == [0, 1, 4, 9]
         with pytest.raises(PoolLostError):
             list(fragile.run(_die, range(8)))
-        with pytest.raises(PoolLostError, match="lost twice"):
+        with pytest.raises(PoolClosedError, match="lost twice"):
             list(fragile.run(_square, range(4)))
 
 

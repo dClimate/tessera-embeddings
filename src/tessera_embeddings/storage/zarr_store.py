@@ -71,7 +71,7 @@ from tessera_embeddings.config.ingest import (
     mosaic_chunk_layout,
 )
 from tessera_embeddings.config.store_geometry import level0, spatial_dims_of
-from tessera_embeddings.errors import CorruptedStoreError, NonMonotonicDateError
+from tessera_embeddings.errors import CorruptedStoreError, NonMonotonicDateError, PoolClosedError
 from tessera_embeddings.storage.manifest import MIXED_CODE_IDENTITIES_ATTR, IngestManifest, extract_manifest
 from tessera_embeddings.storage.time_axis import TIME_ENCODING, compute_doy, read_time_values
 from tessera_embeddings.utils import utcnow_iso
@@ -171,7 +171,8 @@ def store_write_retrying(
     """The retry policy for ONE store write, shared by every ingest write site.
 
     Exponential backoff with jitter, re-raising the last failure, and **never retrying** a
-    :data:`CONCURRENT_WRITER_ERRORS` member. :data:`STORE_WRITE_ATTEMPTS` attempts by default.
+    :data:`CONCURRENT_WRITER_ERRORS` member, or a write whose worker pool is gone for good.
+    :data:`STORE_WRITE_ATTEMPTS` attempts by default.
 
     Shared rather than built per site — S1's per-date write, S2's per-date write and S2's
     per-batch write all use it — because the exclusion is the easy part to omit, and one
@@ -209,7 +210,7 @@ def store_write_retrying(
         stop=_stop,
         wait=wait_exponential(multiplier=1, min=2, max=WAIT_OUT_MAX_SLEEP_S) + wait_random(0, 5),
         before_sleep=before_sleep_log(cast("logging.Logger", log), logging.WARNING),
-        retry=retry_if_not_exception_type(CONCURRENT_WRITER_ERRORS),
+        retry=retry_if_not_exception_type((*CONCURRENT_WRITER_ERRORS, PoolClosedError)),
         reraise=True,
     )
 
