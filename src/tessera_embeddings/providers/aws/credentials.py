@@ -464,7 +464,13 @@ def shared_role_credentials(rewrite_s: float = _SHARED_REWRITE_S) -> Generator[d
         ticker = threading.Thread(target=_keep_current, name="shared-role-credential", daemon=True)
         ticker.start()
         try:
-            yield {"AWS_CONFIG_FILE": str(config)}
+            # The profile and the credentials file are set too, so that a machine whose own ones name a
+            # profile, as a laptop's do, cannot lead a child past this file.
+            yield {
+                "AWS_CONFIG_FILE": str(config),
+                "AWS_SHARED_CREDENTIALS_FILE": str(Path(folder) / "none"),
+                "AWS_PROFILE": "default",
+            }
         finally:
             stop.set()
             ticker.join()

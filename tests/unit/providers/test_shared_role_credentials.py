@@ -58,6 +58,21 @@ def test_a_child_gets_the_role_without_the_endpoint(role) -> None:
         assert _child_key({**env, "AWS_ACCESS_KEY_ID": "OPERA", "AWS_SECRET_ACCESS_KEY": "x"}, STORE) == "KEY-1"
 
 
+def test_a_child_gets_the_role_on_a_machine_with_profiles_of_its_own(role, tmp_path) -> None:
+    (tmp_path / "credentials").write_text(
+        "".join(f"[{p}]\naws_access_key_id = LAPTOP\naws_secret_access_key = x\n" for p in ("default", "dev"))
+    )
+    laptop = {
+        "AWS_PROFILE": "dev",
+        "AWS_CONFIG_FILE": str(tmp_path / "none"),  # not this machine's own
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "credentials"),
+    }
+    assert _child_key(laptop, BOTO) == "LAPTOP"
+    with credentials.shared_role_credentials() as env:
+        assert _child_key({**laptop, **env}, BOTO) == "KEY-1"
+        assert _child_key({**laptop, **env}, STORE) == "KEY-1"
+
+
 def test_a_rotated_role_reaches_the_file_and_a_failed_renewal_keeps_the_last_copy(role, monkeypatch) -> None:
     with credentials.shared_role_credentials(rewrite_s=0.05) as env:
         file = Path(env["AWS_CONFIG_FILE"]).with_name("credential.json")
