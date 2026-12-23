@@ -1,6 +1,8 @@
 # 022 — Resolve the ROI mask's S3 credential inside the read, not when the graph is built
 
-**Status:** Accepted (2026-08-22). Built.
+**Status:** Accepted (2026-08-22). Built. Since [ADR 046](046-ingest-runs-on-a-process-pool.md) there is no
+graph and no `read_roi_mask`: a worker reads each block's mask with `ingest.roi.RoiMask`, which resolves the
+provider at that read. The decision below is what it keeps.
 
 ## Context
 

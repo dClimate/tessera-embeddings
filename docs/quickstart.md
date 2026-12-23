@@ -108,7 +108,7 @@ What happens:
 
 ```
 1. Rasterise GeoJSON → ROI Zarr        (~1 s, no cluster)
-2. Local Dask cluster (2 workers)
+2. Ingest on 2 worker processes
 3. S2 L2A ingest from Earth Search     (~12 dates)
 4. S1 OPERA RTC ingest from CMR-STAC   (~6 dates)
 5. Stop. No inference. No assembly.
@@ -207,10 +207,8 @@ the config and run it again. [`updates.md`](updates.md) walks through it.
   over `EARTHDATA_USERNAME` + `EARTHDATA_PASSWORD` when both are set.
 - **`ModuleNotFoundError: ray`** during the inference step → re-run
   `uv sync --all-extras`.
-- **The runner hangs on "Building Dask graph…"** → check chunk size
-  in your config. See
-  [`single-vs-global.md`](single-vs-global.md#why-chunk-size-dominates-everything)
-  on why chunk size dominates everything.
+- **The ingest is killed, or logs `Block pool lost (a worker process died)`** → the machine ran out of
+  memory. Each worker process holds about 1 GB; lower `n_workers` in your config.
 - **Empty embedding output** → check coverage. The runner skips
   dates with insufficient valid (non-cloud) S2 pixels. The
   `min_valid_coverage` threshold defaults to 5% of the ROI;

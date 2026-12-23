@@ -1,7 +1,7 @@
 # Integration tests
 
 Tests that hit external surfaces — moto-mocked AWS, VCR-recorded STAC
-responses, LocalCluster Dask, Ray local mode — but stay deterministic.
+responses, Ray local mode — but stay deterministic.
 
 Marked `@pytest.mark.integration`. Skipped by default; opt in via
 `pytest -m integration`.

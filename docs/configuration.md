@@ -19,7 +19,7 @@ config/
 │                           checkpoint_filename(norm_source="aws"|"mpc") → str
 ├── time_windows.py         parse_time_window(s)  ── "Month YYYY" → TimeWindow
 ├── assembly.py             AssemblyConfig   ── frozen: worker-process pool sizing
-├── dask.py                 compute_pipeline_cluster_sizing ── ingest cluster caps
+├── ingest.py               IngestSettings, leg_processes ── ingest tuning and sizing
 ├── providers.py            STAC PROVIDERS registry: Earth Search, CMR-STAC, PC
 ├── satellites.py           Band lists, baseline thresholds, SCL classes
 └── environment.py          configure_gdal_environment() — call before rasterio import
@@ -116,21 +116,22 @@ For S1 ingest, this looks like:
         ▼
   ingest_s1_roi_sar.py @flow
         │
-        │  edl_credentials_fn = lambda: {"AccessKeyId": ..., ...}
-        │  apply_credentials_fn = lambda creds: set_s3_credentials(creds)
+        │  edl_credentials_fn = get_s3_credentials
         │
         ▼
   ingest_s1_roi_sar() domain function
         │
-        │  uses the callbacks; refreshes every 30 min;
-        │  never reads os.environ for AWS_* itself
+        │  calls it when the credential nears its expiry;
+        │  sends the current one with every block
+        ▼
+  worker process
+        │
+        │  adopt_s3_credentials(creds): sets AWS_* in the worker, if they changed
         ▼
 ```
 
-`set_s3_credentials` (from `ingest/auth.py`) is the substrate-aware
-half: it sets env vars on the local process and registers a Dask
-`WorkerPlugin` so workers see the same creds. The domain function
-just calls the callbacks on schedule.
+The domain function never reads the EDL username or password, and never sets anything in its own
+environment. See [authentication.md](ingest/authentication.md).
 
 ## TimeWindow
 
@@ -152,7 +153,7 @@ The string form is the only public input — the underlying
 
 Frozen dataclass that encodes "how many worker *processes* does
 assembling N ROI chunks need?" — assembly runs as a local process
-pool driving raw-zarr fork/merge writes (no Dask cluster), sized by
+pool driving raw-zarr fork/merge writes, sized by
 `assemble_embeddings_task` and the plain runner.
 
 ```python

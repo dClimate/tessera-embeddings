@@ -205,7 +205,7 @@ insists on calendar years.
   reference cloud. Other clouds (GCP, Azure, Kubernetes) are
   supported by forking the provider templates —
   [`src/tessera_embeddings/providers/aws/ray.py`](src/tessera_embeddings/providers/aws/ray.py)
-  and [`providers/aws/dask.py`](src/tessera_embeddings/providers/aws/dask.py)
+  and [`providers/aws/credentials.py`](src/tessera_embeddings/providers/aws/credentials.py)
   are explicit AWS glue you can use as a reference implementation,
   not an abstraction. See
   [`src/tessera_embeddings/providers/README.md`](src/tessera_embeddings/providers/README.md).
@@ -323,7 +323,7 @@ Two supported paths:
 
 1. **Prefect + AWS (reference):** Flows in
    [`src/tessera_embeddings/orchestration/prefect/flows/`](src/tessera_embeddings/orchestration/prefect/flows/)
-   run against `providers/aws/ray.py` + `providers/aws/dask.py`. See
+   run against `providers/aws/`. See
    [`docs/providers/aws.md`](docs/providers/aws.md) for AWS
    provisioning.
 2. **Your orchestrator + your cloud:** Reuse the domain layer; port
@@ -342,8 +342,8 @@ See [the ingest performance notes](docs/ingest/performance.md#cropping-to-live-w
 
 ### Profiling a run
 
-Both compute stages ship a profiling harness — `te-watch-scheduler` and friends
-for the Dask ingest scheduler, `te-observe-cluster` for the Ray GPU fleet. They
+Both compute stages ship a profiling harness — `te-ingest-log-queries` for what an
+ingest's logs say, `te-observe-cluster` for the Ray GPU fleet. They
 install as console scripts with the AWS extra:
 
 ```
@@ -374,7 +374,7 @@ Three strict layers:
 ┌────────────────────────────▼────────────────────────────────┐
 │ Layer 1: Domain (ingest/, inference/, storage/, config/)    │
 │   Plain Python. No Prefect. No AWS-specific code.           │
-│   Uses Ray for GPU parallelism, Dask for CPU scale-out.     │
+│   Uses Ray on GPUs, and pools of processes on CPUs.         │
 └─────────────────────────────────────────────────────────────┘
 
 Prefect is 100% quarantined under orchestration/prefect/.
@@ -383,7 +383,7 @@ orchestration/runners/ is the Prefect-free peer.
 Per-cloud provisioning lives separately:
 ┌─────────────────────────────────────────────────────────────┐
 │ Providers (providers/aws/, providers/local/, …)             │
-│   providers/aws/ contains ray.py and dask.py.               │
+│   providers/aws/ contains ray.py, credentials.py and ecs.py.│
 │   AWS is fully maintained; local is for demo/tests.         │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -397,8 +397,8 @@ Six hard rules:
 4. Storage is fsspec, not orchestrator-specific filesystem
    abstractions.
 5. Secrets enter at flow entry and travel as plain values.
-6. Dask/Ray clients are passed in, never summoned below the flow
-   layer.
+6. Workers are passed in, never summoned below the flow layer: an
+   ingest takes its process pool as a parameter.
 
 If those rules hold, you can rewrite the flow layer for any
 orchestrator without touching the domain.
@@ -413,7 +413,7 @@ request ([ADR 039](context_docs/decisions/039-architecture-rules-run-on-import-l
 | The layers above import only downward: `profiling` > `orchestration` > `providers` > `ingest`, `inference`, `storage` > `config` > `errors`, `utils` | [import-linter](https://import-linter.readthedocs.io/) | [`.importlinter`](.importlinter) |
 | No Prefect outside `orchestration/prefect/` (covers rule 2: `get_run_logger` comes from Prefect) | import-linter | `.importlinter` |
 | No boto3 or botocore outside `providers/aws/` (boto3 also in `profiling/`) | import-linter | `.importlinter` |
-| No Dask `get_client()` below the flow layer (rule 6) | ruff `TID251` banned API | [`ruff.toml`](ruff.toml) |
+| No Dask scheduler or client anywhere (rule 6) | ruff `TID251` banned API | [`ruff.toml`](ruff.toml) |
 | The solar-day offset is applied only in `ingest/solar_days.py` | ruff `TID251` | `ruff.toml` |
 
 Run them with `uv run lint-imports` and `uv run ruff check src/`; both scan the package, not
@@ -497,9 +497,9 @@ src/tessera_embeddings/
                          sequential_fill.py (many cells, one Ray session),
                          ordered_pool.py (live-width, in-order thread pool)
   providers/             concrete cloud-provisioning glue
-    aws/                 ray.py, dask.py, credentials.py, fleet_mix.py,
+    aws/                 ray.py, credentials.py, ecs.py, fleet_mix.py,
                          cluster.yaml.template, gotchas.md
-    local/               ray.py, dask.py — demo and tests
+    local/               ray.py — demo and tests
   profiling/             AWS-specific harnesses for watching a live run
 
 docs/                    how to run, configure and port it  (docs/README.md)

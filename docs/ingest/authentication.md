@@ -39,10 +39,10 @@ without per-file HTTPS redirects, which at batch scale is the dominant latency r
    returns `accessKeyId`, `secretAccessKey`, `sessionToken` (valid 1 hour) for the
    `asf-cumulus-prod-opera-products` bucket in `us-west-2`.
 
-`set_s3_credentials` then injects these onto both the orchestrator process and all current and
-future Dask workers via a `WorkerPlugin`. It sets `AWS_*` environment variables (consumed by
-boto3 when `odc.loader` builds an `AWSSession`) and resets the cached per-thread session so the
-next `/vsis3/` open picks up the new credentials.
+The ingest's own process fetches and keeps them. Every block takes the current ones to its worker
+process, which sets the `AWS_*` environment variables if they changed (`auth.adopt_s3_credentials`; boto3
+reads them when `odc.loader` builds an `AWSSession`) and drops its cached session, so the next
+`/vsis3/` open signs with the new credentials. The driver's own environment is never touched.
 
 ### Renewal runs on a timer, not on the work loop
 
@@ -52,18 +52,13 @@ loop's per-batch and per-date checks remain as a fallback, on `ingest_s1_roi_sar
 `cred_refresh_interval_sec`. Loop-driven renewal can only fire
 *between* units of work, so a unit outliving its margin cannot renew from inside itself — and that
 coupling is self-reinforcing, since failing reads stop the progress that would trigger renewal.
-What a worker receives is also a **snapshot**: the plugin freezes the credential at construction,
-so a worker joining N minutes after the last broadcast starts with only the remaining TTL and past
-it with none. Under adaptive scaling workers join throughout a leg, so the broadcast cadence is a
-correctness condition and the ticker is what bounds N. Every broadcast logs the advertised expiry
-(`S3 credentials broadcast to workers`).
+A renewed credential needs no broadcast: the next block sent carries it.
 
 ### The per-thread session cache
 
 `odc.loader` caches a boto3 `AWSSession` per thread in
 `threading.local` on first use and ignores subsequent env var updates for that thread's lifetime.
-Dask task pool threads are long-lived, so the initial 1 h STS token was being pinned across
-refreshes and expiring mid-read. `auth.py` patches `odc.loader._rio.ThreadSession` at module
+A worker process outlives many 1 h STS tokens, so the first would stay pinned and expire mid-read. `auth.py` patches `odc.loader._rio.ThreadSession` at module
 import time so each thread self-detects `AWS_ACCESS_KEY_ID` drift and rebuilds its cached session
 from current env vars; `rasterio.env.Env`, entered by `odc.loader.rio_env()` on every `/vsis3/`
 open, then hands GDAL the refreshed session's frozen credentials, so no `gdal.SetConfigOption` or
@@ -73,9 +68,8 @@ open, then hands GDAL the refreshed session's frozen credentials, so no `gdal.Se
 
 ### The project's own bucket is read and written with the IAM role
 
-OPERA asset STS credentials are intentionally **never cleaned up** from env vars, which avoids
-one Dask task's cleanup removing credentials another still needs. The consequence: once
-`set_s3_credentials` runs, the `AWS_*` env vars hold OPERA-scoped tokens granting access **only**
+OPERA asset STS credentials are intentionally **never cleaned up** from a worker's env vars. The
+consequence: once `adopt_s3_credentials` runs there, the `AWS_*` env vars hold OPERA-scoped tokens granting access **only**
 to `asf-cumulus-prod-opera-products`, so any S3 access to the project's own bucket resolving from
 those env vars — every icechunk `Repository.open`/`create` in the S1 write path — fails with
 `AccessDenied`.
@@ -89,14 +83,16 @@ credentials, bypassing the env vars. The mechanism:
   env vars hold. It returns `icechunk.S3StaticCredentials`.
 - `storage.zarr_store` exposes a `credentials_provider(provider)` **context manager**.
   `_create_storage` uses the registered provider as the `get_credentials` callback for any S3
-  open lacking an explicit one, for the duration of the block — scoped rather than permanent, so a
-  reused Dask worker is not left pinned to it, and the previous provider is restored even if the
-  body raises. The storage layer ships this as `None` and never imports botocore, per the
+  open lacking an explicit one, for the duration of the block, and the previous provider is restored
+  even if the body raises. The storage layer ships this as `None` and never imports botocore, per the
   `aws` import contract in `.importlinter`; only the AWS provider supplies it.
 - The `process_roi_sar` Prefect task registers `iam_icechunk_credentials` through that hook when
-  `use_s3_direct=True`. **In the task shell, not the flow body** — under the Dask task runner the
-  domain function and its store writes execute in a *worker* process, so a provider registered in
-  the flow-runner process would never reach them.
+  `use_s3_direct=True`. The provider travels to the workers inside the store session each block is
+  written to, so a worker resolves the role for itself.
+- **One process asks for all of them.** Hundreds of processes resolving the role at once are refused by
+  the credential endpoint, so the task shell starts the pool inside `shared_role_credentials`: it
+  resolves the role into a file only its user can read, keeps it current, and points the workers' AWS
+  SDK at it.
 
 ### The ROI mask resolves its credential at read time
 
@@ -104,19 +100,13 @@ The plain-Zarr side needs the same identity and one property beyond it. An ROI m
 through fsspec rather than icechunk, and
 `providers/aws/credentials.py::iam_s3_storage_options` is the fsspec counterpart — the same
 env-stripped chain in the shape fsspec takes as `storage_options`. The ingest is handed the
-**callable**, not its result, and `read_roi_mask` resolves it inside each block read rather than
-once at graph build.
+**callable**, not its result, and `roi.RoiMask` resolves it inside each block's mask read.
 
-That matters because the mask array is LAZY: its block reads happen inside a later
-`write_day_windows` compute, which on the radar path spans a whole 30-day batch. One credential
-resolved at graph-build time would be presented by every one of those reads and, once expired,
-fail with `ExpiredToken` on a bucket the role can always read — a lifetime problem wearing a
-permissions problem's error message. Two consequences: each block read pays its own store open
-and metadata round trip where a credential resolved once at graph build paid one for the whole
-array, and the returned array is cloudpickle-only because the closure is nested. Both are
-measured in [ADR 022](../../context_docs/decisions/022-resolve-the-roi-mask-credential-at-read-time.md),
-and both argue against handing this array to a plain-pickle boundary or reading a zone grid you
-do not need.
+A leg outlives any one credential, and one resolved at its start would be presented by every read after
+and, once expired, fail with `ExpiredToken` on a bucket the role can always read — a lifetime problem
+wearing a permissions problem's error message. The price is that each block pays its own store open and
+metadata round trip. Why it is done this way is
+[ADR 022](../../context_docs/decisions/022-resolve-the-roi-mask-credential-at-read-time.md).
 
 ### IMDS throttling: why `_resolve_iam_credentials` is cached
 
@@ -179,9 +169,9 @@ An ingest outlives many tokens, so nothing is signed when the catalogue is queri
 its URL at the moment it reads (`auth.sign_azure_href`, called from `stac._SourceReader.read`), and
 everything else in the ingest sees the catalogue's unsigned URLs.
 
-**A Dask fleet shares one token.** The token service throttles each public address, and a fleet's
-workers all leave through one NAT address; when each worker asked for its own, two 60-worker fleets
-behind one address were refused (HTTP 429) for longer than any retry could wait. So the token lives
-on the Dask scheduler, and a worker asks the service only when the fleet's token is near expiry: the
-service hears from about one worker per fleet every 35 minutes. A failed renewal never stops reads
-while a valid token remains. How renewal, failure and pauses work is in `auth.py`.
+**One process keeps the token for all of a leg's workers.** The token service throttles each public
+address, and it refused (HTTP 429) fleets whose workers each asked for their own, for longer than any retry
+could wait. So the ingest's own process fetches each container's token and renews it ten minutes before it
+expires (`auth.LentSasTokens`), and every block takes the current one to its worker. The service hears from
+one process per leg about every 35 minutes. A worker asks for itself only if a read outlives the token its
+block came with. A failed renewal never stops reads while a valid token remains.

@@ -1,7 +1,7 @@
 # Inference performance harness
 
 > **Scope: the INFERENCE half of the pipeline** — the Ray / GPU fill stage. For
-> the ingest half (the Dask / Fargate scheduler + workers), see
+> the ingest half (containers of worker processes), see
 > [`../ingest/`](../ingest/README.md). Start at [`../README.md`](../README.md)
 > for which harness to reach for.
 

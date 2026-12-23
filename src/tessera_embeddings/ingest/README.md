@@ -37,7 +37,6 @@ into Icechunk/Zarr stores. Used by the Tessera ingestion flows (`ingest_s1_roi_s
 - [Authentication (EDL / OPERA data)](#authentication-edl--opera-data) · [docs/ingest/authentication.md](../../../docs/ingest/authentication.md)
 - [Error handling](#error-handling) · [docs/ingest/error-handling.md](../../../docs/ingest/error-handling.md)
 - [Performance](#performance) · [docs/ingest/performance.md](../../../docs/ingest/performance.md)
-- [Accessing the Dask Dashboard](#accessing-the-dask-dashboard)
 
 Read the overview below; the rest of this file is a map. Every subject with machinery of its own
 is summarised here in a paragraph and explained in a standalone document under
@@ -80,11 +79,11 @@ A duplicate is kept rather than discarded: it becomes the next rung the read fal
 What survives is then sorted — optical clearest scene first, radar most-acquired burst first — and
 that sort decides which source supplies a pixel where two of one solar day overlap.
 
-**Mosaic writing.** What survives is loaded lazily through `odc.stac.load` into a
-Dask-backed array, corrected at load time where a producer's reflectance offset requires it,
-converted where radar backscatter needs decibels, and written one date at a time into the
-ROI's live windows. Writing per date rather than per year keeps the Dask graph small enough
-for a scheduler to hold. Each date is stored as `INGEST_CHUNKS` blocks, one object each, which is
+**Mosaic writing.** What survives is planned a date at a time: which source reaches which 4096 px block of
+the ROI's live windows, in what order they fuse, and what each is owed. A pool of worker processes then
+takes each block from source read to stored object, removing a producer's reflectance offset as each source
+is read and converting radar backscatter to decibels. One or more dates land in one commit.
+Each date is stored as `INGEST_CHUNKS` blocks, one object each, which is
 also the unit ingest writes. Each block is a shard of smaller inner chunks
 (`INGEST_INNER_CHUNKS`: 512 rows of one 2048-px inference tile), so a reader decompresses only the
 rows and tile it asks for rather than the whole block, and every inner chunk is compressed with
@@ -93,10 +92,10 @@ storing 6% less.
 
 **Where the rest of the machinery lives.** Those four stages are the whole pipeline. Everything
 else exists because catalogues rate-limit and refuse, granules get reprocessed and duplicated,
-objects fail to read while reporting success, credentials expire mid-run, and a task graph over a
-whole zone-year exhausts a scheduler's memory before reading a byte. This README follows the
+objects fail to read while reporting success, credentials expire mid-run, and a pool of
+processes is only as fast as it is kept busy. This README follows the
 happy path and links each of those subjects to its own document; the failure modes are
-[docs/ingest/error-handling.md](../../../docs/ingest/error-handling.md) and the scheduler's limits
+[docs/ingest/error-handling.md](../../../docs/ingest/error-handling.md) and what bounds a run
 [docs/ingest/performance.md](../../../docs/ingest/performance.md).
 
 ---
@@ -113,18 +112,20 @@ happy path and links each of those subjects to its own document; the failure mod
 | `item_baselines.py` | The one reader of `s2:processing_baseline`. Reports integer hundredths (`04.00` -> `400`) and `None` for every kind of unreadable. |
 | `asset_locations.py` | Where an item's assets live, keeping two questions apart: whether the read is cheap (the bucket's REGION) and whether the offset is already removed (the PRODUCER). `AssetSources` reports the keys it could not resolve instead of dropping them. |
 | `duplicates.py` | Keeps one copy of each image of a tile-date — the catalogue lists an image again whenever it is reprocessed — and every image. Rejected copies are kept as a fallback. [§ Duplicate copies](../../../docs/ingest/duplicate-copies.md) |
-| `loader_failures.py` | Keeps what a failed load knows — which object, and why — neither of which reaches the caller on its own. One `install_capture_everywhere` call covers every current and future worker. [§ When a source object will not read](../../../docs/ingest/error-handling.md#when-a-source-object-will-not-read) |
+| `loader_failures.py` | Keeps what a failed load knows — which object, and why — neither of which reaches the caller on its own. Every worker of a pool installs its capture as it starts, and a failed block brings the evidence back. |
 | `auth.py` | Earthdata Login for ASF-hosted OPERA data: S3 direct access on roughly hourly credentials, plus legacy signed URLs. Renewal is timer-driven, because the credentials expire on their own clock. [§ Authentication](../../../docs/ingest/authentication.md) |
-| `transforms.py` | Post-load lazy Dask transforms. Currently `amplitude_to_db`. [§ Backscatter to decibels](../../../docs/ingest/radar.md#backscatter-to-decibels) |
+| `transforms.py` | Radar amplitude to decibels: `amplitude_to_db_pixels` for a block, `amplitude_to_db` for a lazy load. [§ Backscatter to decibels](../../../docs/ingest/radar.md#backscatter-to-decibels) |
 | `roi.py` | ROI utilities: read an existing Zarr ROI store, rasterise a GeoJSON polygon to a boolean mask on a UTM grid, load Sentinel-2 tile footprints. [§ Generating an ROI](#generating-an-roi) |
-| `roi_processing.py` | Higher-level ROI helpers used by the `generate_roi` flow. |
+| `roi_processing.py` | What both sensors do about a date whose source will not read: the retry, and the context that names it and completes its reason. |
 | `land_mask.py` | Builds per-zone coverage bitmaps from the partner's land mask, and writes and validates zone ROIs (`export_zone_roi`, `validate_zone_roi`). [§ Zone ingestion](#zone-ingestion-the-global-campaign--adr-011) |
 | `source_coverage.py` | Optical preflight: does the catalogue publish anything reaching a zone's live land in this window, answered before any cluster is provisioned. Three-valued — only a positive finding of absence refuses, and the campaign then marks the cell complete with no data, recording why (`runs[year].empty_reason`). [§ Zone ingestion (the global campaign) — ADR-011](#zone-ingestion-the-global-campaign--adr-011) |
 | `catalogue_refusal.py` | Tells a catalogue that is BUSY apart from one that cannot serve this REQUEST, and names the request either way. [§ When the catalogue refuses](../../../docs/ingest/error-handling.md#when-the-catalogue-refuses-naming-the-request-and-telling-the-two-refusals-apart) |
 | `provenance.py` | The ingest half of the provenance record: stamps each item with its fusion position, marks the copies dropped before the fuse, packs and splits the per-pixel source index, and builds each slot's granule list. Runs only with the `provenance` switch on. [§ Provenance](../../../docs/ingest/provenance.md) |
 | `live_windows.py` | Derives the chunk-aligned live windows every ingest loads and writes, and narrows them per date to the land that date's imagery reaches. [§ Cropping to live windows](../../../docs/ingest/performance.md#cropping-to-live-windows-unconditional) |
 | `_http.py` | Shared HTTP helpers for catalogue and granule queries: retries that log each attempt, calls the caller can abandon, and a guard for replies that claim success but are not JSON. |
-| `_pipeline.py` | A prepare/consume pipeline with a look-ahead depth, so the next item is prepared while the current one is consumed. Buys buffering, never concurrency. S2 dates go through it automatically on every fleet up to 140 workers. [§ Pipelining a date's preparation](../../../docs/ingest/performance.md#pipelining-a-dates-preparation-automatic) |
+| `_pipeline.py` | A prepare/consume pipeline with a look-ahead depth, so the next batch is prepared while the current one is written. [§ Preparing the next batch](../../../docs/ingest/performance.md#preparing-the-next-batch-during-the-write-pipeline_dates) |
+| `block_load.py` | Plans a solar day once, and reads one planned block in a worker with odc's own reader. [§ How a leg runs](../../../docs/ingest/performance.md#how-a-leg-runs) |
+| `block_pool.py` | The worker processes a leg runs on: their settings, failures that keep their cause, stalls and lost workers, and the credentials every block carries. |
 
 ---
 
@@ -161,13 +162,13 @@ Ingestion flows call:
 - `read_roi_metadata(roi_path)` — returns `ROIMetadata`: WGS84 bbox (for STAC queries),
   native CRS string, `odc.geo.GeoBox` (for `geobox=` kwarg to `odc.stac.load` so output
   grids align exactly), width/height.
-- `read_roi_mask(roi_path, chunks)` — returns a lazy Dask boolean array for masking.
+- `RoiMask(path, storage_options).read(window)` — the mask's pixels over one window, read by whichever
+  process needs them.
 
 ### Applying the ROI Mask
 
-`roi_processing.apply_roi_mask` broadcasts the 2D mask over the time dimension and sets
-out-of-ROI pixels to 0 across all dataset variables. The caller reads the mask once, with its
-credentials, and passes it in; the function never reads the store itself.
+The worker that reads a block reads the mask over it too (`block_load.read_in_roi`), and sets out-of-ROI
+pixels to 0 in every variable. The mask's credential is resolved at that read.
 
 ### Zone ingestion (the global campaign) — ADR-011
 
@@ -190,13 +191,13 @@ The high-level entry point is `ingest_tile()` in `stac.py`. It runs four stages 
 1. Item query        — find items for the tile/bbox + date range (S1: native CMR
                        granule query, orbit-filtered server-side)
 2. Date dedup        — drop items whose dates are already in the Zarr store
-3. odc.stac.load     — lazy-load COGs into a Dask-backed xarray Dataset. The S2
+3. odc.stac.load     — lazy-load COGs into a lazy xarray Dataset. The S2
                        baseline correction happens here, per source, inside the read
 4. Corrections       — dB conversion (S1)
 ```
 
 `query_stac_items` and `load_stac_items` expose these stages separately so a flow could
-check for new data before spinning up a Dask cluster (see `has_new_stac_dates`, which is
+check for new data before dispatching a leg (see `has_new_stac_dates`, which is
 not yet wired into any flow — [issue #47](https://github.com/dClimate/tessera-embeddings/issues/47)).
 
 ### STAC Providers and Collections
@@ -514,8 +515,8 @@ and approve the **ASF Cumulus** application at
 [urs.earthdata.nasa.gov](https://urs.earthdata.nasa.gov) → Authorized Apps.
 
 The pipeline exchanges those for roughly hourly AWS STS credentials scoped to ASF's OPERA bucket
-and reads it directly over S3, renewing them on a timer and broadcasting them to every Dask worker.
-Because those credentials occupy the `AWS_*` environment variables, every read and write on the
+and reads it directly over S3, renewing them on a timer and sending the current ones with every block.
+Because those credentials occupy a worker's `AWS_*` environment variables, every read and write on the
 project's own bucket resolves the deployment's IAM role instead. Renewal, the per-thread session
 patch, the IAM identity and why it is cached, URL rewriting and the signed-URL fallback are in
 **[docs/ingest/authentication.md](../../../docs/ingest/authentication.md)**.
@@ -532,31 +533,6 @@ date given up is given up for good, so the pipeline spends time rather than date
 ## Performance
 
 What bounds an ingest and the levers against it are in
-**[docs/ingest/performance.md](../../../docs/ingest/performance.md)**. The short version: the Dask scheduler is one
-process holding the whole task graph, so every lever either keeps the graph small enough to fit
-or keeps the fleet busy once it does, and the two pull against each other.
-
-## Accessing the Dask Dashboard
-
-Ingestion flows run a Dask cluster on ECS Fargate. The scheduler is in a private subnet.
-Use SSM port forwarding to reach the Bokeh dashboard:
-
-```bash
-# Look up TASK_ID and RUNTIME_ID for the Dask scheduler task in the ECS console
-aws ssm start-session \
-  --target ecs:yield-cluster_${TASK_ID}_${RUNTIME_ID} \
-  --document-name AWS-StartPortForwardingSession \
-  --region <aws-region> \
-  --parameters '{"portNumber":["8787"],"localPortNumber":["8787"]}'
-```
-
-Then open http://localhost:8787 in your browser. `log_dashboard_ssm_command` (in
-`providers/aws/dask.py`) logs the same command with the target and region already filled in
-once the cluster is up.
-
-`AWS-StartPortForwardingSession` forwards a port on the scheduler container itself. The
-`AWS-StartPortForwardingSessionToRemoteHost` variant is for hosts reachable *from* the
-container (RDS, an internal ALB); current SSM agents refuse loopback destinations for it and
-fail with `Forwarding to IP address localhost is forbidden`.
-
-Requires the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) (`brew install session-manager-plugin`).
+**[docs/ingest/performance.md](../../../docs/ingest/performance.md)**. The short version: a leg is one
+container of worker processes, each taking one block at a time, so every lever either removes blocks or
+fills the gaps between them.

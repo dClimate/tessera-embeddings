@@ -27,7 +27,7 @@ run_global_campaign ──► fill-zones-sequential  (one per Ray cluster; per (
    ├─ ingest-zone-year ──► export_zone_roi(zone)         {inputs}/rois/zarrs/zone_33N.zarr
    │      │                  (ZoneSpec grid + tile_live mask; ocean-tile skip)
    │      ├─ marker probe (ingest_marker fingerprint; stale/partial ⇒ clear+rebuild)
-   │      ├─ (live-chunk count ⇒ max_workers)
+   │      ├─ (live-chunk count ⇒ processes)
    │      ├─ ingest_s1_roi_sar × orbit ┐  concurrent, onto
    │      ├─ ingest_s2_roi_reflectance ┘  {inputs}/mosaics/33N/2025/
    │      ├─ check_time_window_coverage (strict span; allow_partial_window escape)
