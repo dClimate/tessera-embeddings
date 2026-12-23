@@ -1082,7 +1082,8 @@ pointer, never a derivation.
 | document | authoritative for | explicitly NOT for |
 |---|---|---|
 | this file | what runs, with what settings, in what order, and what to do when it breaks | any figure's derivation |
-| [`campaign-cost-model.md`](campaign-cost-model.md) | every cost, rate, fleet size and GPU-hour figure; the per-pixel source-coverage census; and (§5b) how work balances across N clusters | operational order |
+| [`campaign-cost-model.md`](campaign-cost-model.md) | every v1.1 cost, rate, fleet size and GPU-hour figure, and the v2 forecast; the per-pixel source-coverage census; and (§5b) how work balances across N clusters | operational order |
+| [`v2-campaign-cost.md`](v2-campaign-cost.md) | what the v2 campaign cost, and the rates for costing new work | the v1.1 campaign |
 | [`../inference/inference-on-gpus.md`](../inference/inference-on-gpus.md) | everything the GPU does: the saturation work, which cards may be rented, how the batch is sized to one, and the measured per-cell campaign behaviour behind the cost basis | anything from a run still in flight, which it now refuses to carry |
 | [`../ingest/campaign-ingest-measurements.md`](../ingest/campaign-ingest-measurements.md) | every ingest measurement — what each change bought, what failed, the graph and catalogue budgets, and the fleet-scale throughput work | any figure quoted without its season, since the duration basis is January-conditions |
 | [`../storage/writing-to-the-global-store.md`](../storage/writing-to-the-global-store.md) | how a finished cell is written: the fork pool, the session catch-up, the credential incident, why commits are ungated, and the published registry | the store's user-facing layout, which is §2 here |

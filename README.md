@@ -168,11 +168,11 @@ compute anything — checking each zone's `years_complete` first, because unfill
 as fill values rather than as an error. Note that each UTM zone corresponds to one zarr group and
 the data within is projected to the corresponding UTM-specific EPSG.
 
-The global campaign is complex, long, and extremely expensive (see ['context_docs/campaign/campaign-cost-model.md'](context_docs/campaign/campaign-cost-model.md)). When done it creates a more complex Icechunk Zarr with
+The global campaign is complex, long and expensive: with version 2 of the model it cost about $52,000 for each year of the
+globe at AWS list prices (see [`context_docs/campaign/v2-campaign-cost.md`](context_docs/campaign/v2-campaign-cost.md)). When done it creates a more complex Icechunk Zarr with
 Zarr Groups that require a very slightly more complex access pattern. We have primarily exposed
-it here as a matter of transparency. However, if you wish to run a campaign yourself and have a 
-spare ~1 million dollars, by all means go ahead, the code as written will do so efficiently with
-minor modifications to your use case.
+it here as a matter of transparency. However, if you wish to run a campaign yourself, the code as written
+will do so efficiently with minor modifications to your use case.
 
 Note that the global store's time intervals were fixed at Jan 1 - December 31st calendar years,
 but with minimal intervention the inference code will absolutely support custom time intervals,

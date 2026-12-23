@@ -68,8 +68,13 @@ context_docs/
 │   ├── campaign-plan.md                        <- START HERE. What runs, with what settings, in
 │   │                                              what order, and what to do when it breaks.
 │   │                                              §11 is the authority map over everything else
-│   ├── campaign-cost-model.md                  every cost, rate, fleet size and GPU-hour, plus
+│   ├── campaign-cost-model.md                  v1.1's costs, rates and fleet sizes, and the v2 forecast, plus
 │   │                                              how work balances across N clusters (§5b)
+│   ├── v2-campaign-cost.md                     HOW TO COST NEW WORK: rates, method, accuracy and
+│   │                                              examples, from what the 2019–2025 v2 campaign cost
+│   ├── v2-campaign-cost-by-zone.md             the same, for each of the 114 half-zones with land
+│   ├── v2-campaign-cost-data/                  the timings behind both: every tile's GPU time and
+│   │                                              every ingest run, as Parquet
 │   ├── campaign-validation-and-monitoring.md   how each published cell is checked, and how a
 │   │                                              finding reaches a person
 │   ├── latin-america-update.md                 filling Latin America's 2024–2025 gaps and small
