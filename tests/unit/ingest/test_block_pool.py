@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
+import multiprocessing
 import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -68,6 +71,43 @@ def _refused(n: int) -> int:
     """As above, but GDAL logged that the service refused, and raised only the codec failure that followed."""
     logging.getLogger("rasterio._env").warning("CPLE_AppDefined in HTTP response code: 503 SlowDown")
     return _unreadable(2) if n == 2 else n
+
+
+_held: list[int] = []
+
+
+def _hold(value: int) -> None:
+    _held[:] = [value]
+
+
+def _what_is_held(_: int) -> list[int]:
+    return list(_held)
+
+
+def _announce_pid_then_hang(folder: str) -> None:
+    Path(folder, str(os.getpid())).touch()
+    time.sleep(120)
+
+
+def _run_hanging_pool(folder: str) -> None:
+    """The process a cancelled flow is: SIGKILLed with its workers mid-block."""
+    with BlockPool(2) as pool:
+        list(pool.run(_announce_pid_then_hang, [folder] * 2))
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_until(condition, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return condition()
 
 
 @pytest.fixture(scope="module")
@@ -151,6 +191,41 @@ def test_a_write_keeps_waiting_once_any_attempt_was_refused(pool) -> None:
             list(pool.run(attempt, [2]))
         verdicts.append(waits(caught.value))
     assert verdicts == [True, True]
+
+
+def test_every_block_takes_along_what_is_current_when_it_is_sent(pool) -> None:
+    versions = itertools.count(1)
+    with pool.lending(lambda: next(versions), _hold):
+        seen = [held for (held,) in pool.run(_what_is_held, range(6), max_in_flight=1)]
+    assert seen == [1, 2, 3, 4, 5, 6]
+    assert next(versions) == 7
+    list(pool.run(_what_is_held, range(2)))
+    assert next(versions) == 8, "a block sent after the loan ended still asked for a value"
+
+
+def test_a_loan_that_cannot_be_had_fails_the_run(pool) -> None:
+    def refused() -> int:
+        raise ConnectionError("token service down")
+
+    with pool.lending(refused, _hold), pytest.raises(ConnectionError, match="token service"):
+        list(pool.run(_square, range(3)))
+    assert list(pool.run(_square, [3])) == [9]
+
+
+def test_workers_exit_when_the_process_that_started_them_is_killed(tmp_path) -> None:
+    flow = multiprocessing.get_context("spawn").Process(target=_run_hanging_pool, args=(str(tmp_path),))
+    flow.start()
+    pids: list[int] = []
+    try:
+        assert _wait_until(lambda: len(list(tmp_path.iterdir())) == 2, 60), "the workers never started"
+        pids = [int(p.name) for p in tmp_path.iterdir()]
+        flow.kill()
+        flow.join()
+        assert _wait_until(lambda: not any(map(_alive, pids)), 15), "a worker outlived the process that started it"
+    finally:
+        flow.kill()
+        for pid in filter(_alive, pids):
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_a_dead_worker_loses_the_pool_once_and_the_retry_has_a_new_one() -> None:

@@ -24,7 +24,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlsplit
 
@@ -96,17 +96,60 @@ def sign_azure_href(href: str) -> str:
     renews, and its read waits for it while the others carry on with the copy; only a copy that
     has expired makes every read wait.
     """
+    key = _azure_container(href)
+    if key is None:
+        return href
+    return f"{urlsplit(href)._replace(query='').geturl()}?{_current_sas_token(key)[0]}"
+
+
+def _azure_container(href: str) -> tuple[str, str] | None:
+    """The storage account and container ``href`` is in, or ``None`` if it is not on Azure."""
     parts = urlsplit(href)
     if not parts.netloc.endswith(_AZURE_BLOB_HOST):
-        return href
-    key = (parts.netloc.removesuffix(_AZURE_BLOB_HOST), parts.path.split("/")[1])
+        return None
+    return parts.netloc.removesuffix(_AZURE_BLOB_HOST), parts.path.split("/")[1]
+
+
+def _current_sas_token(key: tuple[str, str]) -> tuple[str, float]:
+    """This process's token for ``key`` and its expiry, renewed first if it is due."""
     token, expiry, due = _sas_tokens.get(key, _NO_TOKEN)
     if time.time() >= due and (_sas_lock.acquire(blocking=False) or (expiry <= time.time() and _sas_lock.acquire())):
         try:
             token, expiry, due = _sas_tokens[key] = _renewed_copy(key)
         finally:
             _sas_lock.release()
-    return f"{parts._replace(query='').geturl()}?{token}"
+    return token, expiry
+
+
+class LentSasTokens:
+    """The Planetary Computer tokens one process keeps for the workers that read for it.
+
+    Its :meth:`current` and :func:`adopt_sas_tokens` are the two halves of
+    :meth:`~tessera_embeddings.ingest.block_pool.BlockPool.lending`: only this process ever asks the
+    token service, which refuses a box's worth of processes asking together.
+    """
+
+    def __init__(self) -> None:
+        self._containers: set[tuple[str, str]] = set()
+
+    def cover(self, hrefs: Iterable[str]) -> None:
+        """Keep a token for every Azure container these are in. Cover an object before it is read."""
+        self._containers.update(key for href in hrefs if (key := _azure_container(href)) is not None)
+
+    def current(self) -> dict[tuple[str, str], tuple[str, float]]:
+        """Each covered container's token and expiry, renewing any with under ten minutes left."""
+        return {key: _current_sas_token(key) for key in tuple(self._containers)}
+
+
+def adopt_sas_tokens(tokens: Mapping[tuple[str, str], tuple[str, float]]) -> None:
+    """Read on ``tokens`` in this process, wherever they outlast what it holds.
+
+    Not due for renewal until they expire, so this process asks the service itself only if a read
+    outlives the token its block came with.
+    """
+    for key, (token, expiry) in tokens.items():
+        if expiry > _sas_tokens.get(key, _NO_TOKEN)[1]:
+            _sas_tokens[key] = (token, expiry, expiry)
 
 
 def _renewed_copy(key: tuple[str, str]) -> tuple[str, float, float]:

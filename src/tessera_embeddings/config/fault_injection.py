@@ -127,10 +127,11 @@ def hard_exit_after_flush(
 ) -> None:
     """Announce, flush every log handler, and end this process without unwinding anything.
 
-    THE ONE PLACE THE PACKAGE HARD-EXITS, and a structural test keeps it that way. Two callers:
-    :meth:`ArmedFault.die_between_commits` (the supervised drill) and
+    THE ONE PLACE THE PACKAGE HARD-EXITS, and a structural test keeps it that way. Three callers:
+    :meth:`ArmedFault.die_between_commits` (the supervised drill),
     ``fill_zones_sequential._end_process_after_wedged_drain`` (a trailing-assembly thread that
-    cannot be joined). ``os._exit`` rather than ``sys.exit`` because the second caller's whole
+    cannot be joined) and ``ingest.block_pool._exit_with_parent`` (a pool worker whose starting
+    process was killed). ``os._exit`` rather than ``sys.exit`` because the second caller's whole
     reason for being here is a non-daemon thread a normal shutdown would wait on forever.
 
     **The exit is the contract; the announcement is best-effort.** The ``finally`` delivers that
