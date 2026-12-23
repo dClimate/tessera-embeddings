@@ -667,17 +667,15 @@ def ingest_s2_roi_reflectance(
             if not is_unreadable_source(exc):
                 raise
             read_error = exc
-        gated = replace(planned, gate_s=time.monotonic() - started)
+        gated = replace(planned, gate_s=time.monotonic() - started, read_error=read_error)
         if read_error is not None:
-            return gated.skipped("unreadable", read_error=read_error)
-        if not passes:
-            return gated.skipped("coverage")
-        if not gated.windows:
+            gated = gated.skipped("unreadable")
+        elif not passes:
+            gated = gated.skipped("coverage")
+        elif not gated.windows:
             # No live cell is reachable today. Reached only under a zero threshold, since an
             # empty footprint counts zero above; writing no windows would commit an empty date.
-            # DEBUG: per skipped date; counted in the coverage-filter summary.
-            log.debug("Skipping date: its imagery reaches no live window")
-            return gated.skipped("no-live-window", items=())
+            gated = gated.skipped("no-live-window", items=())
         return gated
 
     def _prepare_date(day_items: list) -> _PreparedDate:
