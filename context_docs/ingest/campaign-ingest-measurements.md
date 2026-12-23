@@ -892,7 +892,7 @@ nothing through zarr or icechunk.
 The cost gaps came from two places. One was a few batches whose straggling reads moved by 100 to
 200 s, in both directions. The other was the tail after the last batch.
 
-**Controlled: the write path with source reads taken out.** `scripts/diagnostic/ingest_write_bench.py`
+**Controlled: the write path with source reads taken out.** `scripts/diagnostic/ingest_write_bench.py` (deleted with the Dask write path it timed, [ADR 046](../decisions/046-ingest-runs-on-a-process-pool.md))
 sets up the write path like this:
 
 - **Driver:** the library's `write_days_windows`.
@@ -3182,3 +3182,27 @@ fleet start on the other. Counting both, the 35N week costs 55–60% of the $2.0
 
 **Dask on the same box did not work** as a same-hardware reference: it exhausted DNS, then hung twice
 with a task pending and every worker idle. The cause was not found.
+
+### 17.1 The drivers on the pool, against the drivers on Dask (2026-12-23)
+
+**Question.** §17 compared pixels only, for S2. Once both drivers run on the pool, do whole ingests leave the
+same store?
+
+**Answer: yes, on the two small runs made.** Each ran the old driver on a local Dask cluster and the new one
+on the pool, from the same inputs, with provenance on, on one laptop. The new code deletes the old, so
+neither can be repeated from one checkout.
+
+| | S2, Denver, July 2024 | S1, synthetic bursts |
+|---|---|---|
+| Inputs | live Earth Search, Collection 1 | two overlapping bursts a date, one date moved to the next day by the solar offset |
+| Extent | one block | four blocks |
+| Dates | 10 written, 3 failed the gate, in both | 4 written, in both |
+| Stored keys | the same 166 | the same 53 |
+| Stored bytes that differ | none | none in any pixel array: 49 million non-empty pixels a band |
+| Attributes and granule lists | the same, except the ingest code identity | the same, except the code identity and the two runs' own file names |
+
+In the test suite, a block write and a dask write of odc's lazy load leave the same bytes for both sensors,
+with and without provenance (`tests/unit/ingest/test_block_write_parity.py`).
+
+**Not covered:** real OPERA reads and their credential, anything at scale, a long run, and more than one leg
+on a machine.

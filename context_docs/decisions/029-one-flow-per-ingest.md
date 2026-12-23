@@ -1,6 +1,8 @@
 # 029 — One flow per ingest
 
-**Status:** Proposed 2026-10-19. Replaces the "two-flow pattern" guidance in the Prefect README and
+**Status:** Proposed 2026-10-19. **Partly superseded by [ADR 046](046-ingest-runs-on-a-process-pool.md)
+(2026-12-23):** one flow per ingest stands, but there is no cluster any more, and the task runs in the flow's
+own process. Replaces the "two-flow pattern" guidance in the Prefect README and
 the ingest flows' docstrings, which no ADR recorded.
 
 ## Context

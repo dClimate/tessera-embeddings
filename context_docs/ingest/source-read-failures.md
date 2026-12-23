@@ -2154,6 +2154,12 @@ it is finally computed, and a gate that computes a subset of bands only protects
 
 ## Why the reason was hard to read — an evidence gap, now closed
 
+*Written when ingest ran on Dask. Since [ADR 046](../decisions/046-ingest-runs-on-a-process-pool.md) there is
+no cluster to ask and no plugin to install: a failed block brings back its exception chain, the objects it gave
+up on and the refusals GDAL logged (`ingest/block_pool.py`). GDAL's exceptions turn out to pickle by themselves.
+What broke them was `tblib`, which `distributed` installs and dask then puts in charge of exceptions. The
+reducer described below still guards an environment that has it.*
+
 The twin of the attribution gap above, and the deeper of the two. That one lost WHICH object
 failed. This one lost WHY, and it is why Causes 2, 4 and 8 were each hard in the same way: every
 one was a classifier reading a string that no longer contained the answer.
