@@ -1,7 +1,7 @@
 """Zarr store management utilities for reflectance and cloudmask data.
 
 Creating, reading and writing the Icechunk-backed Zarr stores that hold preprocessed
-Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomically:
+Sentinel-2 reflectance and cloud masks. Five write paths, all committing atomically:
 
 - **create** (:func:`write_dataset` on a fresh store) — ``to_icechunk`` mode ``"w"``
   writes the whole array.
@@ -17,6 +17,9 @@ Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomica
   blocking compute per window, so their critical paths overlap across the fleet instead of
   summing — the same store either way, and the windows' chunk-disjointness is what makes
   the merged changesets conflict-free.
+- **block batch** (:func:`write_days_blocks`) — the same store as the windowed batch, written
+  without dask: one worker process takes each block from source read to stored object. No
+  ingest uses it yet.
 - **shard-assemble** (embeddings only; in :mod:`tessera_embeddings.inference.assembly` +
   :mod:`tessera_embeddings.storage.shard_writer`) — staged inference tiles written
   straight into the output arrays as raw-zarr fork/merge region writes:
@@ -27,13 +30,14 @@ Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomica
 
 import itertools
 import logging
+import pickle
 import time
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 import dask.array as da
 import fsspec
@@ -1877,6 +1881,122 @@ def write_days_windows(
                     window[1],
                     time.monotonic() - window_started,
                 )
+
+
+class BlockRunner(Protocol):
+    """Runs a module-level function over payloads in worker processes; ``ingest.block_pool.BlockPool`` is one."""
+
+    def run(self, fn: Callable[[Any], Any], payloads: Iterable[Any]) -> Iterator[Any]:
+        """Yield each payload's result as it finishes, in any order."""
+        ...
+
+
+@dataclass(frozen=True)
+class BlockWrite:
+    """One block of one date: where it goes, and what the worker reads it from."""
+
+    window: tuple[int, int, int, int]
+    """``(y0, y1, x0, x1)``. Aligned to the store's chunks, and shared with no other block of the date."""
+    source: Any
+    """Picklable. Handed to the batch's ``read`` in the worker."""
+    cost: float = 0.0
+    """Relative time to read. A batch starts its costliest blocks first, since it ends with its slowest."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class DayBlocks:
+    """One date's blocks and its record. A chunk no block covers stays fill, and is not stored."""
+
+    date: str
+    dtypes: Mapping[str, np.dtype]
+    """Every variable the blocks yield, in the order the store is to hold them."""
+    blocks: Sequence[BlockWrite]
+    baselines: Mapping[str, int]
+    granules: str | None = None
+    """The provenance granule list. Every date of a batch has one, or none does."""
+
+
+def _write_block(job: tuple[Callable[[Any], Iterable[tuple[str, np.ndarray]]], bytes, int, BlockWrite]) -> Any:  # noqa: ANN401 — a ForkSession
+    """Worker body: read one block and store it in a fork of the batch's session, which it returns."""
+    read, fork_bytes, t_index, block = job
+    fork = pickle.loads(fork_bytes)
+    store = RegionWriteBatch(fork)
+    y0, y1, x0, x1 = block.window
+    for name, pixels in read(block.source):
+        store.write_window(t_index, slice(y0, y1), slice(x0, x1), {name: pixels})
+    return fork
+
+
+def _check_dtypes(days: Sequence[DayBlocks], group: zarr.Group) -> None:
+    """Refuse a date whose variables differ from the store's: zarr would cast the pixels without a word."""
+    for day in days:
+        for name, dtype in day.dtypes.items():
+            held = cast("zarr.Array", group[name]).dtype
+            if held != dtype:
+                raise ValueError(f"{day.date}: {name} is {dtype}, and the store holds it as {held}")
+
+
+def write_days_blocks(
+    target: MosaicTarget,
+    days: Sequence[DayBlocks],
+    pool: BlockRunner,
+    read: Callable[[Any], Iterable[tuple[str, np.ndarray]]],
+    *,
+    store_attrs: Mapping[str, Any] | None = None,
+) -> None:
+    """Write one or more dates into a mosaic store, block by block in ``pool``, in ONE commit.
+
+    ``read`` is a module-level function. In a worker, it takes a block's ``source`` and yields each
+    variable's finished pixels, which are stored as they arrive, so a worker holds one variable at a
+    time. No pixel passes through this process: it sends each worker a fork of one session, and gets
+    back the fork with the references to what was stored.
+
+    One session and one commit for the batch, because each date's append resizes the time axis, and
+    sessions forked from one snapshot would conflict on that. A failure therefore commits none of the
+    dates, and the retry starts from the last committed state. Dates must strictly increase: their
+    append order IS the time axis's order.
+
+    A missing store is seeded, and the slots, attributes and granule lists recorded, exactly as
+    :func:`write_days_windows` does it. ``store_attrs`` merge into the root attributes in the same
+    commit.
+    """
+    if not days:
+        return  # a commit recording nothing would be noise
+    listed = [day.granules for day in days if day.granules is not None]
+    if listed and len(listed) != len(days):
+        raise ValueError(f"one granule list per date: {len(listed)} for {len(days)} date(s)")
+    whens: list[np.datetime64] = [np.datetime64(day.date, "ns") for day in days]
+    _check_increasing(whens)
+    _check_aligned((block.window for day in days for block in day.blocks), target)
+
+    _seed_if_missing(target, days[0].dtypes, granule_list=bool(listed))
+    baselines = {k: v for day in days for k, v in day.baselines.items()}
+    n_blocks = sum(len(day.blocks) for day in days)
+    started, merge_s = time.monotonic(), 0.0
+    with batched_region_writes(
+        target.path,
+        message=_batch_message(whens, f"{n_blocks} block(s)"),
+        get_credentials=target.get_credentials,
+        s3_region=target.s3_region,
+    ) as batch:
+        _check_dtypes(days, batch.group)
+        slots = _append_slots(batch, target, _SlotRecord(whens, baselines, listed or None, store_attrs))
+        jobs = [(t, block) for t, day in zip(slots, days, strict=True) for block in day.blocks]
+        jobs.sort(key=lambda job: -job[1].cost)
+        # Forked once, after the slots exist, and pickled once: every block's changes are to chunks no
+        # other block touches, so all of them merge into the one session.
+        fork = pickle.dumps(batch.session.fork()) if jobs else b""
+        for written in pool.run(_write_block, ((read, fork, t, block) for t, block in jobs)):
+            merging = time.monotonic()
+            batch.session.merge(written)
+            merge_s += time.monotonic() - merging
+    logger.debug(
+        "Block write: %d block(s) across %d date(s) in %.1fs, %.1fs of it merging",
+        n_blocks,
+        len(days),
+        time.monotonic() - started,
+        merge_s,
+    )
 
 
 def write_dataset(
