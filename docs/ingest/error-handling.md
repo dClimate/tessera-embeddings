@@ -479,6 +479,10 @@ exception as a note, `_exception_chain_text` reads notes with the rest of the ch
 `classify_read_failure` decides from all of it. Both sensors reach this through
 `roi_processing.read_failure_context`, so it is one classifier over one set of evidence.
 
+On the block pool (`ingest/block_pool.py`) no worker is asked. A failed block returns its whole
+exception chain, the hrefs it aborted on and the refusals GDAL logged in that worker, and the pool
+records them in the driver before raising, so the same readers find them there.
+
 That handler only hears what reaches a logger, and most of it does not: rasterio installs its CPL
 handler with `CPLPushErrorHandler`, which GDAL keeps **per thread**, so a message from one of
 GDAL's own fetch threads goes to the process-wide handler and out to stderr, where no

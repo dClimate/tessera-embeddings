@@ -19,6 +19,10 @@ whose bad object has no alternate still walks the whole ladder before giving up.
 A logging handler on each reader process records the hrefs the loader aborted on; the caller
 collects them after a failure and maps them back to the tile-dates that produced them.
 
+The readers below take a Dask ``client`` to ask a cluster's workers. A caller on the block pool passes
+none: a failed block brings its evidence back with its exception, and the pool records it in this
+process (:func:`absorb_evidence`), which the readers always consult.
+
 **Attribution is best effort, and no recovery may depend on it.** A worker that died with the
 read, a cluster already gone when the caller asks, or a loader that words the message differently
 all yield nothing. An empty answer therefore means "attribute nothing" and leaves the caller on
@@ -613,12 +617,12 @@ def _collect[T](client: dask.distributed.Client | None, read: Callable[[], list[
     return found
 
 
-def collect_aborted_hrefs(client: dask.distributed.Client | None) -> list[str]:
+def collect_aborted_hrefs(client: dask.distributed.Client | None = None) -> list[str]:
     """Every aborted href recorded since the last collection, cluster-wide."""
     return _collect(client, drain_local, "aborted hrefs")
 
 
-def collect_logged_refusals(client: dask.distributed.Client | None, since: float | None = None) -> list[str]:
+def collect_logged_refusals(client: dask.distributed.Client | None = None, since: float | None = None) -> list[str]:
     """Every refusal GDAL logged since ``since``, cluster-wide.
 
     ``since`` is a ``time.monotonic`` reading on THIS process, taken when the read began. Each
@@ -648,7 +652,9 @@ _REFUSAL_NOTE = "The source reader logged, but did not raise:"
 _LINES_PER_NOTE = 4
 
 
-def carry_logged_refusal(exc: BaseException, client: dask.distributed.Client | None, since: float | None = None) -> int:
+def carry_logged_refusal(
+    exc: BaseException, client: dask.distributed.Client | None = None, since: float | None = None
+) -> int:
     """Attach to ``exc`` any refusal GDAL logged for this read but did not raise.
 
     The single bridge between the evidence and the verdict, and the only writer of exception
@@ -687,7 +693,7 @@ def carry_logged_refusal(exc: BaseException, client: dask.distributed.Client | N
     return len(lines)
 
 
-def refusal_wait_out(client: dask.distributed.Client | None) -> Callable[[BaseException], bool]:
+def refusal_wait_out(client: dask.distributed.Client | None = None) -> Callable[[BaseException], bool]:
     """The ``wait_out`` predicate for a write whose read failures may be refusals GDAL only logged.
 
     :func:`~tessera_embeddings.ingest.duplicates.is_provider_refusal` unchanged — the verdict is
