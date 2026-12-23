@@ -166,10 +166,8 @@ explicit = true
 # existing `main(argv) -> int`; every one is equally runnable as
 # `python -m tessera_embeddings.profiling.<stage>.<tool>`, which is what a
 # checkout uses. The te-* prefix keeps them namespaced on a shared PATH.
-# The three AWS-facing ones (watch-scheduler, ingest-log-queries,
-# observe-cluster) need the `aws` extra for boto3.
+# The two AWS-facing ones (ingest-log-queries, observe-cluster) need the `aws` extra for boto3.
 [project.scripts]
-te-watch-scheduler = "tessera_embeddings.profiling.ingest.watch_scheduler:main"
 te-ingest-log-queries = "tessera_embeddings.profiling.ingest.ingest_log_queries:main"
 te-ingest-report = "tessera_embeddings.profiling.ingest.report:main"
 te-observe-cluster = "tessera_embeddings.profiling.inference.observe_cluster:main"

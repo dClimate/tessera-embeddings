@@ -201,7 +201,7 @@ class _DeploymentCellInputs:
         The slot is the fleet-wide ceiling: the pool admits this fill's share of its zones, and
         the gate bounds the fleet as a whole, so an admitted cell may still wait here. Held
         across the whole ingest (dispatch through terminal state), because that is the window
-        in which the zone owns a Dask cluster. A Prefect GLOBAL limit rather than a local
+        in which the zone's legs hold machines. A Prefect GLOBAL limit rather than a local
         semaphore, because the clusters are separate flow runs on separate machines and
         nothing in-process can see across them.
 

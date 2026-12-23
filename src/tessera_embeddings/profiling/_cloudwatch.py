@@ -1,6 +1,6 @@
 """CloudWatch plumbing shared by every profiling CLI, for both compute stages.
 
-The ingest tools (``watch_scheduler``, ``ingest_log_queries``) and the inference tool
+The ingest tool (``ingest_log_queries``) and the inference tool
 (``observe_cluster``) all run Logs-Insights queries over a ``--since / --until`` window.
 One copy of the query loop and the timestamp parsing keeps the two harnesses from drifting
 apart on what a failed query means.

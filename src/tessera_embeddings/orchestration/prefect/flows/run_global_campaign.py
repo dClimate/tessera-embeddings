@@ -119,7 +119,7 @@ def _child_tag(flow_run_id: object) -> str | None:
 
 #: Cancelling the campaign must stop what it started. Each `arun_deployment` creates an
 #: INDEPENDENT run, so killing this flow otherwise leaves its in-flight fills and their
-#: ingests running — writing mosaics and store attrs a retry will race, with their Dask and
+#: ingests running — writing mosaics and store attrs a retry will race, with their machines and
 #: Ray fleets still billing. Registered as both terminal hooks because a crashed parent orphans
 #: children exactly like a cancelled one. The child flows keep their OWN teardown hooks; this
 #: one stops the runs those hooks then clean up after.
@@ -725,7 +725,7 @@ async def run_global_campaign(
             dispatches are always branch-derived (see ``branch``).
         mask_name: Coverage-store basename, forwarded to ingest.
         max_parallel_ingest: How many UTM zones may ingest simultaneously across the WHOLE
-            campaign, each provisioning its own Dask cluster. The only limit on ingestion:
+            campaign, each running its legs as containers of their own. The only limit on ingestion:
             clusters submit every zone they own at once and each holds one slot for the
             duration of its ingest, so a cluster starts as many as fit under this cap and
             queues the rest. It is enforced by ``ingest_limit_name``, because the clusters

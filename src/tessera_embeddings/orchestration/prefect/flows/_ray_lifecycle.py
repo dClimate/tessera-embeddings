@@ -18,8 +18,8 @@ re-derives the same name as its fallback, terminating the fleet by tag from noth
 ``flow_run`` argument.
 
 **This hook MUST stay idempotent, and it is the expensive one.** Cancelling a parent run
-and its child together delivers the transition twice and runs the hook twice (diagnosed on
-the Dask side 2026-07-25; Prefect's invocation model is not at fault), and two concurrent
+and its child together delivers the transition twice and runs the hook twice (diagnosed
+2026-07-25; Prefect's invocation model is not at fault), and two concurrent
 ``ray down`` invocations against one cluster is materially worse than two ECS sweeps — so
 prefer cancelling ONE run. Both paths tolerate it: ``ray down`` is bounded and its failure
 falls through to tag-based termination, and ``terminate_ray_instances_by_tag`` filters live
@@ -66,7 +66,7 @@ def ray_cleanup_on_cancellation(flow: object, flow_run: object, state: object) -
     # register the hook, and ``providers.aws.ray`` pulls in ``boto3`` from the ``aws`` extra
     # and ``ray`` from ``inference`` — at module scope a supported
     # ``tessera_embeddings[prefect]`` install could not so much as IMPORT those flows, local
-    # or non-AWS runs included. Same pattern as ``_dask_lifecycle``.
+    # or non-AWS runs included.
     #
     # An ImportError here is NOT a failure: no AWS provider means no AWS cluster to tear
     # down. Every other exception propagates, since a failed teardown leaks billed GPUs.

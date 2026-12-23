@@ -8,6 +8,8 @@ from tessera_embeddings.providers.aws import ecs
 
 
 class TestStopEcsTasksByTag:
+    """The sweep over a fake cluster of tagged tasks."""
+
     class _FakeEcs:
         def __init__(self, tagged: dict[str, dict[str, str]]) -> None:
             self.tagged = tagged  # taskArn -> tags

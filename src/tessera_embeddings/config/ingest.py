@@ -78,7 +78,7 @@ def ingest_code_identity() -> str:
 # chunks). Both pipelines read the same 2048-px tile (config.inference.INFERENCE_CHUNK_SIZE), so
 # the chain divides evenly end to end — 4096 ingest chunk -> 2048 inference tile -> 2048 output
 # shard -> 256 inner chunk, no rechunk at any hop — while still exceeding the inference read-tile
-# size to keep the satellite-ingest Dask graph small. Inference reads sub-tiles via .oindex and
+# size so that ingest handles few, large pieces of work. Inference reads sub-tiles via .oindex and
 # imposes no alignment requirement of its own; the alignment is what makes every read
 # whole-object rather than partial.
 #
@@ -253,7 +253,7 @@ class IngestSettings(BaseModel):
     # structural-versus-momentary for OBJECT READS takes minutes: ASF refused radar reads for
     # about six minutes on 2026-08-24 and roughly thirteen on 2026-08-21, and both times the
     # re-dispatches walked straight back into a source still refusing and spent the whole attempt
-    # budget in two minutes. A failed leg has released its Dask fleet, so waiting here costs
+    # budget in two minutes. A failed leg has released its machine, so waiting here costs
     # latency and nothing else, where the same patience spent inside the leg holds its machine
     # idle — this is the cheap place to be patient. Applies to ONE class, recognised by
     # `errors.ProviderRefusedReadsError` reaching the leg's failure detail; every other failure

@@ -24,7 +24,6 @@ import tessera_embeddings.orchestration.prefect.flows.fill_zones_sequential as s
 import tessera_embeddings.orchestration.prefect.flows.ingest_zone_year as izy_mod
 import tessera_embeddings.orchestration.prefect.flows.run_global_campaign as campaign_mod
 import tessera_embeddings.orchestration.prefect.flows.tessera_embeddings as flows_mod
-from tessera_embeddings.orchestration.prefect.flows import _dask_lifecycle as dask_mod
 from tessera_embeddings.providers.aws.ray import RAY_DOWN_TIMEOUT_S
 
 _RUN_ID = "1cb5e1da-7454-4bd6-89f8-e20cd020dbaa"
@@ -105,17 +104,6 @@ def test_lifecycle_hook_derives_cluster_name_in_fresh_process(tmp_path: Path) ->
         lifecycle_mod.ray_cleanup_on_cancellation(None, SimpleNamespace(id=_RUN_ID), None)
     terminate.assert_called_once()
     assert terminate.call_args.kwargs["cluster_name"] == "tessera-inference-1cb5e1da"
-
-
-def test_dask_hook_sweeps_by_the_flow_runs_tag(monkeypatch) -> None:
-    """A hard-cancelled ingest leaks its Dask cluster, because ``ecs_cluster`` tears down
-    in a ``finally`` the kill skips. The sweep is derived from nothing but flow_run.id,
-    so it works from the fresh import Prefect runs hooks in.
-    """
-    calls: list = []
-    monkeypatch.setattr(dask_mod, "_stop_ecs_tasks_by_tag", lambda k, v, *, log: calls.append((k, v)))
-    dask_mod.dask_cleanup_on_cancellation(None, SimpleNamespace(id="run-123"), None)
-    assert calls == [(dask_mod.DASK_FLOW_RUN_TAG, "run-123")]
 
 
 # ---------------------------------------------------------------------------

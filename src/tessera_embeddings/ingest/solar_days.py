@@ -378,8 +378,8 @@ def validated_batch_days(days: int) -> int:
 def fixed_day_ranges(start_date: str, end_date: str, days: int) -> list[SolarDayRange]:
     """One range per ``days``-long run of solar days across ``[start_date, end_date]``.
 
-    Used by the S1 SAR ingest, which walks the window in batches to keep each Dask graph
-    manageable rather than to bound item retention.
+    Used by the S1 SAR ingest, which walks the window in batches to bound how many
+    catalogue items and plans it holds.
 
     The spans are runs of SOLAR days, not UTC dates: cutting on UTC dates truncates any solar day
     landing on a cut (the first failure in the module docstring).

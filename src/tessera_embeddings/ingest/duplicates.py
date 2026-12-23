@@ -813,7 +813,7 @@ def is_source_read_failure(exc: BaseException) -> bool:
 def cause_was_flattened(exc: BaseException) -> bool:
     """Whether ``exc`` is a read failure that arrived with its cause destroyed.
 
-    The shape is Dask's substitute for an exception it could not serialise: a plain ``Exception``
+    The shape is what a process boundary leaves of an exception it could not serialise: a plain ``Exception``
     whose whole message is the repr of the real one, and no chain behind it. Every predicate here
     reads the chain, so this shape carries no evidence to classify at all, and the fail-closed
     verdict it gets is the absence of a decision rather than one.
@@ -834,9 +834,9 @@ def cause_was_flattened(exc: BaseException) -> bool:
 def _exception_chain_text(exc: BaseException) -> str:
     """The chain's type names and messages, joined, for text classification.
 
-    Text rather than ``isinstance`` because the chain crosses the Dask boundary and the classes
-    that reach it there are rebuilt by tblib, whose reconstruction is only as faithful as the
-    reducer each class exposes; the type NAMES survive that regardless. See
+    Text rather than ``isinstance`` because the chain crosses a process boundary, and a link that
+    cannot be pickled arrives as a stand-in naming its type and message, so the type NAMES survive
+    where the classes do not. See
     ``ingest/loader_failures.py`` for what keeps the chain itself intact. The WHOLE chain, because
     the wrapper discards the reason: ``WarpOperationError('Chunk and warp failed')`` says nothing.
 
@@ -990,11 +990,11 @@ def _http_statuses(text: str) -> set[int]:
 #: ``ObjectNotFound`` and ``NoSuchKey`` verbatim, our own store write answers ``AccessDenied`` when
 #: icechunk picks up the OPERA-scoped token instead of the role (``storage/zarr_store.py``
 #: documents exactly that), and a throttle on the DESTINATION bucket says ``SlowDown`` in the same
-#: words the source does. The read and the write both happen inside ``write_day_windows``, so the
+#: words the source does. The read and the write both happen inside ``write_days_blocks``, so the
 #: text is all there is to separate them.
 #:
 #: GDAL's own vocabulary separates them, because GDAL reads source imagery here and nothing else —
-#: the destination is Zarr and Icechunk, and the ROI mask is read through ``da.from_zarr``. Neither
+#: the destination is Zarr and Icechunk, and the ROI mask is read through zarr. Neither
 #: goes through GDAL. Unpaired, the exception is re-raised: a hole or a fault on the destination
 #: fails the leg on its FIRST date, instead of being written onto the store as source data loss or
 #: absorbed as somebody else's outage one date at a time.

@@ -1,23 +1,17 @@
-"""Assemble a per-run ingest dossier from the profiling JSON outputs.
+"""Assemble a per-run ingest dossier from the log queries' JSON output.
 
-The dossier is the deliverable of every at-scale ingest rung: it merges the scheduler
-profile (``watch_scheduler.py --report``), the external-service aggregates
-(``ingest_log_queries.py``) and — when captured — the deep-profile
-``performance_report`` artifact link into one markdown skeleton, leaving a
+The dossier is the deliverable of every at-scale ingest run: it renders the aggregates
+(``ingest_log_queries.py``) into one markdown skeleton, leaving a
 clearly-marked **Interpretation** section for the operator to fill in with the
-bottleneck verdict and the recommended next rung.
+bottleneck verdict and what to try next.
 
-Pure: it reads JSON the other tools already produced and touches no AWS, so it is
+Pure: it reads JSON the other tool already produced and touches no AWS, so it is
 deterministic and unit-testable, and the raw JSON stays the system of record.
 
 Usage::
 
-    te-watch-scheduler ... --report > sched.json
     te-ingest-log-queries ... > logs.json
-    te-ingest-report \
-        --scheduler sched.json --logs logs.json \
-        --run-id abc123 --zone 32633 --year 2025 --max-workers 500 \
-        --perf-report s3://.../perf.html --out dossier.md
+    te-ingest-report --logs logs.json --run-id abc123 --zone 32633 --year 2025 --processes 180 --out dossier.md
 """
 
 from __future__ import annotations
@@ -28,15 +22,13 @@ import sys
 from pathlib import Path
 
 
-def _load_json(path: str | None) -> dict | None:
-    """Read one profiling JSON file, or None when the flag wasn't given.
+def _load_json(path: str) -> dict:
+    """Read one profiling JSON file.
 
     Raises :class:`ValueError` for an unreadable or malformed file so ``main`` can turn it
     into a one-line message: the operator has usually mistyped a path or piped a tool's
     stderr over its stdout, and a traceback is a poor way to say so.
     """
-    if not path:
-        return None
     try:
         return json.loads(Path(path).read_text())
     except OSError as e:
@@ -71,83 +63,27 @@ def _md_table(rows: list[dict], limit: int = 25) -> str:
 _PARTIAL = "**PARTIAL — hit the Insights row cap; figures below are lower bounds.**"
 
 
-def _gib(value: float | None) -> str:
-    """Render a fleet-memory peak, distinguishing "not measured" from zero.
-
-    Mirrors ``watch_scheduler``'s formatter rather than importing it: that module imports
-    boto3 at module scope, and this assembler is pure over the JSON — no cloud SDK, so it
-    runs anywhere the files do.
-    """
-    return "not recorded" if value is None else f"{value:.2f} GiB"
-
-
-def _truncation_banner(sched: dict | None, logs: dict | None) -> list[str]:
+def _truncation_banner(logs: dict) -> list[str]:
     """A top-of-dossier warning naming every capped input, or [] when all complete.
 
     Repeated at the top because the per-section markers are easy to skim past, and a reader
-    who misses the cap draws conclusions ("peaked at 98% CPU, never tripped backlog-growth")
+    who misses the cap draws conclusions ("the retries stopped at 19:10")
     from a series that simply stopped early.
     """
-    capped: list[str] = []
-    if sched is not None and sched.get("truncated"):
-        capped.append("the scheduler health series")
-    for name, q in (logs or {}).get("queries", {}).items():
-        if q.get("truncated"):
-            capped.append(f"log query `{name}`")
+    capped = [f"log query `{name}`" for name, q in logs.get("queries", {}).items() if q.get("truncated")]
     if not capped:
         return []
     return [
         f"> ⚠️ {_PARTIAL}",
         ">",
         f"> Capped inputs: {', '.join(capped)}. Re-run those over a narrower window "
-        "(or a tighter `--stream-prefix`) before treating this dossier as a full-run profile.",
+        "before treating this dossier as a full-run profile.",
         "",
     ]
 
 
-def _scheduler_section(sched: dict | None) -> str:
-    if sched is None:
-        return "### Scheduler\n\n_No scheduler profile supplied (`--scheduler`)._\n"
-    profile = sched.get("profile", {})
-    if not profile.get("samples"):
-        return (
-            "### Scheduler\n\n"
-            f"_No `scheduler health:` lines in {sched.get('log_group', '?')} for the window "
-            "— was the heartbeat plugin attached, and the stream-prefix right?_\n"
-        )
-    pk = profile["peaks"]
-    w = profile["window"]
-    mem = "unknown" if pk["mem"] is None else f"{pk['mem']:.0f}%"
-    tripped = ", ".join(f"`{k}` @ {v}" for k, v in profile["onsets"].items() if v)
-    onsets = tripped or "_none tripped_"
-    lines = [
-        "### Scheduler",
-        "",
-    ]
-    if sched.get("truncated"):
-        lines += [_PARTIAL, ""]
-    lines += [
-        f"- Window: {w['start']} → {w['end']} ({profile['samples']} health samples)",
-        f"- Peak CPU: **{pk['cpu']:.0f}%** · peak mem: **{mem}** · peak loop-lag: **{pk['lag']:.1f}s**",
-        f"- Peak backlog (no-worker): **{pk['no_worker']}**",
-        f"- Peak workers: **{pk['workers']}** · peak tasks: **{pk['tasks']}**",
-        f"- Peak FLEET memory: **{_gib(pk.get('worker_mem_gib'))}** · spilled "
-        f"**{_gib(pk.get('worker_spill_gib'))}** · hottest worker "
-        f"**{_gib(pk.get('worker_max_gib'))}**"
-        # `== 0` not falsiness: a profile predating fleet telemetry has None here,
-        # and calling that "no spill" would assert a healthy fleet from missing data.
-        + ("  _(no spill — the graph fit the fleet)_" if pk.get("worker_spill_gib") == 0 else ""),
-        f"- cpu-high ∧ backlog-rising intervals: **{profile['cpu_backlog_cooccurrence']}**",
-        f"- Saturation onsets: {onsets}",
-        f"- Worker join/exit events: **{len(profile['worker_events'])}**",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def _logs_section(logs: dict | None) -> str:
-    if logs is None:
-        return "### External services & workers\n\n_No log-query output supplied (`--logs`)._\n"
-    out = ["### External services & workers", ""]
+def _logs_section(logs: dict) -> str:
+    out = ["### What the logs say", ""]
     for name, q in logs.get("queries", {}).items():
         out.append(f"**{name}** — {q['description']}")
         out.append("")
@@ -162,8 +98,8 @@ def _logs_section(logs: dict | None) -> str:
     return "\n".join(out)
 
 
-def build_dossier(args: argparse.Namespace, sched: dict | None, logs: dict | None) -> str:
-    """Merge the scheduler + log-query JSON into the dossier markdown skeleton."""
+def build_dossier(args: argparse.Namespace, logs: dict) -> str:
+    """Render the log-query JSON into the dossier markdown skeleton."""
     title = args.title or f"Ingest run {args.run_id or '(unlabeled)'}"
     meta = [
         f"# {title}",
@@ -172,45 +108,37 @@ def build_dossier(args: argparse.Namespace, sched: dict | None, logs: dict | Non
         "| --- | --- |",
         f"| run id | {args.run_id or '—'} |",
         f"| zone / year | {args.zone or '—'} / {args.year or '—'} |",
-        f"| worker bounds | {args.min_workers or '—'} … {args.max_workers or '—'} |",
+        f"| worker processes | {args.processes or '—'} |",
     ]
-    win = (sched or {}).get("window") or (logs or {}).get("window")
+    win = logs.get("window")
     if win:
         meta.append(f"| window | {win['start']} → {win['end']} |")
-    if args.perf_report:
-        meta.append(f"| deep-profile artifact | [{args.perf_report}]({args.perf_report}) |")
     meta.append("")
 
     interpretation = [
         "## Interpretation",
         "",
         "> _Fill in from the sections below. Answer explicitly:_",
-        "> - **Bottleneck verdict** — scheduler-bound, worker/external-bound, or headroom left?",
-        "> - **Limiting factor** — which signal capped this rung (CPU-sustained, backlog growth, "
-        "worker churn, FLEET memory / spill, an external 429/503 curve, S3 SlowDown)?",
-        "> - **Next rung** — go higher, hold, or step back; and any config change to try first.",
+        "> - **Bottleneck verdict** — the machine's own cores, or waiting on something outside?",
+        "> - **Limiting factor** — which signal capped this run (gate or write time, a stall between "
+        "batches, a lost pool, an external 429/503 curve, S3 SlowDown)?",
+        "> - **Next step** — more processes, fewer, larger batches; and any setting to try first.",
         "",
     ]
 
     # Above the Interpretation prompts on purpose: the operator must know a figure
     # is a lower bound BEFORE writing a verdict against it.
-    banner = _truncation_banner(sched, logs)
+    banner = _truncation_banner(logs)
 
     return "\n".join(
         [
             "\n".join(meta),
             *(["\n".join(banner)] if banner else []),
             "\n".join(interpretation),
-            _scheduler_section(sched),
-            "",
             _logs_section(logs),
             "---",
             "",
-            "_Raw JSON is the system of record: "
-            + ", ".join(
-                p for p in (f"`{args.scheduler}`" if args.scheduler else "", f"`{args.logs}`" if args.logs else "") if p
-            )
-            + "._",
+            f"_Raw JSON is the system of record: `{args.logs}`._",
             "",
         ]
     )
@@ -219,28 +147,22 @@ def build_dossier(args: argparse.Namespace, sched: dict | None, logs: dict | Non
 def main(argv: list[str] | None = None) -> int:
     """Parse args, load the profiling JSON, and emit the dossier."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scheduler", help="watch_scheduler.py --report JSON file")
-    parser.add_argument("--logs", help="ingest_log_queries.py JSON file")
-    parser.add_argument("--perf-report", help="S3 URI of the distributed performance_report HTML (if captured)")
+    parser.add_argument("--logs", required=True, help="ingest_log_queries.py JSON file")
     parser.add_argument("--run-id")
     parser.add_argument("--zone")
     parser.add_argument("--year")
-    parser.add_argument("--min-workers")
-    parser.add_argument("--max-workers")
+    parser.add_argument("--processes", help="the leg's worker processes")
     parser.add_argument("--title")
     parser.add_argument("--out", help="write the dossier here (default: stdout)")
     args = parser.parse_args(argv)
 
-    if not args.scheduler and not args.logs:
-        parser.error("supply at least one of --scheduler / --logs")
-
     try:
-        sched, logs = _load_json(args.scheduler), _load_json(args.logs)
+        logs = _load_json(args.logs)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    dossier = build_dossier(args, sched, logs)
+    dossier = build_dossier(args, logs)
     if args.out:
         Path(args.out).write_text(dossier)
         print(f"wrote {args.out}", file=sys.stderr)

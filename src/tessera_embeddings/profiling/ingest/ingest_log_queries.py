@@ -1,8 +1,7 @@
 """Run-scoped CloudWatch Logs Insights queries over an ingest run.
 
-The ``watch_scheduler`` tool answers "is the *scheduler* saturated?". This one answers the other
-half — "is the bottleneck the scheduler, or something external?" — by grepping across the
-thousands of Dask worker streams at once. Each named query is parameterized only by the run's time
+What did each date cost, and is the run waiting on its own machine or on something outside it? Each
+named query is parameterized only by the run's time
 window + log group (nothing hard-coded per run) and returns JSON rows, so the same pack works for
 any ingest on any account.
 
@@ -12,21 +11,13 @@ The patterns key off real log markers in the ingest path:
   ``<service> retry: <method> <url> — HTTP <status>`` (service is ``CMR`` or ``STAC``);
   ``status_forcelist`` is (429, 500, 502, 503, 504), so 429 throttling and catalog 503s both
   surface here, attributable to CMR vs earth-search/element84 by service and host.
-- **Store-write retries** — both ``ingest/s1_roi.py`` and ``ingest/s2_roi.py`` wrap
-  ``write_dataset`` in tenacity with ``before_sleep_log`` (``Retrying ... as it raised ...``), so
-  this measures icechunk/GDAL write pressure across both sensors.
+- **Store-write retries** — both sensors wrap their store write in tenacity with
+  ``before_sleep_log`` (``Retrying ... as it raised ...``). The write is also where a block's sources
+  are read, so this counts failed reads as well as store pressure.
 - **S3 SlowDown** — 503s from the object store, keyed on the error code and excluding catalog
   retry lines (which also carry ``HTTP 503``).
-- **Worker lifecycle** — distributed/nanny exit/kill/restart/removal counts by category, to
-  separate "workers dying" from "scheduler falling behind".
-
-Counting note: **these counts are sound; do not "correct" them.** Flow-runner containers
-duplicated every log line for a period (two stdout handlers, fixed in ``config/environment.py``),
-which invites the inference that line counts here are inflated 2x. Measured 2026-07-25, they are
-not: these queries count lines in the Dask **worker** streams while ``watch_scheduler`` parses the
-**scheduler** stream, both launched by dask-cloudprovider with ``distributed``'s own logging and
-verified single-delivery. Only ``…-flow-runner/…`` streams were affected, and nothing here reads
-those. Halving these figures would corrupt valid measurements.
+- **Lost pools** — ``ingest/block_pool.py`` logs an error when a worker process dies or none finishes a
+  block in time.
 
 Known gap: **ASF granule downloads are not separately instrumented.** Nothing in the download path
 emits a stable retry marker today, so external download throttling is not directly observable here
@@ -36,24 +27,25 @@ follow-up, not something this query pack can infer.
 Usage::
 
     export AWS_PROFILE=...              # or pass --profile on each call
-    te-ingest-log-queries --since 2026-07-24T18:00 --until 2026-07-24T20:30  # all -> JSON
+    te-ingest-log-queries --log-group <group> --since 2026-07-24T18:00 --until 2026-07-24T20:30  # all -> JSON
     te-ingest-log-queries ... --query http_retries_by_service
     te-ingest-log-queries --list    # names + descriptions
 
 Only needs CloudWatch Logs read access, resolved from the ambient AWS credential chain unless
-``--profile`` names one. The log group is shared across ingest runs — scope the window tightly to
+``--profile`` names one. ``--log-group`` is the one the deployment gives its ingest containers. It is
+shared across ingest runs — scope the window tightly to
 the run of interest. A query that cannot be answered records ``rows: null`` and never aborts the
 others.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import boto3
 
 from tessera_embeddings.profiling._cloudwatch import insights_query, iso, parse_ts
-from tessera_embeddings.profiling.ingest import ingest_log_parser
 
 # name -> (description, Insights query string). The run window + log group are passed to
 # start_query separately, so the query strings carry no per-run state.
@@ -125,10 +117,9 @@ QUERIES: dict[str, tuple[str, str]] = {
         r" | sort period asc",
     ),
     "store_write_retries": (
-        "Mosaic store-write retries per 5-minute bin. BOTH s1_roi.py and "
-        "s2_roi.py wrap write_dataset in tenacity with before_sleep_log, so this "
-        "counts icechunk/GDAL write failures under parallelism across both "
-        "sensors — write pressure, NOT catalog or granule-download trouble.",
+        "Mosaic store-write retries per 5-minute bin, across both sensors. A block's "
+        "sources are read inside its write, so this counts failed imagery reads as well "
+        "as store pressure, but NOT catalog trouble.",
         r"filter @message like /Retrying/ and @message like /as it raised/"
         r" | stats count(*) as retries by bin(5m) as period"
         r" | sort period asc",
@@ -143,40 +134,16 @@ QUERIES: dict[str, tuple[str, str]] = {
         r" | stats count(*) as slowdowns by bin(5m) as period"
         r" | sort period asc",
     ),
-    "worker_lifecycle_counts": (
-        "Worker lifecycle counts by CATEGORY — separates 'workers dying' "
-        "(exit/kill/restart/removal) from a scheduler that is merely behind. "
-        "Returns one row of fixed columns.",
-        # Per-category boolean flags summed into fixed columns rather than
-        # `parse ... | stats by event`: the lifecycle markers embed variable text (a PID in
-        # "Worker process 1234 exited", an address in "Nanny at 'tcp://...' restarting"), so
-        # capturing the match would group by that text and yield one bucket per worker — turning
-        # a restart storm into thousands of rows of 1 instead of a single visible count.
-        r"fields"
-        r" (@message like /Worker process .* exited/) as f_proc_exited,"
-        r" (@message like /Killed worker/) as f_killed,"
-        r" (@message like /worker failed/) as f_failed,"
-        r" (@message like /Unexpected worker/) as f_unexpected,"
-        r" (@message like /Remov(e|ing) worker/) as f_removed,"
-        r" (@message like /Regist(er|ered) worker/) as f_registered,"
-        r" (@message like /Nanny.*(restart|closing)/) as f_nanny,"
-        r" (@message like /lost all workers/) as f_lost_all"
-        r" | stats sum(f_proc_exited) as worker_process_exited, sum(f_killed) as killed_worker,"
-        r" sum(f_failed) as worker_failed, sum(f_unexpected) as unexpected_worker,"
-        r" sum(f_removed) as worker_removed, sum(f_registered) as worker_registered,"
-        r" sum(f_nanny) as nanny_restart_or_close, sum(f_lost_all) as lost_all_workers",
-    ),
-    "worker_exit_reasons": (
-        "Raw recent worker exit/kill/removal lines with reasons and timestamps "
-        "(the forensic view behind the lifecycle counts).",
+    "lost_pools": (
+        "Every time a leg's worker pool was lost, and why: a worker process died (often out of memory), "
+        "or none finished a block in time. The first is retried on a new pool and the second fails the leg.",
         r"fields @timestamp, @logStream, @message"
-        r" | filter @message like /(Worker process .* exited|Killed worker|worker failed"
-        r"|Unexpected worker|Removing worker)/"
+        r" | filter @message like /Block pool lost/"
         r" | sort @timestamp desc"
         r" | limit 200",
     ),
     "error_rate_over_time": (
-        "General worker error/exception rate per 5-minute bin — a catch-all so "
+        "General error/exception rate per 5-minute bin — a catch-all so "
         "a novel failure mode still shows up as a rising error curve.",
         r"filter @message like /ERROR/ or @message like /Traceback/ or @message like /Exception/"
         r" | stats count(*) as errors by bin(5m) as period"
@@ -215,7 +182,12 @@ def run_queries(
 
 def main(argv: list[str] | None = None) -> int:
     """Parse args and run the requested Insights queries (or --list)."""
-    parser = ingest_log_parser(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--profile", default=None, help="AWS profile; default uses the ambient credential chain / AWS_PROFILE"
+    )
+    parser.add_argument("--region", default="us-west-2")
+    parser.add_argument("--log-group", help="the log group the deployment gives its ingest containers")
     parser.add_argument("--since", help="run start (ISO8601 UTC)")
     parser.add_argument("--until", help="run end (ISO8601 UTC)")
     parser.add_argument("--query", action="append", choices=sorted(QUERIES), help="run only this query (repeatable)")
@@ -227,8 +199,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}\n    {desc}")
         return 0
 
-    if not args.since or not args.until:
-        parser.error("--since and --until are required (unless --list)")
+    if not args.since or not args.until or not args.log_group:
+        parser.error("--log-group, --since and --until are required (unless --list)")
 
     names = args.query or list(QUERIES)
     session = boto3.Session(profile_name=args.profile, region_name=args.region)
