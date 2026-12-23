@@ -5,8 +5,7 @@ December 2026 this project computed embeddings for the world's land outside Anta
 2025, using version 2 of the TESSERA model. This document calls that run **the v2 campaign**. An earlier run with
 version 1.1 of the model is **the v1.1 campaign**.
 
-**The v2 campaign cost about $361,000 at AWS list prices, or $51,600 for each year of the globe.** The last two days,
-6% of the total, are estimated; an error of a tenth in them would move the total by 0.6%.
+**The v2 campaign cost about $361,000 at AWS list prices, or $51,600 for each year of the globe.**
 
 **If you only need a number:**
 
@@ -56,9 +55,9 @@ they return its total.
 
 | rate | value | what it includes |
 |---|---:|---|
-| GPU-hour | **$2.14** | machine $1.875, storage requests $0.197, the container that directs the work $0.046, disks and head node $0.018 |
+| GPU-hour | **$2.14** | machine $1.875, storage requests $0.196, the container that directs the work $0.046, disks and head node $0.018 |
 | ingest worker-hour | **$0.275** | worker $0.214, storage requests $0.039, schedulers and coordinators $0.022 |
-| tile-year | **$0.0106** | storing the mosaic for 3.2 days $0.0086, provenance and everything else $0.0020 |
+| tile-year | **$0.0107** | storing the mosaic for 3.2 days $0.0086, provenance and everything else $0.0020 (rounded, so they add up to slightly less) |
 
 **Not included:** the published store, which AWS Open Data hosts free of charge, and about 0.4% for supporting services
 (§4.1).
@@ -75,7 +74,7 @@ GPU seconds per tile = 14.8
 
 GPU-hours    = tiles × GPU seconds per tile ÷ 3,600
 worker-hours = tiles × worker-seconds per tile ÷ 3,600
-cost         = GPU-hours × $2.14 + worker-hours × $0.275 + tiles × $0.0106
+cost         = GPU-hours × $2.14 + worker-hours × $0.275 + tiles × $0.0107
 ```
 
 Take the ingest **worker-seconds per tile** from this table. Use the number of tiles you will ingest, not the number in
@@ -125,7 +124,7 @@ GPU seconds per tile = 14.8 + 1.06 × 79 + 1.27 × 93 + 0.16 × 134     = 238
 GPU-hours            = 10,067 × 238 ÷ 3,600                          = 666
 worker-seconds       = (0.80 × 295 + 0.20 × 465) × 1.11              = 365
 worker-hours         = 10,067 × 365 ÷ 3,600                          = 1,021
-cost                 = 666 × $2.14 + 1,021 × $0.275 + 10,067 × $0.0106 = $1,810, against $1,850 measured
+cost                 = 666 × $2.14 + 1,021 × $0.275 + 10,067 × $0.0107 = $1,810, against $1,850 measured
 ```
 
 | zone-year | tiles | optical, radar, dates | GPU-hours, estimated and measured | worker-hours, estimated and measured | cost, estimated and measured |
@@ -134,7 +133,7 @@ cost                 = 666 × $2.14 + 1,021 × $0.275 + 10,067 × $0.0106 = $1,8
 | `utm35n` 2023: the same with one radar satellite | 10,067 | 63, 55, 110 | 472 / 474 | 922 / 761 | $1,370 / $1,330 |
 | `utm20s` 2025: dense, Amazon and Chaco | 7,083 | 57, 43, 113 | 290 / 296 | 649 / 578 | $870 / $870 |
 | `utm27n` 2025: sparse, mostly far north | 864 | 95, 49, 196 | 50 / 51 | 245 / 322 | $184 / $207 |
-| `utm24n` 2025: Greenland, no radar | 1,046 | 75, 0, 209 | 37 / 38 | 210 / 289 | $148 / $173 |
+| `utm24n` 2025: Greenland, no radar | 1,046 | 75, 0, 209 | 37 / 38 | 210 / 289 | $148 / $172 |
 
 ### 2.6 Updates
 
@@ -196,7 +195,7 @@ tile. Ingest was measured on every zone-year, retries included, and shared among
 - **GPU time follows observations.** The formula in §2.3 explains 94% of the variation between tiles.
 - **Ingest follows dates, and how full the zone is.** Cloudy images are downloaded like any others.
 
-In this section "all-in" is every line in §4.1. It includes $10.60 per 1,000 tiles for storage and other costs, so it is
+In this section "all-in" is every line in §4.1. It includes $10.70 per 1,000 tiles for storage and other costs, so it is
 more than inference and ingest added together.
 
 ### 3.1 Year
@@ -293,16 +292,16 @@ credits are not shown.
 
 | line | usage | cost | share |
 |---|---|---:|---:|
-| GPU machines | 120,377 h of g6e.xlarge, 708 h of g7e.2xlarge | $226,400 | 62.7% |
+| GPU machines | 120,379 h of g6e.xlarge, 708 h of g7e.2xlarge | $226,400 | 62.7% |
 | containers (Fargate) | 1.39 M vCPU-h, 8.30 M GB-h, 96% of it on ARM | $74,900 | 20.8% |
-| storage requests | 3.01 B writes and lists, 48.2 B reads | $34,400 | 9.5% |
-| temporary storage | 1.08 M GB-months | $23,200 | 6.4% |
-| GPU machine disks | 13,349 GB-months | $1,070 | 0.3% |
+| storage requests | 3.02 B writes and lists, 47.9 B reads | $34,300 | 9.5% |
+| temporary storage | 1.08 M GB-months | $23,300 | 6.5% |
+| GPU machine disks | 13,345 GB-months | $1,070 | 0.3% |
 | head nodes, one for each GPU cluster | 2,742 h of m5.2xlarge | $1,050 | 0.3% |
 | **total** | | **$361,000** | |
 
-Supporting services add about $1,340 that the total leaves out, as v1.1's did: AWS Config records ($711), network
-address translation ($242), log queries ($140), private endpoints ($99), log ingestion ($95) and traffic between
+Supporting services add about $1,400 that the total leaves out, as v1.1's did: AWS Config records ($716), network
+address translation ($275), log queries ($143), private endpoints ($112), log ingestion ($96) and traffic between
 availability zones ($56). The published store is also left out, because AWS Open Data sponsors it.
 
 **Prices used:** g6e.xlarge $1.861/h; g7e.2xlarge $3.363/h; m5.2xlarge $0.384/h; Fargate ARM $0.03238 per
@@ -313,16 +312,14 @@ $0.40 per million; storage $0.023, $0.022 and $0.021 per GB-month in its three t
 
 | stage | GPU machines | containers | requests | storage | **total** | share |
 |---|---:|---:|---:|---:|---:|---:|
-| ingest: building the mosaics | | $63,900 | $10,600 | $22,700 | **$97,200** | 27% |
-| inference and assembly | $228,500 | $5,600 | $23,800 | $500 | **$258,400** | 72% |
+| ingest: building the mosaics | | $63,900 | $10,600 | $22,800 | **$97,300** | 27% |
+| inference and assembly | $228,500 | $5,600 | $23,700 | $500 | **$258,300** | 72% |
 | provenance | | $3,100 | | | **$3,100** | 0.9% |
 | campaign coordination | | $300 | | | **$300** | 0.1% |
 | stray containers (§6) | | $2,100 | | | **$2,100** | 0.6% |
 
 - **GPU machines** here include their disks and head nodes.
-- **GPUs almost always had a tile to work on.** Between 9 and 20 December, the days AWS had finished metering, the hours
-  spent on tiles were 99.8% of the hours billed. For 10% of those
-  hours, or $26,000, the GPU was waiting for a tile's first images to arrive from storage. The rates in §2.2 include
+- **GPUs almost always had a tile to work on.** The hours spent on tiles were 99.7% of the hours billed. For 10% of those hours, or $26,000, the GPU was waiting for a tile's first images to arrive from storage. The rates in §2.2 include
   this.
 - **Ingest** built 11.1 PB of mosaics (range 10.6–11.5), at **$8.80 per TB**: $5.80 for containers, $1.00 for
   requests and $2.00 for storage. Workers were $58,000 of the containers, and the tasks that schedule and coordinate
@@ -330,7 +327,8 @@ $0.40 per million; storage $0.023, $0.022 and $0.021 per GB-month in its three t
 - **Temporary storage** depends on how long mosaics wait. They were kept 3.2 days on average, so each extra day of
   waiting would have cost about $7,300. Ingest was paused from 14 to 16 December to work off a backlog.
 - **The split of requests is estimated,** by fitting each day's requests to that day's ingest worker-hours and
-  GPU-hours. The fit is within 8% of every day's writes and 11% of its reads. The inference figure includes the
+  GPU-hours. The fit is within 8% of each day's writes and 11% of its reads, except on the last,
+  partial day, when it is within 15% of both. The inference figure includes the
   requests made by assembly and provenance.
 
 ## 5. Against v1.1 and the forecast
@@ -393,12 +391,11 @@ The other two need their peaks measured before any change, because these are ave
 | containers by stage | Container Insights reserved vCPU and memory by task family; within 1% of Cost Explorer |
 | mosaic volume | S3 Inventory snapshots, with 3% estimated |
 
-- **The last two days are estimated.** Cost Explorer had not settled 21 and 22 December when this was written. Their
-  GPU-hours come from tile records, containers from Container Insights, and requests from 20 December's rate per
-  GPU-hour. They are about 6% of the total, so an error of a tenth in them would move it by 0.6%. Anyone with access to
-  the project's AWS account can check with
+- **Every day is metered.** The usage was read on 23 December, after AWS had finished metering the campaign's last day:
+  GPU-hours covered every tile record, containers matched Container Insights to within 1%, and two readings an hour
+  apart were identical. Anyone with access to the project's AWS account can check with
   `scripts/scoping/campaign_cost_actuals.py --start 2026-12-07 --end 2026-12-23`. It counts everything in the account,
-  including a small always-on service (about $120) that this document leaves out.
+  including a small always-on service (about $150) that this document leaves out.
 - **The timings are kept in [`v2-campaign-cost-data/`](v2-campaign-cost-data/README.md),** because AWS deletes the logs
   after 30 days. That folder holds the GPU time of every tile-year and the length and width of every ingest run.
 - **1,753 tile-years were not embedded,** because no pixel could be. They are counted as processed: their images were
