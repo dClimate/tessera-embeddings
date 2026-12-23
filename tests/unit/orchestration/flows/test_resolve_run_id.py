@@ -142,7 +142,6 @@ def _run_master_pipeline(monkeypatch, **kwargs) -> dict:
 
     monkeypatch.setattr(fp_mod, "arun_deployment", fake_arun)
     monkeypatch.setattr(fp_mod, "_count_roi_chunks", lambda *a, **k: 10)
-    monkeypatch.setattr(fp_mod, "compute_pipeline_cluster_sizing", lambda *a, **k: (1, 2, 4))
     monkeypatch.setattr(fp_mod, "get_run_logger", lambda: logging.getLogger("test-fp"))
 
     asyncio.run(
@@ -160,6 +159,19 @@ def test_full_pipeline_hands_the_embeddings_stage_its_models_image(monkeypatch, 
     emb_params = calls[fp_mod.PipelineDeployments().tessera_embeddings]
     assert emb_params["ami_ssm_name"] == image
     assert emb_params["ami_ssm_name_by_model"] == by_model, "the stage needs the map to resolve v1.1 itself"
+
+
+@pytest.mark.parametrize(
+    ("given", "s2", "s1", "actors"),
+    [({}, 30, 9, 10), ({"ingest_processes": 100, "num_actors": 3}, 100, 30, 3)],
+    ids=["sized-from-ten-chunks", "given"],
+)
+def test_full_pipeline_sizes_every_stage(monkeypatch, given, s2, s1, actors) -> None:
+    calls = _run_master_pipeline(monkeypatch, **given)
+    refs = fp_mod.PipelineDeployments()
+    assert calls[refs.ingest_s2_roi_reflectance]["processes"] == s2
+    assert calls[refs.ingest_s1_roi_sar]["processes"] == s1
+    assert calls[refs.tessera_embeddings]["num_actors"] == actors
 
 
 def test_full_pipeline_forwards_allow_s2_only(monkeypatch) -> None:

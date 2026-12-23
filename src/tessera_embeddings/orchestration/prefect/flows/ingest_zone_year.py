@@ -64,7 +64,7 @@ from prefect.deployments import arun_deployment
 from prefect.runtime import flow_run as flow_run_ctx
 from pydantic import BaseModel
 
-from tessera_embeddings.config.ingest import IngestSettings, pool_processes
+from tessera_embeddings.config.ingest import IngestSettings, leg_processes
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.config.providers import S2Source
 from tessera_embeddings.config.time_windows import parse_time_window
@@ -295,45 +295,8 @@ def _write_ingest_marker(store_path: str, fingerprint: dict, *, get_credentials:
     session.commit(f"ingest marker: {fingerprint}")
 
 
-# Chunk-scaled worker sizing for cropped ingests: workers proportional to the cell's work
-# measure, clamped. One 4096-px ingest chunk is the unit of work once writes crop to live
-# windows, so a 4-tile zone does not get a dense zone's fleet. The floor keeps a tiny cell off
-# a single worker; the caller's max_workers stays the hard cap (quota).
-_WORKERS_PER_LIVE_CHUNK = 0.5
-_WORKERS_FLOOR = 10
-
 # A leg's worker processes under ``use_local``, where the machine is a laptop and not sized to the cell.
 _LOCAL_PROCESSES = 4
-
-
-def _scaled_max_workers(live_chunks: int, settings: IngestSettings) -> int:
-    """Clamp(0.5 x live chunks) into [max(min_workers, floor), max_workers]."""
-    # `or 1` reads the sentinel as 1, keeping this max() a no-op for an unset min_workers.
-    # It floors the derived WIDTH — a different question from the fleet's adaptive minimum;
-    # see IngestSettings.floor_for.
-    floor = max(settings.min_workers or 1, min(_WORKERS_FLOOR, settings.max_workers))
-    return max(floor, min(settings.max_workers, round(live_chunks * _WORKERS_PER_LIVE_CHUNK)))
-
-
-def _s1_max_workers(s2_max_workers: int, settings: IngestSettings) -> int:
-    """One S1 orbit's fleet width, as a fraction of the S2 fleet's.
-
-    A cell runs three fleets concurrently and lasts as long as its LONGEST, which is always
-    S2 — so S1's width is chosen to finish inside S2's runtime, not to go fast. An S1 leg as
-    wide as S2 sits idle for most of the cell while still holding quota, and quota is what
-    caps how many cells run at once.
-
-    Never wider than S2 and never below ``min_workers``: the fraction is calibrated against a
-    60-worker S2 fleet, and a sparse zone can scale S2 down far enough that the raw fraction
-    would round below a single worker.
-    """
-    # S2 is the CEILING and is applied LAST. Clamping before the floor lets `min_workers` win
-    # outright — min_workers=40 against a 13-worker S2 leg returns 40, wider than S2, the one
-    # thing this promises never happens. The floor still applies wherever S2 leaves room.
-    return min(
-        s2_max_workers,
-        max(settings.min_workers or 1, round(s2_max_workers * settings.s1_worker_fraction)),
-    )
 
 
 #: Markers in a failed leg's detail that mean a re-dispatch CANNOT help. Everything else is
@@ -786,14 +749,24 @@ async def ingest_zone_year(
         tiles=tiles,
     )
 
-    # (4) Size the fleet from the cell's LIVE work. Writes are restricted to live windows, so
-    # the live chunk count IS the work measure — the 03S incident showed extent-sized fleets
+    # (4) Size the legs from the cell's LIVE work. Writes are restricted to live windows, so
+    # the live chunk count IS the work measure — the 03S incident showed extent-sized legs
     # are wrong by orders of magnitude.
     n_chunks = live_chunk_count(
         zone, land_mask_path=land_mask_path, get_credentials=iam_icechunk_credentials, s3_region=s3_region, tiles=tiles
     )
-    max_workers = _scaled_max_workers(n_chunks, ingest_settings)
-    log.info("Zone %s: %d live chunk(s) -> max_workers=%d", zone, n_chunks, max_workers)
+    s2_processes, s1_processes = (
+        (_LOCAL_PROCESSES, _LOCAL_PROCESSES)
+        if use_local
+        else leg_processes(n_chunks, ingest_settings.max_processes, ingest_settings.s1_process_fraction)
+    )
+    log.info(
+        "Zone %s: %d live chunk(s) -> S2 processes=%d, each S1 orbit processes=%d",
+        zone,
+        n_chunks,
+        s2_processes,
+        s1_processes,
+    )
 
     # Dispatch S1 (per REQUESTED orbit) + S2 ingestion concurrently onto the ROI.
     common: dict[str, Any] = {
@@ -809,14 +782,6 @@ async def ingest_zone_year(
         "s3_region": s3_region,
     }
     orbits = _active_orbits(s1_orbit)
-    # S1 runs NARROWER than S2. Its work is a fixed
-    # fraction of S2's, so an equal fleet finishes early then holds quota it cannot use — and
-    # quota is what limits concurrent cells, hence the campaign's schedule.
-    s1_workers = _s1_max_workers(max_workers, ingest_settings)
-    s2_processes, s1_processes = (
-        _LOCAL_PROCESSES if use_local else pool_processes(workers) for workers in (max_workers, s1_workers)
-    )
-    log.info("Zone %s: S2 processes=%d, each S1 orbit processes=%d", zone, s2_processes, s1_processes)
     # Stamped on every child so the terminal hooks can find them from this flow-run id alone
     # (see _CHILD_TAG_PREFIX). None outside a Prefect run — a direct .fn() call in tests
     # dispatches nothing worth sweeping.
@@ -892,7 +857,7 @@ async def ingest_zone_year(
         good, so a short backoff walks re-dispatches straight back into a refusing source and
         spends a cell's whole attempt budget in two minutes. A failed leg has already released
         its Dask fleet, so waiting HERE costs latency and nothing else, where the same
-        patience inside the leg holds hundreds of vCPU idle.
+        patience inside the leg holds its share of a machine idle.
 
         Named separately from the ladder because it is the rung the ladder falls back TO, and
         a base chosen in two places is a base that can be chosen two ways.

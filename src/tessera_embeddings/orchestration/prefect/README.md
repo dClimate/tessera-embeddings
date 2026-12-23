@@ -393,11 +393,9 @@ generate_roi  →  ingest_s1_roi_sar       \
               →  ingest_s2_roi_reflectance ─→  tessera_embeddings
 ```
 
-The two ingestion stages run concurrently. Cluster sizes are
-auto-derived from ROI chunk count via
-`config.dask.compute_pipeline_cluster_sizing`; pass explicit
-`ingest_min_workers` / `ingest_max_workers` / `num_actors` to
-override.
+The two ingestion stages run concurrently. The ingest's worker processes
+(`config.ingest.leg_processes`) and the GPU actor count are derived from the
+ROI's chunk count; pass `ingest_processes` / `num_actors` to override.
 
 ## Individual flows
 

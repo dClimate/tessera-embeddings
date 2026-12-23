@@ -1,4 +1,4 @@
-"""A run's Sentinel-2 sources arrive as Prefect JSON and are checked before any fleet starts."""
+"""Ingest settings arrive as Prefect JSON and are checked before any leg starts."""
 
 from __future__ import annotations
 
@@ -25,3 +25,10 @@ def test_sources_from_json_parameters_are_read_per_year() -> None:
 def test_a_source_that_is_not_sentinel_2_l2a_is_refused_at_run_start(source: list[str]) -> None:
     with pytest.raises(ValidationError, match="s2_sources\\[2017\\]"):
         IngestSettings(s2_sources={2017: source})
+
+
+@pytest.mark.parametrize("retired", ["max_workers", "min_workers", "s1_worker_fraction", "perf_report_uri"])
+def test_a_setting_that_no_longer_exists_is_refused_not_ignored(retired: str) -> None:
+    """Ignored, a dispatch that still caps its workers would run at the default width instead."""
+    with pytest.raises(ValidationError, match=retired):
+        IngestSettings.model_validate({retired: 1})

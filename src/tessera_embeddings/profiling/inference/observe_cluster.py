@@ -346,7 +346,7 @@ def find_workers(session: boto3.session.Session, cluster: str | None, cluster_pr
 
 
 # SSM SendCommand caps InstanceIds at 50; the GPU fleet can reach the 80-actor cap
-# (config.dask.NUM_ACTORS_CAP), so send in batches of 50.
+# (tessera_full_pipeline._NUM_ACTORS_CAP), so send in batches of 50.
 _SSM_MAX_INSTANCES = 50
 
 

@@ -21,14 +21,16 @@ from prefect import flow, get_run_logger
 from prefect.deployments import arun_deployment
 from pydantic import BaseModel
 
-from tessera_embeddings.config.dask import compute_pipeline_cluster_sizing
 from tessera_embeddings.config.inference import DEFAULT_MODEL_VERSION, ModelVersion, ami_ssm_name_for_model
-from tessera_embeddings.config.ingest import pool_processes
+from tessera_embeddings.config.ingest import S1_PROCESS_FRACTION, leg_processes
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.config.time_windows import parse_time_window
 from tessera_embeddings.inference.data_loading import _active_orbits
 from tessera_embeddings.orchestration.prefect.flows._child_runs import _check_completed
 from tessera_embeddings.orchestration.prefect.flows.generate_roi import _crs_suffix
+
+#: The most GPU actors auto-sizing asks for: typical AWS G-family GPU quota for a single account.
+_NUM_ACTORS_CAP = 80
 
 
 class PipelineDeployments(BaseModel):
@@ -66,9 +68,8 @@ async def tessera_full_pipeline(
     roi_override_name: str | None = None,
     resolution: float = 10.0,
     force_crs: str | None = None,
-    # Cluster sizing (None = auto-size from ROI chunk count)
-    ingest_min_workers: int | None = None,
-    ingest_max_workers: int | None = None,
+    # Sizing (None = auto-size from ROI chunk count)
+    ingest_processes: int | None = None,
     num_actors: int | None = None,
     # Behaviour
     s1_orbit: str = "both",
@@ -95,9 +96,8 @@ async def tessera_full_pipeline(
         roi_override_name: Human-readable nickname in tile mode.
         resolution: ROI rasterisation pixel size (metres).
         force_crs: Optional CRS override for ROI generation.
-        ingest_min_workers: Override for ingest Dask min_workers (None auto-sizes from
-            the chunk count).
-        ingest_max_workers: Override for the ingest's width. Each leg gets three processes for every one.
+        ingest_processes: Worker processes for the S2 leg; each S1 orbit gets a fixed fraction of them
+            (None auto-sizes from the chunk count).
         num_actors: Override for Ray GPU actor count.
         s1_orbit: SAR orbit direction — ``"ascending"``, ``"descending"`` or ``"both"``;
             ``"both"`` ingests both orbits concurrently.
@@ -182,19 +182,18 @@ async def tessera_full_pipeline(
     store_path = f"{inputs_bucket.rstrip('/')}/mosaics/{roi_id}"
     log.info("ROI generated: %s (run_id=%s)", roi_zarr_path, roi_run.id)
 
-    # Auto-size cluster from ROI chunk count
+    # Size what was not given from the ROI's chunk count
     n_chunks = _count_roi_chunks(roi_zarr_path)
-    ingest_min_workers, ingest_max_workers, num_actors = compute_pipeline_cluster_sizing(
-        n_chunks,
-        ingest_min_workers=ingest_min_workers,
-        ingest_max_workers=ingest_max_workers,
-        num_actors=num_actors,
-    )
+    s2_processes, s1_processes = leg_processes(n_chunks)
+    if ingest_processes is not None:
+        s2_processes, s1_processes = ingest_processes, max(1, round(ingest_processes * S1_PROCESS_FRACTION))
+    if num_actors is None:
+        num_actors = min(n_chunks, _NUM_ACTORS_CAP)
     log.info(
-        "ROI has %d chunks → ingest workers %d/%d, actors %d",
+        "ROI has %d chunks → S2 processes %d, each S1 orbit %d, actors %d",
         n_chunks,
-        ingest_min_workers,
-        ingest_max_workers,
+        s2_processes,
+        s1_processes,
         num_actors,
     )
 
@@ -205,17 +204,18 @@ async def tessera_full_pipeline(
         "start_date": start_date,
         "end_date": end_date,
         "store_path": store_path,
-        "processes": pool_processes(ingest_max_workers),
     }
     s1_orbits_to_ingest = _active_orbits(s1_orbit)
     s1_coros = [
         arun_deployment(
             deployments.ingest_s1_roi_sar,
-            parameters={**ingest_params_common, "orbit": orbit},
+            parameters={**ingest_params_common, "orbit": orbit, "processes": s1_processes},
         )
         for orbit in s1_orbits_to_ingest
     ]
-    s2_coro = arun_deployment(deployments.ingest_s2_roi_reflectance, parameters=ingest_params_common)
+    s2_coro = arun_deployment(
+        deployments.ingest_s2_roi_reflectance, parameters={**ingest_params_common, "processes": s2_processes}
+    )
     results = await asyncio.gather(*s1_coros, s2_coro)
     *s1_runs, s2_run = results
     for orbit, s1_run in zip(s1_orbits_to_ingest, s1_runs, strict=True):

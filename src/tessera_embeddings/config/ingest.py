@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from zarr.codecs import BloscCodec
 
 from tessera_embeddings.config.code_identity import source_identity
@@ -152,17 +152,32 @@ DEFAULT_MIN_VALID_COVERAGE = 0.1
 # nor the block budget it goes with (ingest.s2_roi.BATCH_BLOCKS_PER_PROCESS) has been swept.
 AUTO_BATCH_DATES = 16
 
-# Processes that do the work of one 4-vCPU Fargate worker. Phase 0 matched 60 workers with 192 vCPUs of Graviton5 at 1.5
-# processes each, and the plan gives a dense S2 leg 120 vCPUs, so 180 processes for its 60 workers. Untested at that
-# reservation (context_docs/ingest/campaign-ingest-measurements.md §17).
-_PROCESSES_PER_WORKER = 3
-# As many as were measured to help on one 192-vCPU box; 384 was no faster.
-_PROCESSES_CAP = 288
+# An ingest leg's width: worker processes, each taking one block of one date at a time.
+#
+# The full S2 width is for a dense zone on 120 vCPUs of Graviton5, at the 1.5 processes a vCPU that Phase 0 measured
+# to be as fast as two; a smaller leg takes 1.5 processes for each ingest chunk of land in its ROI. Both are
+# provisional, since no leg has run on that share of a box, nor beside others: see
+# context_docs/ingest/campaign-ingest-measurements.md §17.
+FULL_S2_PROCESSES = 180
+_PROCESSES_PER_LIVE_CHUNK = 1.5
+_PROCESSES_FLOOR = 30
+# One radar orbit's width as a fraction of the S2 leg's: 54 processes beside the full 180. Its work is a fixed fraction
+# of S2's rather than a fixed size, measured at 15.5-18.1% across a 13x span of zone density, so one ratio holds where
+# an absolute count would not. The margin over that makes S1 finish inside S2's runtime; it must never become the cell's
+# critical path.
+S1_PROCESS_FRACTION = 0.3
 
 
-def pool_processes(workers: int) -> int:
-    """The worker processes for a leg sized as ``workers`` Dask workers."""
-    return min(workers * _PROCESSES_PER_WORKER, _PROCESSES_CAP)
+def leg_processes(
+    live_chunks: int, full: int = FULL_S2_PROCESSES, s1_fraction: float = S1_PROCESS_FRACTION
+) -> tuple[int, int]:
+    """``(S2, each S1 orbit)`` worker processes for an ROI with land in ``live_chunks`` ingest chunks.
+
+    In proportion to the land, up to ``full``. The floor keeps a tiny ROI off a few processes, since its
+    dates batch together and still fill them. S1 is never wider than S2, and has at least one process.
+    """
+    s2 = max(min(_PROCESSES_FLOOR, full), min(full, round(live_chunks * _PROCESSES_PER_LIVE_CHUNK)))
+    return s2, max(1, round(s2 * s1_fraction))
 
 
 class IngestSettings(BaseModel):
@@ -175,38 +190,23 @@ class IngestSettings(BaseModel):
     signature.
 
     Defaults are campaign-scale. The single-ROI path (``tessera-full-pipeline`` and the base
-    ingest flows) keeps its own flat knobs: its worker bounds are ``None``-means-auto-size from
+    ingest flows) keeps its own flat knobs: its width is ``None``-means-auto-size from
     ROI chunk count and its coverage default is 5% against the campaign's 0.1% (see
     :data:`DEFAULT_MIN_VALID_COVERAGE`), so adopting this model there first requires reconciling
     those defaults.
+
+    A name this model does not have is refused, not ignored: a dispatch that still sets a retired bound
+    would otherwise run at the default width.
     """
 
-    # Dask worker bounds for one (zone, year) ingest.
-    #
-    # ``max_workers`` is the S2 fleet's width and what the campaign's cost model is denominated
-    # in: at 60, an S2 fleet plus both S1 orbits comes to the per-cell vCPU figure every quota ask
-    # and wall-clock forecast is built from. Keep this and that figure in step — changing one
-    # alone silently invalidates the other.
-    #
-    # ``min_workers`` defaults to None meaning **follow the derived width**, i.e. a fixed-size
-    # fleet. A floor of 1 lets ``cluster.adapt`` retire workers in every inter-date gap and
-    # relaunch them cold into the next write, costing a material share of the width being paid
-    # for: Fargate boot latency lands inside writes, and each new worker starts with cold
-    # GDAL/HTTP caches. Adaptivity buys nothing to offset that, because these fleets are busy for
-    # essentially the whole run — there is no idle stretch for a lower floor to reclaim. Set a
-    # floor below the derived width only for a fleet that genuinely idles. Measurements:
-    # context_docs/ingest/campaign-ingest-measurements.md.
-    min_workers: int | None = Field(default=None, ge=1)
-    max_workers: int = Field(default=60, ge=1)
-    # Each S1 orbit's fleet width as a FRACTION of the S2 fleet's, because S1's work is a fixed
-    # fraction of S2's rather than a fixed size: measured at 15.5-18.1% of S2 across a 13x span of
-    # zone density, so one ratio holds where an absolute count would not. An absolute count would
-    # also break the chunk-scaled sizing below it — a sparse zone scales S2 down toward the floor,
-    # and a fixed S1 width could then exceed S2's. Sized so S1 finishes comfortably INSIDE S2's
-    # runtime; S1 must never become the cell's critical path, which would extend every cell while
-    # wasting the headroom the ratio buys. Calibration and the margin behind the number are in
-    # context_docs; re-derive it against runs if S1's per-date cost changes.
-    s1_worker_fraction: float = Field(default=0.22, gt=0.0, le=1.0)
+    model_config = ConfigDict(extra="forbid")
+
+    # The most worker processes one S2 leg runs, reached by a zone with land in 120 or more ingest chunks. A smaller
+    # zone gets fewer (:func:`leg_processes`). It has to fit the CPU and memory the leg's task reserves: about 1.5
+    # processes a vCPU and 1 GB each.
+    max_processes: int = Field(default=FULL_S2_PROCESSES, ge=1)
+    # Each S1 orbit's processes as a fraction of the S2 leg's; see ``S1_PROCESS_FRACTION``.
+    s1_process_fraction: float = Field(default=S1_PROCESS_FRACTION, gt=0.0, le=1.0)
     # S2 per-solar-day keep threshold (PERCENT, so 0-100; see DEFAULT_MIN_VALID_COVERAGE).
     # Bounded, not just typed, and gt=0 rather than ge=0: the gate is
     # `coverage >= min_valid_coverage`, so a zero or negative threshold admits a date with NO
@@ -254,8 +254,8 @@ class IngestSettings(BaseModel):
     # about six minutes on 2026-08-24 and roughly thirteen on 2026-08-21, and both times the
     # re-dispatches walked straight back into a source still refusing and spent the whole attempt
     # budget in two minutes. A failed leg has released its Dask fleet, so waiting here costs
-    # latency and nothing else, where the same patience spent inside the leg holds hundreds of
-    # vCPU idle — this is the cheap place to be patient. Applies to ONE class, recognised by
+    # latency and nothing else, where the same patience spent inside the leg holds its machine
+    # idle — this is the cheap place to be patient. Applies to ONE class, recognised by
     # `errors.ProviderRefusedReadsError` reaching the leg's failure detail; every other failure
     # keeps the short backoff.
     leg_refusal_backoff_s: int = Field(default=600, ge=0)
@@ -315,36 +315,9 @@ class IngestSettings(BaseModel):
     s2_sources: dict[int, tuple[str, str]] | None = None
 
     @model_validator(mode="after")
-    def _worker_bounds_ordered(self) -> IngestSettings:
-        """Reject max_workers < min_workers.
-
-        The cropped path's fleet sizing clamps into ``[max(min_workers, floor), max_workers]``, so
-        inverted bounds make the floor win and the derived cap silently EXCEEDS the configured
-        maximum — the one number an operator sets to bound spend. The uncropped path just hands
-        the provider a nonsense range. Cheaper to refuse the config than reconcile it downstream.
-        """
-        if self.min_workers is not None and self.max_workers < self.min_workers:
-            raise ValueError(
-                f"max_workers ({self.max_workers}) is below min_workers ({self.min_workers}); "
-                "the worker bounds must be orderable."
-            )
-        return self
-
-    @model_validator(mode="after")
     def _s2_sources_known(self) -> IngestSettings:
         """Refuse a source that is not Sentinel-2 L2A at run start, before any fleet is launched for it."""
         for year, (provider, collection) in (self.s2_sources or {}).items():
             if (provider, collection) not in S2_L2A_SOURCES:
                 raise ValueError(f"s2_sources[{year}]: {provider!r}/{collection!r} is not a Sentinel-2 L2A source")
         return self
-
-    def floor_for(self, derived_max: int) -> int:
-        """The fleet's minimum, given the width actually derived for one leg.
-
-        ``None`` means follow the derived width, which is what makes a fleet fixed-size. It
-        resolves against the DERIVED max rather than ``max_workers`` because each leg gets its own
-        width — a sparse zone's S2 fleet is clamped below the configured maximum, and each S1
-        orbit is a fraction of S2 — so resolving against the configured value would ask for more
-        workers than the leg was sized for and never reach its own minimum.
-        """
-        return derived_max if self.min_workers is None else min(self.min_workers, derived_max)
