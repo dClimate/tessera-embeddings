@@ -38,13 +38,13 @@ The class is not in the exception. Three layers each destroy part of the evidenc
   range request comes back as an XML error document, which GDAL feeds to the TIFF decompressor;
   what surfaces is `ZIPDecode: Decoding error at scanline 0` — a corruption message for a
   provider refusal, and those two verdicts are opposites.
-- **Dask** cannot serialise rasterio's GDAL error classes out of a worker, so it substitutes a
-  plain exception holding one line of text and the chain is gone.
+- **The process boundary** drops the chain. A read fails in a worker process, and pickling an
+  exception to send it back keeps the outermost one alone.
 
 Hence the machinery, which is most of this document. A second log handler captures what GDAL only
 logged, including from GDAL's own fetch threads, which write past the handler rasterio installs.
-Captured lines are attached to the failing exception as evidence rather than acted on. A worker
-plugin keeps causes serialisable, and a leg refuses to start unless every worker confirms it can.
+Captured lines are attached to the failing exception as evidence rather than acted on. The block
+pool sends a failure back with its whole chain and that evidence.
 One classifier in `duplicates.py` reads all of it together, and both sensors reach it through a
 single context manager, so two callers cannot reach different verdicts about one failure.
 
@@ -353,7 +353,7 @@ transient class becoming fatal.
 date commits, so the furthest date in a log is the last one that WORKED and a failure otherwise
 leaves no trace. `roi_processing.read_failure_context` emits `READ FAILED roi=… date=… items=…
 first=…` with the traceback on both sensors' per-date paths. `roi=` is what makes it attributable:
-the exception is raised on a Dask worker whose log stream is an ECS task id, so without it the
+the log stream is an ECS task id, so without it the
 same text appears for every zone and belongs to none. The traceback recovers rasterio's cause,
 which reports only `Read failed. See previous exception for details.` — GDAL's actual reason is
 discarded unless the chain is logged. It is also where the reason GDAL never raised is attached;
@@ -378,14 +378,12 @@ the one outcome the recovery must never produce.
 its own log and raises something else entirely, and the section *When GDAL logs the reason instead
 of raising it* below is what closes that.
 
-**The chain only exists if something kept it**, and a leg **refuses to start** unless every
-worker confirms it can: a job that cannot explain its own failures can quietly ruin a dataset. The
-read fails on a Dask worker, and rasterio's GDAL error classes cannot be serialised out of one by
-default — Dask substitutes a plain `Exception` holding the wrapper's repr, so what arrives is one
-line with no cause and every predicate here has nothing to read.
-`loader_failures.keep_causes_picklable`, installed on every worker by the same plugin as the
-object capture, is what makes the cause arrive. It is best effort, so `cause_was_flattened`
-recognises a failure that arrived without one and `read_failure_context` logs `READ CAUSE LOST`.
+**The chain only exists if something kept it.** The read fails in a worker process, and what comes back
+from one by default is an exception with no cause, over which every predicate here has nothing to read. So
+the pool (`ingest/block_pool.py`) sends a failed block's chain link by link and rebuilds it. A link that
+cannot be pickled is replaced by one naming its type and message, which is what the predicates read.
+`cause_was_flattened` recognises a failure that arrived without a cause all the same, and
+`read_failure_context` logs `READ CAUSE LOST`.
 
 **An object that was never published counts too, and needs its own markers.** Every
 codec-level signature comes from a BLOCK READ, and a missing object fails at open before any
@@ -479,9 +477,9 @@ exception as a note, `_exception_chain_text` reads notes with the rest of the ch
 `classify_read_failure` decides from all of it. Both sensors reach this through
 `roi_processing.read_failure_context`, so it is one classifier over one set of evidence.
 
-On the block pool (`ingest/block_pool.py`) no worker is asked. A failed block returns its whole
-exception chain, the hrefs it aborted on and the refusals GDAL logged in that worker, and the pool
-records them in the driver before raising, so the same readers find them there.
+No worker is asked. A failed block returns the hrefs it aborted on and the refusals GDAL logged in its
+worker with its exception, and the pool records them in the ingest's own process before raising, where
+these readers look.
 
 That handler only hears what reaches a logger, and most of it does not: rasterio installs its CPL
 handler with `CPLPushErrorHandler`, which GDAL keeps **per thread**, so a message from one of
@@ -512,15 +510,14 @@ Four properties are what make it safe to add evidence at all:
   collection let whichever failed first take the other's evidence. What keeps a stale line out is
   therefore its AGE: a read that logs a refusal and then succeeds drains nothing, so without an
   age bound its line would be inherited by whatever failed next and a genuinely corrupt object
-  would read as a refusal and never step down the copy ladder. Each worker reports its lines' age
-  by its own clock and the caller applies the cutoff **after** the round trip against its own, so
-  nothing depends on the fleet's clocks agreeing or on the collection being quick.
+  would read as a refusal and never step down the copy ladder. A line is sent with its age and
+  not its time, so nothing is compared between two processes' clocks.
 
 The evidence is ATTACHED rather than answered: a caller that classified and discarded would hand
 the next reader of the same exception the opposite verdict, and the radar path has two readers —
 the retry policy that spends patience, and the handler that decides whether the date is lost.
 
-Radar asks for it twice, and the second ask is what arms `wait_out`. `refusal_wait_out(client)` is
+Radar asks for it twice, and the second ask is what arms `wait_out`. `refusal_wait_out()` is
 `is_provider_refusal` over evidence gathered at the moment the policy asks; a predicate reading
 only the exception declines the outage the budget exists to outlast and spends the ordinary three
 attempts on it.

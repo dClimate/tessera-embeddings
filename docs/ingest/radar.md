@@ -135,4 +135,5 @@ measurement there is stored as 0, the same code as nodata; how often is in
 the floor would change model inputs relative to training, which is the model owner's decision.
 Zero/negative values are masked to `1e-10` before `log10` to avoid domain errors; they are
 written back as 0 (nodata) after conversion.
-This is a fully lazy Dask operation — no data is materialised until the Zarr write.
+The ingest converts each block in numpy as it is read (`amplitude_to_db_pixels`); `amplitude_to_db` is the
+same formula for a lazy load.

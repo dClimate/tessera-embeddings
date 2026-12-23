@@ -103,7 +103,7 @@ nothing else:
 | producer | used by | chunk |
 |---|---|---|
 | `month_ranges` | S2, streaming (default) | one calendar month, to bound item retention |
-| `fixed_day_ranges` | S1 | `batch_days` solar days, to bound Dask graph size |
+| `fixed_day_ranges` | S1 | `batch_days` solar days, to bound the items and plans held |
 | `whole_window_range` | S2, `stream_stac_monthly=False` | the window in one query |
 
 ## The offset arithmetic must match the loader's

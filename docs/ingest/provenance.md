@@ -154,8 +154,8 @@ The record's ingest time cost is inside run-to-run variation. Over seven paired 
 zone (35N, one week), per-date write time with the record on divided by off was 1.12, 1.01 and 0.87
 for optical and 1.31, 1.30, 0.87 and 1.37 for radar, while the same arm varied up to 28% between
 runs and workers sat at 30–48% CPU: the ingest is read-bound, and the record's arithmetic is about
-40 ms per 4,096² chunk. What it adds for certain is one more chunk write per date, the index's: +8%
-Dask tasks on an optical graph, +20% on a radar one. The write graph is fused before the compute
-(`zarr_store._write_windows_overlapped`), which folds the index's cast into its write. The paired
+40 ms per 4,096² chunk. Those runs were on the Dask fleet ingest used before
+[ADR 046](../../context_docs/decisions/046-ingest-runs-on-a-process-pool.md). What the record adds for
+certain is one more stored object per block, the index's. The paired
 measurements are in
 [`provenance-dev-verification.md`](../../context_docs/storage/provenance-dev-verification.md).
