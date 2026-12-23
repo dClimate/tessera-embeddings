@@ -113,8 +113,13 @@ a setting, `hold_gpus_when_ingest_starved`, on `fill_zones_sequential` and forwa
 ### Holding is the default
 
 Since 2026-12-14 a chained fill keeps its whole fleet idle through an ingest wait, and releases it
-only when the roster is exhausted. The fill does it by answering the scheduler's `source_has_work`
-with "yes" whenever the poll comes back empty, so nothing below the flow changes.
+only when the roster is exhausted. The runner does it by answering the scheduler's
+`source_has_work` with "yes" whenever the poll comes back empty, so the scheduler is unchanged.
+
+An operator pause is the exception. While `inference_pause_gate` is on, every poll comes back empty
+and none reports exhaustion, so holding would keep the fleet even after its last tile. During a
+pause the fleet is therefore kept only for work that is ready to run ("Available means
+deliverable", below), and winds down otherwise.
 
 The trade is idle GPU hours against getting the fleet back. In the v2 restart of 2026-12-11,
 cluster friendly-koala finished zone 17N's 2023 data at about 09:58Z on 2026-12-14 and wound down

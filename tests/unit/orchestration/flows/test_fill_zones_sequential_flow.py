@@ -657,20 +657,18 @@ def test_session_sized_to_largest_cell_not_fleet_ceiling(wired, monkeypatch):
 
 
 @pytest.mark.parametrize("hold", [True, False])
-def test_an_ingest_starved_session_holds_its_fleet_only_when_asked(wired, monkeypatch, hold):
-    """Holding answers the scheduler's availability predicate true, so an empty poll keeps the
-    fleet; letting go hands over the runner's own predicate, which says no while a cell ingests.
-    """
+def test_the_fleet_hold_reaches_the_runner_and_its_answer_reaches_the_session(wired, monkeypatch, hold):
     captured: dict = {}
     monkeypatch.setattr(mod, "run_inference", lambda *a, **k: captured.update(k) or [])
     _run(hold_gpus_when_ingest_starved=hold)
+    assert wired["seq_kwargs"]["hold_fleet_when_starved"] is hold
 
     def more_work():
         return []
 
-    more_work.has_work = lambda: False
+    more_work.has_work = object()
     wired["seq_kwargs"]["session"](more_work, lambda item, result: None)
-    assert captured["source_has_work"]() is hold
+    assert captured["source_has_work"] is more_work.has_work
 
 
 @pytest.mark.parametrize("model", ["v1.1", "v2-large"])

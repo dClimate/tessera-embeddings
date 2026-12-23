@@ -291,7 +291,8 @@ it only when its roster is done. `hold_gpus_when_ingest_starved` (default `true`
 on `run_global_campaign` or `fill_zones_sequential_flow`) controls this, because GPUs
 given back under a capacity ceiling may not come back for hours. Set it `false` to
 wind the fleet down to one actor after the 120 s idle grace and regrow it at the next
-landing, which saves the idle cost when capacity is plentiful
+landing, which saves the idle cost when capacity is plentiful. An inference pause
+holds the fleet only for work that is ready to run, whatever this is set to
 ([`the-fleet-and-the-work-source.md`](../../../../context_docs/inference/the-fleet-and-the-work-source.md)).
 
 **A small job can hold the request for a backlog.** The density argument fails for a

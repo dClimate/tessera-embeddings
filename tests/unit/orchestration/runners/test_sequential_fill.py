@@ -1517,8 +1517,9 @@ def test_a_cell_that_spent_its_budget_on_inference_gets_no_reassembly():
 
 
 def _paused_run(cells, *, ready_zones: set[str] | None = None, **kw):
-    """Run with the pause always on, and report what the source said about availability."""
+    """Run with the pause on unless ``paused`` says otherwise; what the source said about availability."""
     answers: list[bool] = []
+    kw.setdefault("paused", lambda: True)
 
     class _Inputs(RecordingInputs):
         def ready(self, zone: str, year: int) -> bool:
@@ -1555,7 +1556,6 @@ def _paused_run(cells, *, ready_zones: set[str] | None = None, **kw):
                 session_s1_orbit="both",
                 log=LOG,
                 inputs=_Inputs([]),
-                paused=lambda: True,
                 **kw,
             )
 
@@ -1815,13 +1815,15 @@ def test_a_pause_holding_available_inference_work_keeps_the_fleet():
     assert answers and any(answers), f"a pause holding a ready cell must report work: {answers}"
 
 
-def test_a_pause_over_cells_that_are_still_ingesting_lets_the_fleet_go():
-    """The complement, and the whole point of the rule: a cell whose ingest is still running is
-    FUTURE work, not available work, so the fleet winds down like any drought rather than
-    idling ~170 GPUs through it.
+@pytest.mark.parametrize("hold", [True, False])
+@pytest.mark.parametrize("paused", [True, False])
+def test_cells_still_ingesting_keep_the_fleet_only_under_an_unpaused_hold(paused, hold):
+    """A cell whose ingest is still running is FUTURE work, not available work, so the fleet winds
+    down unless the caller asked to hold it. A pause overrides the hold: its polls never report the
+    source finished, so a held fleet would stay up after its last cell.
     """
-    answers = _paused_run(_cells(2), ready_zones=set())
-    assert answers and not any(answers), f"nothing was available, so the fleet must go: {answers}"
+    answers = _paused_run(_cells(2), ready_zones=set(), paused=lambda: paused, hold_fleet_when_starved=hold)
+    assert answers and set(answers) == {hold and not paused}, answers
 
 
 # --- the trailing-assembly drain is bounded (2026-09-04) ---------------------------------------

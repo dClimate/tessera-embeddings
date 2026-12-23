@@ -898,7 +898,8 @@ def fill_zones_sequential_flow(
             ``True`` (the default) holds the fleet idle, because GPUs given back may not be
             granted again for hours. ``False`` winds it down to one actor after the idle grace
             and asks for the fleet again when work lands, which saves the idle cost when
-            capacity is plentiful. Either way the fleet is released once the roster is done.
+            capacity is plentiful. Either way the fleet is released once the roster is done, and
+            an ``inference_pause_gate`` pause holds it only for work that is ready to run.
         max_retained_failures: Failed cells holding mosaics off-budget before the feeder stops
             admitting and the run logs ``FAILURE CAP EXCEEDED``. A ceiling against a SYSTEMATIC
             fault, not a tripwire for a bad hour, so set it near the roster size: a value a bad
@@ -1539,9 +1540,8 @@ def fill_zones_sequential_flow(
             # The runner publishes its availability predicate on the source callable (see
             # `sequential_fill`), so the session contract stays two-argument. Without it a `[]`
             # poll is taken at face value and an operator pause holding real work would let the
-            # fleet go. Holding through ingest starvation answers that work is always coming,
-            # which keeps the fleet until the source is exhausted.
-            source_has_work=((lambda: True) if hold_gpus_when_ingest_starved else getattr(more_work, "has_work", None)),
+            # fleet go.
+            source_has_work=getattr(more_work, "has_work", None),
             on_item_done=on_item_done,
         )
 
@@ -1705,6 +1705,7 @@ def fill_zones_sequential_flow(
                     # Built here rather than in the runner: the runner is Prefect-free, so "is
                     # inference paused" reaches it as a plain callable.
                     paused=(pause_signal(inference_pause_gate, log=log) if inference_pause_gate else None),
+                    hold_fleet_when_starved=hold_gpus_when_ingest_starved,
                 )
             except TrailingAssemblyWedgedError as exc:
                 # LATCHED AT THE POINT OF DETECTION, inside the Ray context. The crash-not-fail

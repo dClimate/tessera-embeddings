@@ -417,6 +417,7 @@ def fill_zones_sequential(
     attempts_per_cell_in_cluster: int = 2,
     fault: ArmedFault | None = None,
     paused: Callable[[], bool] | None = None,
+    hold_fleet_when_starved: bool = False,
 ) -> dict[str, Any]:
     """Stream ``cells`` through one shared inference session, assembly trailing.
 
@@ -473,6 +474,10 @@ def fill_zones_sequential(
             Cheap and fail-open by contract (see ``pause_signal``): a loop that has to ask
             permission to work must never stop working because the asking failed. ``None``
             disables the check, which is what every path with no gate configured gets.
+        hold_fleet_when_starved: Keep the fleet whenever the stream has nothing ready but more is
+            coming, as while the next cell ingests. It does not apply during a pause, where the
+            rule under ``paused`` stands: a paused poll never reports the source finished, so
+            holding through one would keep the fleet even after its last cell.
         attempts_per_cell_in_cluster: Attempts at one cell inside THIS run, counting the first
             — 2 (the default) means one retry. **The cheap retry:** the cell goes to the back of
             the feeder's queue and is served by the session that is already running, its mosaic
@@ -1256,8 +1261,12 @@ def fill_zones_sequential(
         retirement needs the actor to have been seen idle on a PREVIOUS call and then to pass
         the 120 s idle grace.
 
+        ``hold_fleet_when_starved`` answers yes to all of that, except during a pause.
+
         Non-blocking, as the scheduler requires: ``ready`` is a probe with no I/O.
         """
+        if hold_fleet_when_starved and not (paused is not None and paused()):
+            return True
         with lock:
             if ready:
                 return True
