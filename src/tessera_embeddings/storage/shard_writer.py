@@ -55,7 +55,7 @@ import numpy as np
 import zarr
 
 from tessera_embeddings.config.environment import code_identity, configure_logging
-from tessera_embeddings.config.fault_injection import ArmedFault
+from tessera_embeddings.config.fault_injection import ArmedFault, hard_exit_after_flush
 from tessera_embeddings.config.store_geometry import axis_roles, dims_of, level0, window
 from tessera_embeddings.config.store_layout import SHARD_PX
 from tessera_embeddings.storage.conventions import STACK_ATTR, assert_stack_matches, library_stack
@@ -240,11 +240,26 @@ _PROGRESS_SLOTS: ctypes.Array[ctypes.c_long] | None = None
 
 def _init_fork_worker(slots: ctypes.Array[ctypes.c_long]) -> None:
     """Runs once per spawned child: configure logging (a spawned process inherits none, so the
-    root WARNING default would discard its records) and stash the slots it reports counts into.
+    root WARNING default would discard its records), stash the slots it reports counts into, and
+    tie its life to the coordinator's.
     """
     global _PROGRESS_SLOTS
     configure_logging()
     _PROGRESS_SLOTS = slots
+    threading.Thread(target=_exit_with_coordinator, name="coordinator-watch", daemon=True).start()
+
+
+def _exit_with_coordinator() -> None:
+    """End this worker when its coordinator dies without terminating the pool.
+
+    A cancelled flow is SIGKILLed, so :func:`run_forked`'s ``finally`` never runs. Its workers would
+    write on, then wait for work forever, holding the output pipe that keeps the container alive.
+    """
+    coordinator = multiprocessing.parent_process()
+    if coordinator is None:
+        return
+    coordinator.join()
+    hard_exit_after_flush(1, log=_log, message="The coordinator process is gone; this fork worker is exiting")
 
 
 def report_shard_progress(worker_index: int, done: int, total: int) -> None:

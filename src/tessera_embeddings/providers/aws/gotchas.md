@@ -284,6 +284,17 @@ crash       ┴─ on_cancellation/on_crashed ──► stop_ecs_tasks_by_tag(
                                                  "tessera-flow-run-id" = flow_run.id)
 ```
 
+### Worker processes inside the flow's own container
+
+A hook cannot reach these. `run_forked` starts up to 32 worker processes for assembly and provenance,
+and a hard cancel kills only the flow process that started them. The workers inherit the container's
+output pipe, and Prefect's runner waits for that pipe to close, so a surviving worker keeps the whole
+container running after the run reads Cancelled. Each worker therefore watches its coordinator and
+exits when it dies (`shard_writer._exit_with_coordinator`). Nothing is lost: a worker's writes join the
+store only when the coordinator merges and commits them.
+
+To check for containers left behind, look at the ECS tasks. Prefect shows only the run's state.
+
 ### Cancel ONE run — terminal-state hooks are not deduplicated
 
 Cancelling a parent run and its child together delivers the transition twice,
