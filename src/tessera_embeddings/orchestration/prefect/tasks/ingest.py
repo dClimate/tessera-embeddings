@@ -10,6 +10,7 @@ modules under ``ingest/`` never do.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
@@ -188,10 +189,13 @@ def process_roi_sar(
     # manifest_split for the same reason as the S2 task: this mosaic is region-written once
     # per date batch, so an unsharded manifest makes each commit rewrite every ref so far.
     on_s3 = store_path.startswith("s3://") or roi_zarr_path.startswith("s3://")
+    # Nothing overwrites the environment on the signed-URL path, so keys in it are the deployment's own, and
+    # the workers inherit them.
+    own_keys = not use_s3_direct and "AWS_ACCESS_KEY_ID" in os.environ
     with (
         cred_provider_cm,
         manifest_split(INGEST_MANIFEST_SPLIT),
-        _worker_pool(processes, on_s3=on_s3, overrides=worker_env_overrides) as pool,
+        _worker_pool(processes, on_s3=on_s3 and not own_keys, overrides=worker_env_overrides) as pool,
     ):
         result = ingest_s1_roi_sar(
             roi_zarr_path=roi_zarr_path,
