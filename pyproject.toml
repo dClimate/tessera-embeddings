@@ -27,12 +27,11 @@ classifiers = [
 # generation — that is what this library is for. The split is practical:
 # torch is large and CUDA variants are platform-specific.
 dependencies = [
-    # The mosaics are sharded: older xarray aligns region writes to inner chunks, so parallel dask tasks
-    # rewrite parts of one shard and lose each other's data (pydata/xarray#10831, fixed in 2026.2.0).
     # 2026.9.0 opens arrays whose shards vary in width; 2026.4.0 raises on them (ADR 031 §6).
     "xarray>=2026.9.0",
-    "dask>=2026.3.0",  # storage/zarr_store.py uses private dask APIs verified at this version
-    "distributed",
+    # odc-stac's own requirement, and ours for the lazy `load_stac_items`. The ingest itself runs on
+    # `ingest/block_pool.py`, with no dask scheduler.
+    "dask>=2026.3.0",
     # Sharded arrays in icechunk need zarr-python 3.1.2 (ADR 008, D3). From 3.3 a partial shard read
     # merges nearby inner-chunk ranges and fetches them concurrently instead of one at a time.
     "zarr>=3.4.1",
@@ -101,7 +100,6 @@ inference = [
 ]
 prefect = [
     "prefect>=3.0",
-    "prefect-dask",
 ]
 # prefect-aws lives here, not in `prefect`, so a Prefect user on GCP
 # isn't forced to pull AWS-specific Prefect blocks.
@@ -109,14 +107,7 @@ aws = [
     "boto3",
     "botocore",
     "s3fs",
-    "dask-cloudprovider[aws]",
     "prefect-aws",
-    # Serves the Dask scheduler dashboard (port-forwarded over SSM).
-    "bokeh",
-    # Imported at module scope by providers/aws/dask.py (the scheduler health
-    # plugin). It arrives transitively via distributed, but the import is ours,
-    # so declare it rather than rely on a dependency's dependency.
-    "psutil",
 ]
 all = [
     "tessera_embeddings[inference,prefect,aws]",

@@ -340,7 +340,7 @@ def test_per_date_narrowing_is_priced_like_the_run(run_ingest, monkeypatch):
     monkeypatch.setattr(live_windows_mod, "live_windows_for_mask", fake_live_windows_for_mask)
     monkeypatch.setattr(s2_roi, "windows_for_date", fake_windows_for_date)
     run_ingest({"2024-01-01": True}, pipeline_dates=False)
-    expected = live_windows_mod.WINDOW_COST_IN_CHUNKS_OVERLAPPED
+    expected = live_windows_mod.WINDOW_COST_IN_CHUNKS
     assert seen == {"run": expected, "date": expected}
 
 

@@ -1,6 +1,6 @@
 # Architecture contracts, enforced by import-linter (`uv run lint-imports`) in
 # .github/workflows/architecture.yml. Two rules that are about NAMES rather than modules
-# (Dask's get_client, the solar-day offset) live in ruff.toml as banned APIs instead,
+# (Dask's scheduler, the solar-day offset) live in ruff.toml as banned APIs instead,
 # because import-linter sees third-party packages only as their top-level module.
 # Why this tool, and how each former rule maps here: context_docs/decisions/039-architecture-rules-run-on-import-linter-and-ruff.md.
 

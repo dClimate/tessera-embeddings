@@ -49,7 +49,7 @@ select = [
 ]
 
 # A miscounted %-placeholder raises inside logging, which swallows it and drops the line —
-# on a Dask worker, where the dropped line was the only record that the task ran. This was
+# in a worker process, where the dropped line was the only record that the task ran. This was
 # checked by a hand-rolled AST walk in tests/unit/ingest/test_source_read_resilience.py that read
 # ONE module (ingest/s1_roi.py); these rules make the same check over ALL OF src/ AND tests/,
 # which is strictly wider. Verified equivalent before that test was removed: a too-many and a
@@ -77,12 +77,10 @@ ignore = [
 # use carries an inline `# noqa: TID251` saying why, never a per-file ignore, which would
 # lift every ban in the file at once.
 [lint.flake8-tidy-imports.banned-api]
-# Clients are fetched once by a Prefect task shell and passed down; domain code never
-# summons one from context.
-"dask.distributed.get_client".msg = "Take the Dask client as a parameter; only Prefect task shells fetch it."
-"distributed.get_client".msg = "Take the Dask client as a parameter; only Prefect task shells fetch it."
-"distributed.client.get_client".msg = "Take the Dask client as a parameter; only Prefect task shells fetch it."
-"distributed.worker.get_client".msg = "Take the Dask client as a parameter; only Prefect task shells fetch it."
+# Ingest runs on a process pool in one container (ADR 046). `dask.array` arrives with odc-stac and is fine;
+# a scheduler and its clients are what was removed.
+"dask.distributed".msg = "Ingest has no Dask scheduler; run work on ingest.block_pool.BlockPool."
+"distributed".msg = "Ingest has no Dask scheduler; run work on ingest.block_pool.BlockPool."
 # The UTC-to-solar offset is applied exactly once, at the catalogue chokepoint, by
 # normalize_to_solar_day. A second application shifts an already-shifted timestamp; a
 # per-site application drifted before (src/tessera_embeddings/ingest/README.md).

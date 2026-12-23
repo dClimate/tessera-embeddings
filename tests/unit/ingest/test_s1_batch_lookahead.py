@@ -28,7 +28,7 @@ import pytest
 from tessera_embeddings.config.ingest import DROPPED, MISSING_BANDS
 from tessera_embeddings.ingest import live_windows as live_windows_mod
 from tessera_embeddings.ingest import s1_roi
-from tessera_embeddings.ingest.live_windows import WINDOW_COST_IN_CHUNKS_OVERLAPPED
+from tessera_embeddings.ingest.live_windows import WINDOW_COST_IN_CHUNKS
 from tessera_embeddings.ingest.opera_query import BURST_CENSUS_ATTR, BURST_ID
 from tessera_embeddings.ingest.solar_days import normalize_to_solar_day
 from tests.unit.in_process_pool import InProcessPool
@@ -258,7 +258,7 @@ def test_per_date_narrowing_is_priced_like_the_run(monkeypatch) -> None:
     """
     costs: dict = {}
     _run_with_footprints(monkeypatch, {"2024-01-01": [_BOX]}, costs=costs)
-    assert costs == {"run": WINDOW_COST_IN_CHUNKS_OVERLAPPED, "date": WINDOW_COST_IN_CHUNKS_OVERLAPPED}
+    assert costs == {"run": WINDOW_COST_IN_CHUNKS, "date": WINDOW_COST_IN_CHUNKS}
 
 
 def test_the_assessed_window_is_recorded_when_a_resume_writes_no_new_date(monkeypatch) -> None:
