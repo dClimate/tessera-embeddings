@@ -19,7 +19,7 @@ import asyncio
 import zarr
 from prefect import flow, get_run_logger
 from prefect.deployments import arun_deployment
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 
 from tessera_embeddings.config.inference import DEFAULT_MODEL_VERSION, ModelVersion, ami_ssm_name_for_model
 from tessera_embeddings.config.ingest import S1_PROCESS_FRACTION, leg_processes
@@ -69,7 +69,7 @@ async def tessera_full_pipeline(
     resolution: float = 10.0,
     force_crs: str | None = None,
     # Sizing (None = auto-size from ROI chunk count)
-    ingest_processes: int | None = None,
+    ingest_processes: PositiveInt | None = None,
     num_actors: int | None = None,
     # Behaviour
     s1_orbit: str = "both",

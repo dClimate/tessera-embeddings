@@ -13,6 +13,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from prefect.exceptions import ParameterTypeError
 from prefect.states import StateType
 
 import tessera_embeddings.orchestration.prefect.flows.tessera_embeddings as emb_mod
@@ -172,6 +173,12 @@ def test_full_pipeline_sizes_every_stage(monkeypatch, given, s2, s1, actors) -> 
     assert calls[refs.ingest_s2_roi_reflectance]["processes"] == s2
     assert calls[refs.ingest_s1_roi_sar]["processes"] == s1
     assert calls[refs.tessera_embeddings]["num_actors"] == actors
+
+
+@pytest.mark.parametrize("processes", [0, -4])
+def test_a_process_count_below_one_is_refused_before_anything_runs(processes) -> None:
+    with pytest.raises(ParameterTypeError, match="ingest_processes"):
+        fp_mod.tessera_full_pipeline.validate_parameters({"ingest_processes": processes})
 
 
 def test_full_pipeline_forwards_allow_s2_only(monkeypatch) -> None:
