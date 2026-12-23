@@ -2,7 +2,7 @@
 
 A flow that dispatches work with ``run_deployment``/``arun_deployment`` gets an independently
 scheduled child run. Killing the parent does not touch it: the child keeps going, keeps writing,
-and keeps its Dask or Ray fleet billing. Prefect's subflow link does not cover it either: the server
+and keeps its container or Ray fleet billing. Prefect's subflow link does not cover it either: the server
 cancels a subflow only when its parent ends CANCELLED, never when the parent CRASHED, and the chained
 fill dispatches each cell's validation run from a worker thread, without the link.
 

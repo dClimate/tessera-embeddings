@@ -6,7 +6,8 @@ flow produces them by **reusing the ROI ingest engine unchanged**. A zone-shaped
 :class:`~tessera_embeddings.storage.zone_grid.ZoneSpec` extent — so the mosaic passes the
 zone-fill's exact-grid validation, which ``generate_roi``'s bbox-fit grid could not — and
 the S1/S2 ROI ingest deployments write onto it. Only orchestration lives here
-(``arun_deployment``); each ingest deployment provisions its own Dask cluster.
+(``arun_deployment``); each ingest deployment is one container that
+runs its own worker processes.
 
 **Idempotent, and RESUMABLE.** A per-store completion marker (root attr
 ``ingest_marker``, fingerprinting window + min_valid_coverage + s1_orbit +
@@ -338,8 +339,8 @@ _NON_RETRYABLE_LEG_MARKERS = (
     "TooManyGivenUpDatesError",
     # The leg offered the store a date OLDER than its time axis already holds. The axis is
     # append-only, so the identical date is refused identically every attempt and the only
-    # remedy is a human deleting the store — a re-dispatch provisions and tears down a whole
-    # Dask fleet to reach the same date and die there. Deterministic in the strictest sense:
+    # remedy is a human deleting the store — a re-dispatch starts a whole
+    # container to reach the same date and die there. Deterministic in the strictest sense:
     # the store's own contents decide it, and no attempt moves them.
     "NonMonotonicDateError",
 )
@@ -504,8 +505,8 @@ _CHILD_TAG_PREFIX = "ingest-zone-year"
 
 
 #: The campaign cancels the runs it started, which reaches THIS flow — but its S1/S2 children
-#: are separate deployment runs that nothing else cancels. Left alone they keep their Dask
-#: fleets billing and keep writing into a mosaic prefix a retry is about to touch. Registered
+#: are separate deployment runs that nothing else cancels. Left alone they keep their
+#: containers billing and keep writing into a mosaic prefix a retry is about to touch. Registered
 #: on both terminal hooks: a crashed parent orphans children exactly as a cancelled one does.
 _cancel_children_on_cancellation = make_child_cancel_hook(_CHILD_TAG_PREFIX, "child ingest run")
 
@@ -840,8 +841,8 @@ async def ingest_zone_year(
     # the campaign work list.
     #
     # It DOES stop them spending further attempts. Once any leg has failed unfixably the cell
-    # cannot succeed, so a sibling's remaining retries buy nothing while each holds a Dask
-    # fleet. `doomed` gates only the decision to START another attempt — the same thing the
+    # cannot succeed, so a sibling's remaining retries buy nothing while each holds its share
+    # of a machine. `doomed` gates only the decision to START another attempt — the same thing the
     # wall-clock bound gates, for the same reason: a leg already running is never interrupted.
     doomed = asyncio.Event()
 
@@ -856,7 +857,7 @@ async def ingest_zone_year(
         distinguish a provider that has stopped serving reads from one that has stopped for
         good, so a short backoff walks re-dispatches straight back into a refusing source and
         spends a cell's whole attempt budget in two minutes. A failed leg has already released
-        its Dask fleet, so waiting HERE costs latency and nothing else, where the same
+        its machine, so waiting HERE costs latency and nothing else, where the same
         patience inside the leg holds its share of a machine idle.
 
         Named separately from the ladder because it is the rung the ladder falls back TO, and
@@ -1010,7 +1011,7 @@ async def ingest_zone_year(
             if attempt == ingest_settings.max_leg_attempts:
                 # TERMINAL FOR THE CELL, so say so. `gather` must fail the cell once this leg
                 # gives up, and a sibling backing off right now would otherwise keep launching
-                # its remaining attempts — holding a Dask fleet for a cell that cannot succeed
+                # its remaining attempts — holding a machine for a cell that cannot succeed
                 # and delaying the failure report. Same reasoning as the unfixable-failure
                 # branch above; only the route differs.
                 doomed.set()

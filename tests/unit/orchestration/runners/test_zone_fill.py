@@ -1005,7 +1005,7 @@ def test_zone_live_tile_count(tmp_path):
 
 
 def test_fill_accepts_a_cropped_written_mosaic(tmp_path, monkeypatch, staged):
-    """The exact-grid validation passes against a write_day_windows mosaic.
+    """The exact-grid validation passes against a mosaic written block by block.
 
     The cropped ingest seeds schema-only from the zone ROI's geobox and writes
     only live windows; the fill's grid assert reads full-length coords, CRS and
@@ -1013,12 +1013,12 @@ def test_fill_accepts_a_cropped_written_mosaic(tmp_path, monkeypatch, staged):
     grid — geobox-derived coords included — is byte-compatible with the zone grid
     the fill validates against, so cropping never trips the assert.
     """
-    import dask.array as dask_array
     import xarray as xr
     from affine import Affine
     from odc.geo.geobox import GeoBox
 
-    from tessera_embeddings.storage.zarr_store import write_day_windows
+    from tessera_embeddings.storage.zarr_store import MosaicTarget
+    from tests.unit.mosaic_writes import day_blocks, write_days
 
     store = seed_global(tmp_path)
     mask = make_mask(tmp_path, [(0, 0)])
@@ -1037,24 +1037,23 @@ def test_fill_accepts_a_cropped_written_mosaic(tmp_path, monkeypatch, staged):
         {
             "red": (
                 ("time", "northing", "easting"),
-                dask_array.full((1, NY, NX), 3, dtype=np.uint16, chunks=(1, TILE, TILE)),
+                np.full((1, NY, NX), 3, dtype=np.uint16),
             )
         },
         coords={"time": np.array(["2025-06-01"], dtype="datetime64[ns]")},
     )
     base = str(tmp_path / "mosaics")
     for name in ("reflectance", "sar_ascending", "sar_descending"):
-        write_day_windows(
-            f"{base}/{name}.zarr",
-            day_ds,
-            [(0, TILE, 0, TILE)],  # one live window; the rest of the grid is never written
+        target = MosaicTarget(
+            path=f"{base}/{name}.zarr",
             roi=roi,
             manifest=None,
-            baselines={},
             tile_id="roi.zarr",
             crs=SPEC.crs,
             chunks={"time": 1, "northing": TILE, "easting": TILE},
         )
+        # one live window; the rest of the grid is never written
+        write_days(target, [day_blocks(day_ds, [(0, TILE, 0, TILE)], target)])
 
     summary = run_fill(tmp_path, store, land_mask_path=mask, mosaic_base=base, run_id="runCropped")
     assert summary["empty"] is False and summary["succeeded"] == 1

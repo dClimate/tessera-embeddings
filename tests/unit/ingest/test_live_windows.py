@@ -321,10 +321,7 @@ class TestMergeBands:
 def test_per_date_narrowing_re_merges_at_the_run_s_price(monkeypatch):
     """The narrowed bands must be priced the way the run's windows were priced.
 
-    The run builds its windows with the OVERLAPPED rate when the writes share one dask
-    graph, because a window boundary is then cheap. Re-merging the narrowed bands at
-    ``merge_bands``' sequential default instead buys dead area to save boundaries that
-    cost nothing — undoing that calibration for every date the footprint narrows.
+    Re-merging at another price would undo the run's calibration for every date the footprint narrows.
     """
     # Two live rows far apart: joining them adds 18 chunks of dead area for one window.
     # Cheap windows should refuse the trade; expensive ones should take it.
@@ -339,9 +336,6 @@ def test_per_date_narrowing_re_merges_at_the_run_s_price(monkeypatch):
     kw = {"chunk_px": CHUNK}
     assert windows_for_date(windows, [], geobox, window_cost_in_chunks=5, **kw) == windows
     assert len(windows_for_date(windows, [], geobox, window_cost_in_chunks=50, **kw)) == 1
-    # The default stays the sequential rate for callers that never crop.
-    assert len(windows_for_date(windows, [], geobox, **kw)) == 1
-    assert WINDOW_COST_IN_CHUNKS > 18
 
 
 def test_non_finite_projection_takes_the_conservative_fallback(monkeypatch):

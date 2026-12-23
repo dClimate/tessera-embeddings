@@ -1,8 +1,8 @@
 """AWS credential helpers for the ingest layer.
 
 Functions here resolve IAM credentials while deliberately bypassing env vars — needed when
-``set_s3_credentials`` has temporarily overwritten ``AWS_*`` with OPERA-scoped STS credentials
-for S3 direct access. Without this, any Zarr/Dask read on our *own* S3 bucket after the STS
+``adopt_s3_credentials`` has temporarily overwritten ``AWS_*`` with OPERA-scoped STS credentials
+for S3 direct access. Without this, any Zarr read on our *own* S3 bucket after the STS
 injection would pick up those bucket-scoped tokens and get AccessDenied.
 
 Usage in the S1 ingest flow::
@@ -93,7 +93,7 @@ def _resolve_iam_credentials() -> Credentials:
 
     Removing the ``env`` provider from the credential chain forces resolution to the IAM role
     (instance-metadata on EC2, container credentials on ECS, ``~/.aws/credentials`` / SSO locally)
-    — even when ``set_s3_credentials`` has overridden the ``AWS_*`` env vars with OPERA-scoped STS
+    — even when ``adopt_s3_credentials`` has overridden the ``AWS_*`` env vars with OPERA-scoped STS
     tokens for GDAL reads.
 
     The result is cached for the process lifetime: botocore returns a live
@@ -141,7 +141,7 @@ def _assumed_role_credentials(role_arn: str, external_id: str | None = None) -> 
     from botocore.credentials import DeferredRefreshableCredentials
 
     # The BASE identity does the assuming — the task role, resolved with env stripped for the same
-    # reason as everywhere else here: `set_s3_credentials` may have overwritten AWS_* with
+    # reason as everywhere else here: `adopt_s3_credentials` may have overwritten AWS_* with
     # OPERA-scoped tokens, and those cannot assume anything of ours.
     bc_session = botocore_session.get_session()
     bc_session.get_component("credential_provider").remove("env")
@@ -295,8 +295,8 @@ def iam_s3_storage_options() -> dict[str, str]:
 
     Strips the ``env`` provider from the botocore credential chain so the result is always the IAM
     role (instance-metadata on EC2, container credentials on ECS, ``~/.aws/credentials`` / SSO
-    locally) — even when ``set_s3_credentials`` has overridden ``AWS_*`` env vars with OPERA-scoped
-    STS tokens. Returns frozen credential strings, which Dask can serialize into a task graph.
+    locally) — even when ``adopt_s3_credentials`` has overridden ``AWS_*`` env vars with OPERA-scoped
+    STS tokens. Returns frozen credential strings.
 
     **Pass this function to the ingest, not its result.** What it returns is a snapshot, and the
     role credential behind it expires (instance-metadata ~1h, ECS task role ~6h) — a leg can run
@@ -383,7 +383,7 @@ def _serve_icechunk_credential(
     elif multiprocessing.parent_process() is None:
         level, label = logging.INFO, "FIRST"
     else:
-        # `parent_process()` says only that this is a multiprocessing child -- a Dask nanny's worker
+        # `parent_process()` says only that this is a multiprocessing child -- an ingest pool's worker
         # is one too, and its storage may never have scattered. So the line names the possibility
         # rather than asserting inheritance, which would be wrong on those paths.
         level, label = (
@@ -482,7 +482,7 @@ def iam_icechunk_credentials() -> icechunk.S3StaticCredentials:
     The icechunk counterpart to :func:`iam_s3_storage_options`: same env-provider-stripping logic,
     but returns the type icechunk's ``get_credentials`` callback expects. Registered via
     ``zarr_store.credentials_provider`` so icechunk writes to our own store keep using IAM-role
-    creds even after ``set_s3_credentials`` has overwritten the ``AWS_*`` env vars with OPERA-scoped
+    creds even after ``adopt_s3_credentials`` has overwritten the ``AWS_*`` env vars with OPERA-scoped
     STS tokens.
 
     Without ``expires_after`` icechunk treats the static creds as valid indefinitely and reuses the

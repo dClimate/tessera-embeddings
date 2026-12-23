@@ -859,8 +859,7 @@ def _resolve_ray_config(
     # negligible by construction: the bulk data plane is actor↔S3 only (free in-region via
     # the subnets' S3 gateway endpoints — verify routes when subnets change, see
     # gotchas.md) and head↔worker traffic is KB/s control RPCs. INVARIANT: Ray actors must
-    # never exchange bulk data node-to-node. (The Dask provider keeps its single-AZ pin;
-    # Dask genuinely shuffles between workers.)
+    # never exchange bulk data node-to-node.
     ec2 = boto3.client("ec2", region_name=region)
     subnet_resp = ec2.describe_subnets(SubnetIds=all_subnet_ids)
     if not subnet_resp.get("Subnets"):

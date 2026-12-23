@@ -41,9 +41,9 @@ def pipelined[T, P](items: Iterable[T], prepare: Callable[[T], P], *, depth: int
     # it would silently truncate the run.
     done = object()
     # Exited WITHOUT joining (see the `shutdown(wait=False, cancel_futures=True)` below, which
-    # is why this is not a `with` block). Preparation is a read against the very Dask cluster a
-    # failing flow is tearing down; waiting for a stalled one holds the unwind with the whole
-    # billed fleet still up. Cancelling drops the not-yet-started futures; the running one cannot
+    # is why this is not a `with` block). Preparation may be a read in the very worker pool a
+    # failing leg is about to close; waiting for a stalled one holds the unwind with the whole
+    # machine still billed. Cancelling drops the not-yet-started futures; the running one cannot
     # be interrupted, but the thread is non-daemon and still joined at interpreter exit, so no
     # work is abandoned silently.
     pool = ThreadPoolExecutor(max_workers=1)

@@ -1,10 +1,10 @@
 """Profiling harnesses for the pipeline's two compute-heavy stages.
 
-Ingest (Dask on Fargate) and inference (Ray on EC2 GPUs) saturate on different
+Ingest (worker processes on one machine) and inference (Ray on EC2 GPUs) saturate on different
 resources, so each has its own harness:
 
-- :mod:`tessera_embeddings.profiling.ingest` — the Dask **scheduler** watcher, the
-  CloudWatch Logs-Insights query pack, and the run-dossier assembler.
+- :mod:`tessera_embeddings.profiling.ingest` — the CloudWatch Logs-Insights query pack and the
+  run-dossier assembler.
 - :mod:`tessera_embeddings.profiling.inference` — the Ray GPU/RAM cluster observer
   plus the output-equivalence gates.
 

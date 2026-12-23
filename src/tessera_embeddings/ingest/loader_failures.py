@@ -2,8 +2,10 @@
 
 Both are known only on the reading process, and neither reaches the caller on its own — one is
 never put in the exception, the other does not survive serialisation out of the worker. Both
-rescues have to be running BEFORE the read fails, on every worker, so both are installed by
-:func:`install_capture_everywhere`: one call per ingest, and where a third such rescue would go.
+rescues have to be running BEFORE the read fails, so every worker of a
+:class:`~tessera_embeddings.ingest.block_pool.BlockPool` installs them as it starts. A failed block then
+brings its evidence back with its exception, and the pool records it in the starting process
+(:func:`absorb_evidence`), where everything below looks for it.
 Background: ``context_docs/ingest/source-read-failures.md``.
 
 Naming the object
@@ -19,13 +21,9 @@ whose bad object has no alternate still walks the whole ladder before giving up.
 A logging handler on each reader process records the hrefs the loader aborted on; the caller
 collects them after a failure and maps them back to the tile-dates that produced them.
 
-The readers below take a Dask ``client`` to ask a cluster's workers. A caller on the block pool passes
-none: a failed block brings its evidence back with its exception, and the pool records it in this
-process (:func:`absorb_evidence`), which the readers always consult.
-
 **Attribution is best effort, and no recovery may depend on it.** A worker that died with the
-read, a cluster already gone when the caller asks, or a loader that words the message differently
-all yield nothing. An empty answer therefore means "attribute nothing" and leaves the caller on
+read, or a loader that words the message differently,
+yields nothing. An empty answer therefore means "attribute nothing" and leaves the caller on
 its unattributed path — never "nothing was at fault".
 
 Keeping the reason
@@ -35,14 +33,13 @@ A read failure's reason is its CAUSE: GDAL states it (a codec, a status, a refus
 wraps that in a generic ``Read failed. See previous exception for details.``, so every verdict
 this pipeline reaches is a verdict about the chain, never about the exception it arrives as.
 
-The chain did not arrive. Dask serialises a failure with ``tblib``, which reconstructs an
-exception class with a custom ``__init__`` by assigning to its ``args`` — and GDAL's classes
-publish ``args`` as a read-only property, so the assignment throws and the whole chain fails to
-unpickle. Dask notices before sending and substitutes a plain ``Exception`` holding the outer
-exception's repr: one line of text, ``__cause__`` of ``None``, reason gone. The undecidable
-failure was the architecture discarding the classifier's only evidence, not a gap in the
-classifier. :func:`keep_causes_picklable` removes the assignment tblib cannot make, giving those
-classes a ``__reduce__`` that rebuilds them from their own ``args`` through their own constructor.
+The chain does not cross a process boundary by itself: pickling an exception drops its cause. The
+pool sends a failure's chain link by link, each replaced by a stand-in naming its type and message if
+it cannot be pickled. GDAL's links can be, except where ``tblib`` is installed. dask then has it
+take over the pickling of exceptions, and it rebuilds one by assigning to ``args``, which GDAL's classes
+publish read-only. :func:`keep_causes_picklable` gives those
+classes a ``__reduce__`` that rebuilds them from their own ``args`` through their own constructor,
+which ``tblib`` respects.
 
 Keeping the reason GDAL did not raise
 -------------------------------------
@@ -90,9 +87,7 @@ from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlsplit
 
-import dask.distributed
 import rasterio._base
-from dask.distributed import WorkerPlugin
 
 # Private because rasterio publishes no other name for either, and imported rather than restated so the wording this
 # module forwards in cannot drift from rasterio's own handler: `code_map` names the CPL error class, `level_map` maps
@@ -348,8 +343,7 @@ def hear_gdal_from_every_thread() -> None:
 def install_capture() -> None:
     """Start recording aborted hrefs and logged refusals in THIS process. Idempotent.
 
-    Idempotence matters more than it looks: the worker plugin's ``setup`` runs again when a
-    worker reconnects, and a second handler would double every entry.
+    Idempotent because a second handler would double every entry.
 
     A handler sees a record only if its logger is enabled for that level, and GDAL's refusals
     arrive as warnings. Nothing in this package raises a logger above ``WARNING``, and lowering
@@ -414,12 +408,8 @@ def read_local_refusals() -> list[tuple[float, str]]:
     failure then saw only the codec's complaint, classified it as unreadable data, and gave its
     date up.
 
-    **Ages, not timestamps, and the decision is not taken here.** This runs on a worker and the
-    caller runs elsewhere, so their clocks are not comparable but an elapsed time is. Whether a
-    line is recent enough to describe the read being judged is decided by the caller against its
-    own clock AFTER this answer arrives — see :func:`collect_logged_refusals`. Filtering here
-    against a duration the caller measured before the round trip discarded evidence whenever the
-    trip took longer than the read, classifying a refusal as unreadable data and costing a date.
+    **Ages, not timestamps**, because a worker's lines are read again in the process that judges
+    them (:func:`absorb_evidence`), and an elapsed time means the same in both.
 
     Separate from the href buffer, which is still drained destructively: one buffer would mean
     the caller that classifies destroys the evidence the optical copy ladder attributes from.
@@ -448,7 +438,7 @@ def absorb_evidence(hrefs: Iterable[str], refusals: Iterable[tuple[float, str]])
         _refused.extend(merged)
 
 
-#: Exception classes whose cause cannot be serialised out of the worker that raised it, and the one line to extend
+#: Exception classes ``tblib`` cannot rebuild, and the one line to extend
 #: when another turns up. One entry suffices because every read-only ``args`` in the read stack belongs to a
 #: ``CPLE_BaseError`` subclass — a census rather than a guess, recorded in the design doc. Patching the base covers
 #: the subclasses, so a GDAL release adding error classes needs no change here.
@@ -466,177 +456,26 @@ def _reduce_by_args(exc: BaseException) -> tuple[type[BaseException], tuple[Any,
 
 
 def keep_causes_picklable() -> None:
-    """Let a read failure's cause survive serialisation out of THIS process. Idempotent.
+    """Let a read failure's cause leave THIS process as itself, whatever else is installed. Idempotent.
 
-    Installed on the process that will RAISE, which is the reading worker: Dask checks the
-    round-trip before sending and substitutes the flattened form on the sending side, so a
-    process that only receives cannot repair what it is handed.
-
-    Defining ``__reduce__`` is what reaches tblib, which consults it and only falls back to
-    assigning ``args`` for classes that define none. A ``copyreg`` reducer would not: tblib
-    re-registers itself there for every class in the chain on every failure, and would
-    overwrite ours each time.
+    Installed on the process that will RAISE, which is the reading worker. A ``__reduce__`` rather than a
+    ``copyreg`` entry, which ``tblib`` overwrites with its own for every class it meets.
     """
     for cls in _CAUSES_THAT_DO_NOT_TRAVEL:
         cls.__reduce__ = _reduce_by_args  # ty: ignore[invalid-assignment]
 
 
-def rescues_are_installed() -> bool:
-    """Whether THIS process can let a read failure's cause survive serialisation.
+def collect_aborted_hrefs() -> list[str]:
+    """Every aborted href recorded since the last collection, by any block that failed."""
+    return drain_local()
 
-    The reducer only. Both captures matter to a verdict — the href sharpens attribution, the
-    refusal decides whether a refusal GDAL only logged is reachable at all — but neither is gated
-    here: a worker missing them costs dates in an outage, while a worker missing the reducer
-    cannot classify anything and strands a zone-year. Only the second is worth refusing a leg
-    over, and installation is one call, so in practice they travel together.
+
+def collect_logged_refusals(since: float | None = None) -> list[str]:
+    """Every refusal GDAL logged since ``since``, in any block that failed.
+
+    ``since`` is a ``time.monotonic`` reading on THIS process, taken when the read began.
     """
-    return all(getattr(cls, "__reduce__", None) is _reduce_by_args for cls in _CAUSES_THAT_DO_NOT_TRAVEL)
-
-
-class ReadRescuesNotInstalledError(RuntimeError):
-    """A leg refused to start because its fleet cannot classify read failures.
-
-    Left retryable on purpose: a scheduler that refused the plugin once usually accepts it on the
-    next dispatch.
-    """
-
-
-class AbortedReadCapture(WorkerPlugin):
-    """Installs both rescues on every current and future worker.
-
-    A plugin rather than ``client.run``, for the same reason the credential broadcast is one:
-    workers that join later — under adaptive scaling, most of them — would otherwise read without
-    capturing, and those are exactly the reads a wide fleet fails.
-    """
-
-    name = "loader-abort-capture"
-
-    def setup(self, worker: object) -> None:  # noqa: ARG002 — plugin interface
-        """Install both rescues on the worker this plugin has just been attached to."""
-        install_capture()
-        keep_causes_picklable()
-
-
-#: Tries before refusing the leg — enough that a briefly unreachable scheduler costs seconds rather than a cell.
-_REGISTRATION_ATTEMPTS = 3
-
-#: Seconds to wait after a failed attempt, doubling. Without a wait the three attempts complete in the same instant,
-#: which is one attempt with extra steps: the case they exist for is a RESTARTING scheduler, which cannot recover
-#: inside a microsecond. Bounded low because this is paid at leg dispatch, before any fleet exists to sit idle.
-_REGISTRATION_BACKOFF_S = 2.0
-
-
-def install_capture_everywhere(client: dask.distributed.Client | None) -> None:
-    """Install both rescues locally and across the cluster, and VERIFY they took.
-
-    Raises :class:`ReadRescuesNotInstalledError` if any worker is reading without the reducer: an
-    undecidable read failure strands a whole zone-year, so a fleet that cannot classify refuses
-    to start. Verified rather than assumed, because registration returning is not the worker
-    having run ``setup``, and the ask doubles as the barrier against reading before it has.
-    """
-    install_capture()
-    keep_causes_picklable()
-    if client is None:
-        return
-
-    last: Exception | None = None
-    for attempt in range(1, _REGISTRATION_ATTEMPTS + 1):
-        try:
-            client.register_plugin(AbortedReadCapture())
-            answers = client.run(rescues_are_installed)
-        except Exception as exc:
-            last = exc
-            logger.warning(
-                "Could not install the read-failure rescues on workers (attempt %d/%d)",
-                attempt,
-                _REGISTRATION_ATTEMPTS,
-                exc_info=True,
-            )
-            if attempt < _REGISTRATION_ATTEMPTS:
-                time.sleep(_REGISTRATION_BACKOFF_S * 2 ** (attempt - 1))
-            continue
-        unrescued = [w for w, ok in answers.items() if ok is not True]
-        if not unrescued:
-            return
-        last = None
-        logger.warning(
-            "%d of %d worker(s) are reading without the read-failure rescues (attempt %d/%d)",
-            len(unrescued),
-            len(answers),
-            attempt,
-            _REGISTRATION_ATTEMPTS,
-        )
-        if attempt < _REGISTRATION_ATTEMPTS:
-            time.sleep(_REGISTRATION_BACKOFF_S * 2 ** (attempt - 1))
-
-    detail = f"registration kept failing ({last!r})" if last else "workers reported it missing"
-    raise ReadRescuesNotInstalledError(
-        "Refusing to read: this fleet cannot classify read failures because the cause-preserving "
-        f"reducer is not installed on every worker after {_REGISTRATION_ATTEMPTS} attempts — "
-        f"{detail}. Every read failure would arrive with its cause destroyed, so one corrupt "
-        "object would strand this zone-year rather than cost a single date."
-    )
-
-
-def _collect[T](client: dask.distributed.Client | None, read: Callable[[], list[T]], what: str) -> list[T]:
-    """Read one buffer on the local process and on each worker, never raising.
-
-    This runs while handling a failure, so a second failure here would replace a recoverable read
-    error with an unrecoverable one. A worker that could not answer is COUNTED rather than
-    dropped — see the call below.
-    """
-    found = read()
-    if client is None:
-        return found
-    try:
-        # ``"return"`` and not ``"ignore"``: both refuse to raise, which is the requirement, but ``"ignore"`` REMOVES
-        # the failed worker from the result dict, so a worker that died holding the only refusal line is
-        # indistinguishable from one that had nothing to give. ``"return"`` puts the exception in its place, which is
-        # what lets the count below exist.
-        per_worker = client.run(read, on_error="return")
-    except Exception:
-        logger.warning("Could not collect %s from workers", what, exc_info=True)
-        return found
-    silent = 0
-    for result in per_worker.values():
-        if isinstance(result, list):
-            found.extend(result)
-        else:
-            silent += 1
-    if silent:
-        # NAMED, because the buffer lives on the worker that read and a worker that dies or is retired between the
-        # failure and this call takes its evidence with it. A short answer returned in silence would let a refusal be
-        # judged as bad bytes with nothing recording that the evidence was merely unreachable.
-        logger.warning(
-            "Collected %s from %d of %d worker(s): %d did not answer, so any evidence they held is not in this verdict",
-            what,
-            len(per_worker) - silent,
-            len(per_worker),
-            silent,
-        )
-    return found
-
-
-def collect_aborted_hrefs(client: dask.distributed.Client | None = None) -> list[str]:
-    """Every aborted href recorded since the last collection, cluster-wide."""
-    return _collect(client, drain_local, "aborted hrefs")
-
-
-def collect_logged_refusals(client: dask.distributed.Client | None = None, since: float | None = None) -> list[str]:
-    """Every refusal GDAL logged since ``since``, cluster-wide.
-
-    ``since`` is a ``time.monotonic`` reading on THIS process, taken when the read began. Each
-    worker reports how OLD its lines are by its own clock, and the cutoff is computed here after
-    the round trip against this process's clock, so nothing depends on the fleet's clocks
-    agreeing or on the round trip being quick.
-
-    **The cutoff has to be taken after the call, not before it.** Measured before, it excluded
-    the scheduling and RPC latency that the workers' ages already include, so a line logged
-    during a short read looked older than the read itself and was thrown away — leaving the codec
-    exception classified as unreadable data, which costs the date. The residual error is the
-    return leg alone, and it biases towards KEEPING a line, which costs a wait rather than a date.
-    """
-    aged = _collect(client, read_local_refusals, "logged refusals")
+    aged = read_local_refusals()
     if since is None:
         return [message for _age, message in aged]
     cutoff = time.monotonic() - since
@@ -652,9 +491,7 @@ _REFUSAL_NOTE = "The source reader logged, but did not raise:"
 _LINES_PER_NOTE = 4
 
 
-def carry_logged_refusal(
-    exc: BaseException, client: dask.distributed.Client | None = None, since: float | None = None
-) -> int:
+def carry_logged_refusal(exc: BaseException, since: float | None = None) -> int:
     """Attach to ``exc`` any refusal GDAL logged for this read but did not raise.
 
     The single bridge between the evidence and the verdict, and the only writer of exception
@@ -673,7 +510,7 @@ def carry_logged_refusal(
     ``since`` is when the read being judged began, by this process's ``time.monotonic``; what it
     buys and costs is on :func:`read_local_refusals`.
 
-    The evidence is cluster-wide, so a date failing while ANOTHER date's read is being refused
+    The evidence is the whole leg's, so a date failing while ANOTHER date's read is being refused
     can take the other's lines into its note — the same race the href attribution runs, bounded
     the same way by what a wrong answer costs. A borrowed refusal buys a write the refusal budget
     and then fails the leg with the time axis unmoved; nothing is skipped, and the date is judged
@@ -684,7 +521,7 @@ def carry_logged_refusal(
     """
     if not is_source_read_failure(exc):
         return 0
-    lines = collect_logged_refusals(client, since)
+    lines = collect_logged_refusals(since)
     if not lines:
         return 0
     note = f"{_REFUSAL_NOTE} {' | '.join(sorted(set(lines))[:_LINES_PER_NOTE])}"
@@ -693,7 +530,7 @@ def carry_logged_refusal(
     return len(lines)
 
 
-def refusal_wait_out(client: dask.distributed.Client | None = None) -> Callable[[BaseException], bool]:
+def refusal_wait_out() -> Callable[[BaseException], bool]:
     """The ``wait_out`` predicate for a write whose read failures may be refusals GDAL only logged.
 
     :func:`~tessera_embeddings.ingest.duplicates.is_provider_refusal` unchanged — the verdict is
@@ -723,7 +560,7 @@ def refusal_wait_out(client: dask.distributed.Client | None = None) -> Callable[
     since = time.monotonic()
 
     def _refused(exc: BaseException) -> bool:
-        evidence = carry_logged_refusal(exc, client, since=since)
+        evidence = carry_logged_refusal(exc, since=since)
         verdict = is_provider_refusal(exc)
         # Says what was decided and what from. Without it the only observable is the attempt count, which is the same
         # for "no refusal was logged" and "a refusal was logged and not read" — and those want opposite repairs.

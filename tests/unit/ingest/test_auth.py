@@ -17,7 +17,6 @@ from collections.abc import Callable
 import pytest
 import rasterio.env
 import requests
-from distributed import Client, LocalCluster
 from odc.loader._rio import _local, rio_env
 
 from tessera_embeddings.ingest import auth
@@ -191,9 +190,8 @@ def test_datapool_url_to_s3_unrecognised_raises() -> None:
 # ---------------------------------------------------------------------------
 # odc ThreadSession env-drift patch
 #
-# Regression test for the simplification that drops gdal.SetConfigOption and
-# gdal.VSICurlClearCache from set_s3_credentials. The simplification is safe
-# only if the patched ThreadSession.session() returns an AWSSession whose
+# Adopting a credential sets environment variables and tells GDAL nothing. That is
+# safe only if the patched ThreadSession.session() returns an AWSSession whose
 # frozen access key tracks os.environ, because rio_env() wraps
 # rasterio.env.Env around that session on every /vsis3/ open and passes its
 # frozen credentials into GDAL — so GDAL signs with whatever key the cached
@@ -234,7 +232,7 @@ def in_fresh_thread(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[], N
 def test_odc_thread_session_tracks_env_after_drift(in_fresh_thread) -> None:
     """Cached AWSSession self-invalidates when AWS_ACCESS_KEY_ID changes.
 
-    This is the load-bearing claim that lets set_s3_credentials skip
+    This is the load-bearing claim that lets adopt_s3_credentials skip
     gdal.SetConfigOption / gdal.VSICurlClearCache: ``rio_env()`` wraps rasterio.env.Env around
     the cached session on every /vsis3/ open, so GDAL signs with whatever key it holds.
     """
@@ -274,7 +272,7 @@ def test_credential_drift_keeps_the_tasks_gdal_options(in_fresh_thread) -> None:
     """A refresh noticed mid-task leaves the task's GDAL options in force.
 
     ``rio_env`` is entered twice over: once by ``RioDriver.restore_env`` around a
-    whole Dask chunk task, and again inside every read. The drift check fires on
+    whole band's read, and again inside every source's. The drift check fires on
     the inner entry, so whatever it does to rasterio's env stack is done while
     the task's own options are the ones installed.
     """
@@ -349,7 +347,6 @@ def token_service(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _TokenServic
         return service
 
     monkeypatch.setattr(auth, "_sas_tokens", {})
-    monkeypatch.setattr(auth, "_sas_records", {})
     return install
 
 
@@ -375,7 +372,6 @@ def test_a_failed_refresh_keeps_a_valid_token_pauses_and_raises_without_one(
     assert auth.sign_azure_href(_BLOB) == auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
     assert failing.patient == [False]  # the second read waits out the pause instead of asking again
     auth._sas_tokens.clear()
-    auth._sas_records.clear()
     with pytest.raises(requests.ConnectionError):
         auth.sign_azure_href(_BLOB)
 
@@ -387,7 +383,6 @@ def test_a_token_that_expires_during_a_failed_refresh_is_not_used(
     failing.delay = 0.3
     expiry = time.time() + 0.1
     auth._sas_tokens[_KEY] = ("sig=old", expiry, expiry - auth._SAS_REFRESH_MARGIN)
-    auth._sas_records[_KEY] = {"token": "sig=old", "expiry": expiry}
     with pytest.raises(requests.ConnectionError):
         auth.sign_azure_href(_BLOB)
     assert failing.patient == [False]
@@ -419,7 +414,6 @@ def test_a_worker_reads_on_the_token_it_was_lent(token_service: Callable[..., _T
     assert list(tokens) == [_KEY] and service.calls == 1
 
     auth._sas_tokens.clear()  # a worker process, which starts with nothing
-    auth._sas_records.clear()
     auth.adopt_sas_tokens(tokens)
     assert auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
     assert service.calls == 1
@@ -441,33 +435,14 @@ def test_a_lent_token_is_renewed_by_its_owner_and_an_older_one_never_adopted(
     assert service.calls == 2, "a worker near a token's expiry reads on it rather than asking for another"
 
 
-def test_a_fleet_shares_one_token(token_service: Callable[..., _TokenService]) -> None:
-    """A worker that starts with no token adopts the one another worker fetched."""
-    service = token_service(45)
-    with LocalCluster(n_workers=1, processes=False, dashboard_address=None) as cluster, Client(cluster):
-        auth.sign_azure_href(_BLOB)
-        auth._sas_tokens.clear()  # a second worker process starts with no copy of its own
-        assert auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
-    assert service.calls == 1
-    assert auth._sas_records == {}  # the record lived on the scheduler, not in this process
-
-
-@pytest.mark.parametrize("life_seconds", [300, 0.5])
-def test_a_lost_scheduler_keeps_a_valid_copy_and_puts_off_the_next_attempt_until_expiry(
-    token_service: Callable[..., _TokenService], monkeypatch: pytest.MonkeyPatch, life_seconds: float
+def test_a_failed_renewal_puts_off_the_next_attempt_no_further_than_expiry(
+    token_service: Callable[..., _TokenService],
 ) -> None:
-    token_service(life_seconds / 60)
+    token_service(0.5 / 60)
     auth.sign_azure_href(_BLOB)
-    attempts = []
-
-    def lose_the_scheduler(key: tuple[str, str]) -> None:
-        attempts.append(key)
-        raise OSError("scheduler unreachable")
-
-    monkeypatch.setattr(auth, "_renew_sas_token", lose_the_scheduler)
-    assert auth.sign_azure_href(_BLOB) == auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
-    assert len(attempts) == 1
-    if life_seconds < 1:  # the pause ends at expiry: an expired copy is renewed, never read on
-        time.sleep(life_seconds)
-        with pytest.raises(OSError, match="scheduler unreachable"):
-            auth.sign_azure_href(_BLOB)
+    failing = token_service(5, fail=True)
+    assert auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
+    time.sleep(0.5)  # well inside the pause, but an expired token is renewed and never read on
+    with pytest.raises(requests.ConnectionError):
+        auth.sign_azure_href(_BLOB)
+    assert failing.patient == [False, True]

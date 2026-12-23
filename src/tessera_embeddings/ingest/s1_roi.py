@@ -414,9 +414,7 @@ def ingest_s1_roi_sar(
     # The merge exchange rate follows how this run WRITES, exactly as on the S2 path: a date's
     # windows are written together, so a boundary is cheap and the DP should not trade ocean area
     # for fewer windows. Bound once because per-date narrowing re-merges on the same terms.
-    window_cost, run_windows, live_windows = run_live_windows(
-        roi_zarr_path, overlapped=True, storage_options=storage_options
-    )
+    window_cost, run_windows, live_windows = run_live_windows(roi_zarr_path, storage_options=storage_options)
     # roi= and orbit both present: this is the first line a leg emits, and at fleet width a bare
     # count ties to neither a cell nor an orbit — the log stream is a container's task id,
     # and the two orbits of one zone are separate runs.

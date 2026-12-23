@@ -243,7 +243,7 @@ def _load_run(args: argparse.Namespace, worker_env: dict[str, str]) -> _Run:
     owned = owned_items(normalize_to_solar_day(items, mid_longitude=mid), window)
     by_date = dict(sorted(group_items_by_date(owned).items()))
     log.info("%d item(s) on %d date(s) in %.0fs", len(owned), len(by_date), time.monotonic() - started)
-    cost, windows, _ = run_live_windows(args.roi, overlapped=True)
+    cost, windows, _ = run_live_windows(args.roi)
     spec = BlockSpec(provider=provider, collection=collection, extra_bands=["scl"], source_index=args.provenance)
     return _Run(args, roi, by_date, spec, windows, cost, worker_env)
 
@@ -377,7 +377,7 @@ def _compare(args: argparse.Namespace, emit: Any) -> None:  # noqa: ANN401
     left, right = args.compare
     a, b = _root(left), _root(right)
     dates, names = _same_contents(a, b)
-    _, windows, _ = run_live_windows(args.roi, overlapped=True)
+    _, windows, _ = run_live_windows(args.roi)
     tiles = list(split_windows([(w.y0, w.y1, w.x0, w.x1) for w in windows]))
     jobs = [(left, right, n, i, w) for i in range(dates) for n in names for w in tiles]
     totals = {n: [0, 0, 0] for n in names}

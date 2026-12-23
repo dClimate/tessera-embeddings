@@ -447,9 +447,7 @@ def ingest_s2_roi_reflectance(
     # a boundary is cheap and the DP should not trade ocean area for fewer windows. Bound once
     # because per-date narrowing re-merges on the
     # same terms, and a second differing rate there would undo this for every narrowed date.
-    window_cost, run_windows, live_windows = run_live_windows(
-        roi_zarr_path, overlapped=True, storage_options=storage_options
-    )
+    window_cost, run_windows, live_windows = run_live_windows(roi_zarr_path, storage_options=storage_options)
     log.info("Writing %d live window(s)", len(run_windows))
 
     if batch_dates is None:

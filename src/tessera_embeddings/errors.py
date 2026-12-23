@@ -36,7 +36,7 @@ class ProviderRefusedReadsError(RuntimeError):
     WHEN to re-dispatch, the only layer that can wait on a timescale longer than a leg.
 
     Named rather than absorbed because the two waits cost different things: waiting inside a leg
-    holds that leg's Dask fleet idle, while failing the leg releases the fleet so the cell's own
+    holds that leg's share of a machine idle, while failing the leg releases it so the cell's own
     retry can wait far longer for almost nothing. A leg-failure message alone cannot be told
     apart from a crash, hence a TYPE rather than a log line.
 

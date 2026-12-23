@@ -1,25 +1,19 @@
 """Zarr store management utilities for reflectance and cloudmask data.
 
-Creating, reading and writing the Icechunk-backed Zarr stores that hold preprocessed
-Sentinel-2 reflectance and cloud masks. Five write paths, all committing atomically:
+Creating, reading and writing the Icechunk-backed Zarr stores that hold the ingested
+imagery. Four write paths, all committing atomically:
 
 - **create** (:func:`write_dataset` on a fresh store) — ``to_icechunk`` mode ``"w"``
   writes the whole array.
 - **append** (:func:`write_dataset` on an existing store) — mode ``"a"`` with
   ``append_dim="time"`` extends the time axis.
-- **windowed per-date batch** (:func:`write_day_windows`, on
-  :func:`batched_region_writes`) — the cropped-ingest counterpart of ``write_dataset``:
-  seed an all-fill store with an EMPTY time axis once, then per date append the time slot
-  atomically WITH that date's chunk-disjoint live-window region writes, all under ONE
-  commit. Same bookkeeping contract as create/append (attr set, baselines/doy merge,
-  per-write manifest validation); write volume scales with live area instead of extent.
-  ``parallel_windows`` submits the date's windows as a SINGLE dask compute rather than one
-  blocking compute per window, so their critical paths overlap across the fleet instead of
-  summing — the same store either way, and the windows' chunk-disjointness is what makes
-  the merged changesets conflict-free.
-- **block batch** (:func:`write_days_blocks`) — the same store as the windowed batch, written
-  without dask: one worker process takes each block from source read to stored object. No
-  ingest uses it yet.
+- **block batch** (:func:`write_days_blocks`, on :func:`batched_region_writes`) — how both
+  sensors ingest. Seeds an all-fill store with an EMPTY time axis once, then per batch of
+  dates appends their time slots atomically WITH those dates' blocks, all under ONE commit.
+  Same bookkeeping contract as create/append (attr set, baselines/doy merge, per-write
+  manifest validation); write volume scales with live area instead of extent. One worker
+  process takes each block from source read to stored object, and the blocks'
+  chunk-disjointness is what makes their changes merge without conflict.
 - **shard-assemble** (embeddings only; in :mod:`tessera_embeddings.inference.assembly` +
   :mod:`tessera_embeddings.storage.shard_writer`) — staged inference tiles written
   straight into the output arrays as raw-zarr fork/merge region writes:
@@ -39,7 +33,6 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
-import dask.array as da
 import fsspec
 import fsspec.utils
 import icechunk
@@ -47,12 +40,6 @@ import numpy as np
 import xarray as xr
 import zarr
 import zarr.errors
-
-# Private dask API, checked on the locked dask; after an upgrade, re-run the overlapped write parity test.
-from dask._task_spec import cull
-from dask.base import collections_to_expr
-from dask.core import flatten
-from icechunk.distributed import extract_session, merge_sessions
 from icechunk.xarray import to_icechunk
 from tenacity import (
     RetryCallState,
@@ -151,10 +138,10 @@ STORE_WRITE_ATTEMPTS = 3
 #: the policy alone; the work each attempt does is the caller's and unmeasurable from here.
 #:
 #: **Minutes, not tens of minutes, and the ceiling is a COST not a guess.** A write waits with
-#: its leg's whole Dask fleet held idle behind it, so this is the expensive place to be
-#: patient. The cheap place is between leg attempts, where the fleet has been released — so
+#: its leg's share of a machine held idle behind it, so this is the expensive place to be
+#: patient. The cheap place is between leg attempts, where the machine has been released — so
 #: this budget covers the ordinary wobble and a source that stays down escalates to the leg.
-#: Raising it trades fleet-hours for events the cheap wait already covers.
+#: Raising it trades machine-hours for events the cheap wait already covers.
 WAIT_OUT_BACKOFF_S = 300.0
 
 #: Ceiling on ONE sleep in the ladder. Reached only by a write that is waiting something out:
@@ -349,7 +336,7 @@ _DEFAULT_S3_REGION = "us-west-2"
 # Process-wide fallback credential provider for icechunk S3 storage. When set, _create_storage
 # uses it for any S3 open with no explicit get_credentials. The S1 ingest path registers an
 # IAM-resolving callback here (via the AWS provider) so icechunk writes keep using IAM-role
-# creds even after set_s3_credentials overwrites the AWS_* env vars with OPERA-scoped STS
+# creds even after adopt_s3_credentials overwrites the AWS_* env vars with OPERA-scoped STS
 # tokens. Stays None in the open-source layer, keeping it cloud-agnostic.
 _default_credentials_provider: "Callable[[], icechunk.S3StaticCredentials] | None" = None
 
@@ -430,7 +417,7 @@ def _create_storage(
             RTC archive only authenticates in-region. Override for stores outside it.
         scatter_initial_credentials: When True, Icechunk eagerly calls ``get_credentials``
             once and caches the result, so pickled copies of the storage (shipped to Ray
-            actors or Dask workers during ``to_icechunk``) do not all stampede the provider
+            actors or the ingest pool's workers) do not all stampede the provider
             on deserialisation. True for distributed assembly.
         anonymous: Read with no credentials, for a bucket whose policy grants public reads —
             how the published global store is served. Mutually exclusive with
@@ -445,7 +432,7 @@ def _create_storage(
     if store_path.startswith("s3://"):
         bucket, prefix = _parse_s3_url(store_path)
         # Fall back to the globally-registered provider when the caller passed none. This is
-        # how the S1 ingest path keeps icechunk on IAM-role creds: set_s3_credentials
+        # how the S1 ingest path keeps icechunk on IAM-role creds: adopt_s3_credentials
         # overwrites the AWS_* env vars with OPERA-scoped STS tokens for GDAL reads, and
         # icechunk's default AWS chain would otherwise pick those up and get AccessDenied
         # writing our own store. See tessera_embeddings.providers.aws.credentials.
@@ -1294,11 +1281,8 @@ class RegionWriteBatch:
     """Many positional window writes under ONE icechunk commit.
 
     Handed out by :func:`batched_region_writes`. Direct zarr assignment on the session's
-    store — no Dask, no task graph (the avoid-Dask principle in
-    ``context_docs/ingest/campaign-ingest-measurements.md``): the caller computes each window to
-    numpy and this places it. Windows must be mutually chunk-disjoint, which the chunk-snapped
-    window derivation guarantees; two writes straddling one chunk in a session are
-    unsupported.
+    store: the caller computes each window to numpy and this places it. Windows must be mutually
+    chunk-disjoint; two writes straddling one chunk in a session are unsupported.
     """
 
     def __init__(self, session: "icechunk.Session", store_path: str | None = None) -> None:
@@ -1306,12 +1290,9 @@ class RegionWriteBatch:
         #: and a refusal naming only a date tells an operator nothing actionable: the remedy is
         #: to wipe and re-ingest ONE store, so the message has to say which.
         self.store_path = store_path
-        #: The batch's session. Exposed because window PIXEL data at volume should be written
-        #: as ``to_icechunk(win, batch.session, mode="r+", region=...)`` — placement then stays
-        #: on the Dask workers that computed the pixels instead of funnelling the date's live
-        #: volume through the one worker running the caller (dense-zone arithmetic in the
-        #: design note). Same session, same single commit; ``write_window`` below is for
-        #: volumes that comfortably fit on the calling worker.
+        #: The batch's session. Exposed so pixels at volume can be written by other processes, each in a
+        #: fork of it, and their changes merged back (:func:`write_days_blocks`). ``write_window`` below
+        #: is for pixels this process holds.
         self.session = session
         #: The store's root group, writable. Exposed so callers can read and merge root attrs
         #: (baselines, doy, last_appended) — attr edits land in the same commit.
@@ -1395,226 +1376,19 @@ def batched_region_writes(
     exception nothing commits — the abandoned session is invisible to readers, so a retry
     starts clean from the last committed state.
 
-    There is no Dask graph here at all. Windows must be chunk-disjoint, and one commit is
-    the point.
+    Windows must be chunk-disjoint, and one commit is the point.
     """
     repo = open_repo(store_path, get_credentials=get_credentials, region=s3_region)
     session = repo.writable_session("main")
     yield RegionWriteBatch(session, store_path)
     # Timed because the commit (manifest + snapshot writes) is serial per-date work no fleet
-    # width can compress, and the pipeline instrumentation needs it separable from the window
-    # computes it follows. DEBUG, so one line per DATE on the ingest path: the duration is
-    # already inside the caller's per-date/per-batch line, and every ingest task runs on a
-    # Dask worker whose Prefect logs are shipped to the orchestrator API.
+    # width can compress, and the pipeline instrumentation needs it separable from the
+    # writes it follows. DEBUG: the duration is
+    # already inside the caller's per-date/per-batch line, whose Prefect logs are shipped to the
+    # orchestrator API.
     commit_started = time.monotonic()
     session.commit(message)
     logger.debug("Committed '%s' in %.1fs", message, time.monotonic() - commit_started)
-
-
-#: Fan-in of the tree reduction that merges window changesets back into the session, per axis of
-#: a ``(time, northing, easting)`` stored array: 16 by 16 write tasks' changesets per merge. Every
-#: write task writes one store chunk no other task writes (windows are chunk-aligned and disjoint,
-#: dates have distinct time indices), so the changesets merged together never share a chunk and
-#: the fan-in sets only how many merge tasks there are, not what the merge holds. The sequential
-#: fallback keeps icechunk's integer form, 8, since ``to_icechunk`` takes no per-axis fan-in.
-_MERGE_SPLIT_EVERY = {0: 16, 1: 16, 2: 16}  # not 1 on any axis: dask then drops all but one block's merge
-
-
-def _window_slice(day_ds: xr.Dataset, window: "tuple[int, int, int, int]", drop: "list[str]") -> xr.Dataset:
-    """The date's dataset restricted to one window, coords dropped for a region write."""
-    y0, y1, x0, x1 = window
-    return day_ds.isel(northing=slice(y0, y1), easting=slice(x0, x1)).drop_vars(drop)
-
-
-def _window_region(window: "tuple[int, int, int, int]", time_index: int) -> dict:
-    """The zarr region one window occupies at a date's time index."""
-    y0, y1, x0, x1 = window
-    return {
-        "time": slice(time_index, time_index + 1),
-        "northing": slice(y0, y1),
-        "easting": slice(x0, x1),
-    }
-
-
-def _merge_changesets(stored: list) -> "icechunk.session.ForkSession":
-    """Run the overlapped write's single compute and merge its changesets into one fork session.
-
-    The stored arrays are fused first because the distributed client submits a graph without
-    dask's blockwise fusion: a block two writes share, such as the source index's cast, would
-    otherwise reach the scheduler as a task of its own. This is ``dask.optimize(*stored)`` with
-    the merged graph built once rather than once per array, each array then keeping only the part
-    it depends on, so the keys, dependencies and task tokens are the same graph's.
-    """
-    graph = collections_to_expr(stored).__dask_graph__()
-    fused = []
-    for array in stored:
-        rebuild, args = array.__dask_postpersist__()
-        fused.append(rebuild(cull(graph, list(flatten(array.__dask_keys__()))), *args))
-    # icechunk's session_merge_reduction, rebuilt from the module-level functions below: its own
-    # reduction functions are closures that every task would carry by value.
-    merged = [
-        da.reduction(
-            array,
-            name="ice-changeset",
-            chunk=_extract_session,
-            aggregate=_merge_sessions,
-            split_every=_MERGE_SPLIT_EVERY,
-            concatenate=False,
-            keepdims=False,
-            dtype=object,
-            meta=np.array([object()], dtype=object),
-        )
-        for array in fused
-    ]
-    return merge_sessions(*da.compute(*merged))
-
-
-def _extract_session(zarray: zarr.Array, *, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
-    """The merge reduction's chunk step: one write task's fork session."""
-    return np.array([object()], dtype=object) if computing_meta else extract_session(zarray)
-
-
-def _merge_sessions(*sessions: Any, computing_meta: bool = False, **_axis_keepdims: Any) -> Any:  # noqa: ANN401
-    """The merge reduction's aggregate step: several fork sessions merged into one."""
-    return np.array([object()], dtype=object) if computing_meta else merge_sessions(*sessions)
-
-
-def _write_windows_overlapped(
-    session: "icechunk.Session",
-    writes: "list[tuple[xr.Dataset, list[tuple[int, int, int, int]], int, list[str]]]",
-) -> bool:
-    """Write every window of one or more dates as ONE dask compute on one forked session.
-
-    The sequential path issues one ``to_icechunk`` per window and runs each graph to
-    completion before the next starts, so a date costs the SUM of its windows' critical paths
-    while the fleet works on one window at a time. This lifts icechunk's own dask sequence
-    (fork → lazy stored arrays → merge reduction) one level so all windows share a single
-    compute and overlap across the fleet. The windows' chunk-disjointness, enforced by the
-    caller's alignment guard, is what makes the merged changesets conflict-free — the same
-    property the sequential path relies on for one-commit-per-date.
-
-    ``writes`` carries ``(day_ds, windows, time_index, drop)`` per date. Several dates in one
-    call is the same induction applied once more: distinct time indices make the dates' chunk
-    writes mutually disjoint exactly as windows within a date are, so they share the single
-    fork, compute and merge. What dates cannot share is a session each — every date's append
-    resizes the time axis, so sibling sessions forked from one snapshot conflict on array
-    METADATA even though their chunk data never overlaps. A multi-date batch is therefore one
-    session and one commit by construction, not by preference.
-
-    Returns ``False`` without computing anything when the icechunk internals this lifts are
-    unavailable or have drifted, so the caller falls back to the sequential path. Metadata
-    writes performed before such a fallback change no array values (the windows are region
-    writes into existing arrays), so the sequential rewrite of the same windows is safe. The
-    two paths are byte-identical by test; drift degrades to the shipped behaviour, never to a
-    failure.
-    """
-    try:
-        from icechunk.xarray import _XarrayDatasetWriter
-    except ImportError as exc:
-        logger.warning("Overlapped window write unavailable (%s); writing sequentially", exc)
-        return False
-
-    started = time.monotonic()
-    n_windows = sum(len(windows) for _, windows, _, _ in writes)
-    try:
-        writers: list = []
-        for day_ds, windows, time_index, drop in writes:
-            for window in windows:
-                writer = _XarrayDatasetWriter(
-                    _window_slice(day_ds, window, drop),
-                    store=session.store,
-                    safe_chunks=True,
-                    # Same memory rationale as the sequential path below: each write task
-                    # carries one store chunk, not one whole load block.
-                    align_chunks=True,
-                )
-                writer._open_group(group=None, mode="r+", append_dim=None, region=_window_region(window, time_index))
-                writer.write_metadata(None)
-                writer.write_eager()
-                writers.append(writer)
-
-        # ONE fork for all windows of all dates: every lazy region write lands its
-        # changeset in the same fork, and one merge returns them to the session together.
-        fork = session.fork()
-        stored: list = []
-        for writer in writers:
-            if not writer.writer.sources:
-                continue  # nothing lazy in this window; write_eager covered it
-            writer.writer.targets = [
-                zarr.open_array(fork.store, path=target.path, mode="a") for target in writer.writer.targets
-            ]
-            lazy = writer.writer.sync(
-                compute=False,
-                chunkmanager_store_kwargs={"load_stored": False, "return_stored": True},
-            )
-            # One source comes back as one array, not a list of one; iterating it would slice it.
-            stored.extend(lazy if isinstance(lazy, list | tuple) else [lazy])
-    except (AttributeError, TypeError) as exc:
-        logger.warning("Overlapped window write failed to assemble (%s); writing sequentially", exc)
-        return False
-
-    if stored:
-        # The single compute: every window's loads, masks and chunk writes in one graph,
-        # reduced to one mergeable changeset.
-        session.merge(_merge_changesets(stored))
-    # DEBUG, not INFO: the chattiest line this path produces, once per write, and Prefect
-    # ships task logs to the orchestrator API from whichever Dask worker ran the task, so it
-    # scales with total worker count. The timing is already in the caller's per-batch line.
-    logger.debug(
-        "Parallel window compute: %d window(s) across %d date(s) in one graph: %.1fs",
-        n_windows,
-        len(writes),
-        time.monotonic() - started,
-    )
-    return True
-
-
-def write_day_windows(
-    store_path: str,
-    day_ds: xr.Dataset,
-    windows: "list[tuple[int, int, int, int]]",
-    *,
-    # Duck-typed like create_empty_store's roi param: needs .geobox/.height/.width.
-    # Typed Any because RoiMetadata lives in ingest/, which imports storage — a
-    # concrete annotation here would be a layering cycle.
-    roi: Any,  # noqa: ANN401 — see comment
-    manifest: IngestManifest | None,
-    baselines: dict[str, int],
-    tile_id: str,
-    crs: str,
-    chunks: dict[str, int],
-    get_credentials: "Callable[[], icechunk.S3StaticCredentials] | None" = None,
-    s3_region: str | None = None,
-    parallel_windows: bool = False,
-    store_attrs: dict[str, Any] | None = None,
-    granules: str | None = None,
-) -> None:
-    """Write ONE date's live windows into a mosaic store, one commit for the date.
-
-    The single-date form of :func:`write_days_windows` and the everyday entry point: one call
-    is one date is one snapshot, the granularity the resume machinery
-    (``get_existing_dates`` + gap backfill) and the retry story are built around. This
-    delegates verbatim; see :func:`write_days_windows` for everything else.
-    """
-    # This function's own contract, checked here so the error names the caller's mistake
-    # ("per call") rather than the batch form's ("per entry").
-    if day_ds.sizes["time"] != 1:
-        raise ValueError(f"write_day_windows writes one date per call; got time size {day_ds.sizes['time']}")
-    write_days_windows(
-        store_path,
-        [(day_ds, windows)],
-        roi=roi,
-        manifest=manifest,
-        baselines=baselines,
-        tile_id=tile_id,
-        crs=crs,
-        chunks=chunks,
-        get_credentials=get_credentials,
-        s3_region=s3_region,
-        parallel_windows=parallel_windows,
-        store_attrs=store_attrs,
-        granules=None if granules is None else [granules],
-    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1758,132 +1532,6 @@ def _batch_message(whens: list[np.datetime64], what: str) -> str:
     return f"date {first}: {what}" if len(whens) == 1 else f"dates {first}..{last} ({len(whens)} dates): {what}"
 
 
-# jscpd:ignore-start: explicit keyword signature and Args, mirroring write_day_windows
-def write_days_windows(
-    store_path: str,
-    days: "list[tuple[xr.Dataset, list[tuple[int, int, int, int]]]]",
-    *,
-    roi: Any,  # noqa: ANN401 — duck-typed; see write_day_windows
-    manifest: IngestManifest | None,
-    baselines: dict[str, int],
-    tile_id: str,
-    crs: str,
-    chunks: dict[str, int],
-    get_credentials: "Callable[[], icechunk.S3StaticCredentials] | None" = None,
-    s3_region: str | None = None,
-    parallel_windows: bool = False,
-    store_attrs: dict[str, Any] | None = None,
-    granules: Sequence[str] | None = None,
-) -> None:
-    """Write one or more dates' live windows into a mosaic store, ONE commit for the batch.
-
-    ``parallel_windows`` submits every window of every date as a single dask compute
-    (:func:`_write_windows_overlapped`) instead of one blocking compute per window, so the
-    critical paths overlap across the fleet rather than summing — and with several dates, one
-    date's straggling reads backfill with another date's work. Both paths produce identical
-    stores (pinned by test), and when the overlapped machinery is unavailable the sequential
-    path runs regardless, so the flag can never fail a write that would otherwise succeed.
-
-    The batch is one commit BY CONSTRUCTION: each date's append resizes the time axis, so
-    per-date sessions forked from one snapshot would conflict on array metadata even though
-    their chunk data is disjoint. The atomicity unit is therefore the batch — a failure
-    commits none of its dates, the retry starts clean from the last committed state, and
-    ``get_existing_dates`` sees exactly the committed dates either way. Dates must arrive in
-    strictly increasing order, because their append order IS the time axis's order.
-
-    The cropped counterpart of :func:`write_dataset`: same bookkeeping contract, write volume
-    proportional to live area instead of extent. Each ``day_ds`` is that date's full-extent
-    LAZY dataset (``time`` size 1), and each chunk-disjoint ``(y0, y1, x0, x1)`` window from
-    ``ingest.live_windows`` is written as a ``to_icechunk`` region on one shared session, so
-    pixels flow from the Dask workers that computed them and are never materialised on the
-    caller (dense-zone arithmetic in the design note).
-
-    A missing store is seeded all-fill with an EMPTY time axis via
-    :func:`~.empty_store.create_empty_store` (schema-only, so its cost is independent of
-    extent, with the same attr set :func:`write_dataset` creates); every date, the first
-    included, then appends its time slot atomically WITH its windows and merges attrs exactly
-    as the append path does (baselines union, doy concat, ``last_appended`` bump). The
-    manifest is validated BEFORE anything is written — the per-append structural gate must
-    not be lost to batching.
-
-    ``store_attrs`` merge into the root attrs in the dates' own commit, for a record that must
-    exist whenever any date does, such as the radar burst census.
-
-    ``granules`` is the provenance granule list, one JSON string per date in ``days``, written
-    into the store's ``granules`` array at the date's own slot in the same commit, so a committed
-    slot always has its list and an uncommitted one has neither. A store seeded with it has the
-    array; whether a resume may write to that store either way is the manifest's
-    ``provenance_version`` term, validated before anything is written.
-    """
-    # jscpd:ignore-end
-    if not days:
-        return  # nothing to write; a commit recording nothing would be noise
-    if granules is not None and len(granules) != len(days):
-        raise ValueError(f"one granule list per date: {len(granules)} for {len(days)} date(s)")
-
-    target = MosaicTarget(
-        path=store_path,
-        roi=roi,
-        manifest=manifest,
-        tile_id=tile_id,
-        crs=crs,
-        chunks=chunks,
-        get_credentials=get_credentials,
-        s3_region=s3_region,
-    )
-    whens: list[np.datetime64] = []
-    for day_ds, windows in days:
-        if day_ds.sizes["time"] != 1:
-            raise ValueError(f"write_days_windows writes one date per entry; got time size {day_ds.sizes['time']}")
-        _check_aligned(windows, target)
-        whens.append(np.asarray(day_ds.time.values, dtype="datetime64[ns]")[0])
-    _check_increasing(whens)
-
-    donor = days[0][0]  # every date shares the store's schema
-    _seed_if_missing(target, {str(v): donor[v].dtype for v in donor.data_vars}, granule_list=granules is not None)
-
-    with batched_region_writes(
-        store_path,
-        message=_batch_message(whens, f"{sum(len(w) for _, w in days)} live window(s)"),
-        get_credentials=get_credentials,
-        s3_region=s3_region,
-    ) as batch:
-        slots = _append_slots(batch, target, _SlotRecord(whens, baselines, granules, store_attrs))
-        writes: list[tuple[xr.Dataset, list[tuple[int, int, int, int]], int, list[str]]] = [
-            (one_ds, one_windows, t, [c for c in ("time", "northing", "easting") if c in one_ds.coords])
-            for (one_ds, one_windows), t in zip(days, slots, strict=True)
-        ]
-        if parallel_windows and _write_windows_overlapped(batch.session, writes):
-            return  # normal context exit: the batched commit below still runs
-        for one_ds, one_windows, t, drop in writes:
-            for i, window in enumerate(one_windows, 1):
-                window_started = time.monotonic()
-                to_icechunk(
-                    _window_slice(one_ds, window, drop),
-                    batch.session,
-                    mode="r+",
-                    region=_window_region(window, t),
-                    # ON for memory, not graph size. Dropping it shrinks the graph a little
-                    # and ran ~4% faster, but each write task then carries a whole load block
-                    # instead of one store chunk, which pushed workers over their spill
-                    # threshold: peak spill 3.19 GiB across ~30% of scheduler samples, against
-                    # zero with it on. Spill scales badly here, so the ~4% is not worth it.
-                    align_chunks=True,
-                    split_every=8,
-                )
-                # Each window is a blocking compute, so these lines ARE the write pipeline's
-                # decomposition: their sum against the date's write phase says whether
-                # windows serialise, and their spread says what overlap can buy.
-                logger.info(
-                    "Window %d/%d rows=%d..%d: %.1fs",
-                    i,
-                    len(one_windows),
-                    window[0],
-                    window[1],
-                    time.monotonic() - window_started,
-                )
-
-
 class BlockRunner(Protocol):
     """Runs a module-level function over payloads in worker processes; ``ingest.block_pool.BlockPool`` is one."""
 
@@ -1957,9 +1605,14 @@ def write_days_blocks(
     dates, and the retry starts from the last committed state. Dates must strictly increase: their
     append order IS the time axis's order.
 
-    A missing store is seeded, and the slots, attributes and granule lists recorded, exactly as
-    :func:`write_days_windows` does it. ``store_attrs`` merge into the root attributes in the same
-    commit.
+    A missing store is seeded all-fill with an EMPTY time axis, schema only, so its cost is independent
+    of extent. Every batch, the first included, then appends its time slots WITH its pixels and merges
+    the attributes exactly as :func:`write_dataset`'s append does (baselines union, doy concat,
+    ``last_appended`` bump). The manifest is validated BEFORE anything is written. ``store_attrs`` merge
+    into the root attributes in the same commit, for a record that must exist whenever any date does,
+    such as the radar burst census. So does each date's granule list, into its own slot of the
+    ``granules`` array: a committed slot always has its list. A store seeded with lists has the array,
+    and whether a resume may write to that store either way is the manifest's ``provenance_version``.
     """
     if not days:
         return  # a commit recording nothing would be noise
@@ -1980,8 +1633,10 @@ def write_days_blocks(
         get_credentials=target.get_credentials,
         s3_region=target.s3_region,
     ) as batch:
-        _check_dtypes(days, batch.group)
+        # First, because it validates the manifest: a store built under other settings is refused as that,
+        # not as a missing or mistyped variable.
         slots = _append_slots(batch, target, _SlotRecord(whens, baselines, listed or None, store_attrs))
+        _check_dtypes(days, batch.group)
         jobs = [(t, block) for t, day in zip(slots, days, strict=True) for block in day.blocks]
         jobs.sort(key=lambda job: -job[1].cost)
         # Forked once, after the slots exist, and pickled once: every block's changes are to chunks no

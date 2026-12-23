@@ -1,8 +1,10 @@
-"""A day written block by block leaves exactly the store the dask write does.
+"""A day written block by block leaves exactly the store a dask write of the lazy load does.
 
-Both arms start from the same STAC items over real GeoTIFFs. One loads them lazily, masks them as the
-drivers do and writes the windows as one dask graph; the other plans each day and writes its blocks
-from a pool. They must leave the same chunk keys, chunk bytes, attributes and granule lists.
+Both arms start from the same STAC items over real GeoTIFFs. The reference is built here, from odc's
+lazy load and icechunk's own dask writer: it loads each date, masks it, and writes its windows as region
+writes in one session, keeping its own account of what the store's attributes must say. The other plans
+each day and writes its blocks from a pool. They must leave the same chunk keys, chunk bytes, attributes
+and granule lists.
 """
 
 from __future__ import annotations
@@ -12,21 +14,24 @@ import json
 
 import numpy as np
 import pytest
+import xarray as xr
+from icechunk.xarray import to_icechunk
 
-from tessera_embeddings.config.ingest import INGEST_INNER_CHUNKS, PROVENANCE_VERSION, SOURCE_INDEX_VAR
+from tessera_embeddings.config.ingest import GRANULES_ARRAY, INGEST_INNER_CHUNKS, PROVENANCE_VERSION, SOURCE_INDEX_VAR
 from tessera_embeddings.ingest.block_load import SCL, Block, BlockSpec, plan_day, read_block, scl_valid
 from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.roi import ROIMetadata
 from tessera_embeddings.ingest.stac import load_stac_items
 from tessera_embeddings.ingest.transforms import amplitude_to_db
+from tessera_embeddings.storage.empty_store import create_empty_store
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import (
     BlockWrite,
     DayBlocks,
     MosaicTarget,
+    batched_region_writes,
     open_store_as_zarr_group,
     write_days_blocks,
-    write_days_windows,
 )
 from tests.unit.in_process_pool import InProcessPool
 from tests.unit.source_rasters import CHUNK, GRID, S1, S2
@@ -61,28 +66,42 @@ def _granules(date: str, provenance: bool) -> str | None:
     return json.dumps([{"granule_id": date}]) if provenance else None
 
 
+def _masked_lazily(items: list, date: str, load: dict, mask: np.ndarray) -> xr.Dataset:
+    ds = load_stac_items(items, **load, chunks=CHUNKS, geobox=GRID)
+    keep = scl_valid(ds[SCL].isel(time=0).values) & mask if SCL in ds else mask
+    for var in ds.data_vars:
+        ds[var] = ds[var].where(mask if var in (SCL, SOURCE_INDEX_VAR) else keep, other=0)
+    ds["time"] = [np.datetime64(date, "ns")]
+    return ds
+
+
 def _write_lazily(target: MosaicTarget, days: dict[str, list], load: dict, mask: np.ndarray) -> None:
-    writes = []
-    for date, items in days.items():
-        ds = load_stac_items(items, **load, chunks=CHUNKS, geobox=GRID)
-        keep = scl_valid(ds[SCL].isel(time=0).values) & mask if SCL in ds else mask
-        for var in ds.data_vars:
-            ds[var] = ds[var].where(mask if var in (SCL, SOURCE_INDEX_VAR) else keep, other=0)
-        ds["time"] = [np.datetime64(date, "ns")]
-        writes.append((ds, WINDOWS))
-    write_days_windows(
+    lazy = {date: _masked_lazily(items, date, load, mask) for date, items in days.items()}
+    donor = next(iter(lazy.values()))
+    create_empty_store(
         target.path,
-        writes,
         roi=target.roi,
-        manifest=target.manifest,
-        baselines=dict.fromkeys(days, 510),
+        times=np.array([], dtype="datetime64[ns]"),
+        var_dtypes={str(v): donor[v].dtype for v in donor.data_vars},
         tile_id=target.tile_id,
         crs=target.crs,
         chunks=target.chunks,
-        parallel_windows=True,
-        store_attrs={"census": 1},
-        granules=[g for date in days if (g := _granules(date, load["source_index"]))] or None,
+        manifest=target.manifest,
+        granule_list=load["source_index"],
     )
+    with batched_region_writes(target.path, message="reference") as batch:
+        slots = {date: batch.append_time_slot(np.datetime64(date, "ns")) for date in days}
+        for date, t in slots.items():
+            if load["source_index"]:
+                batch.group[GRANULES_ARRAY][t] = _granules(date, True)
+        doy = [datetime.date.fromisoformat(date).timetuple().tm_yday for date in days]
+        batch.group.attrs.update(baselines_applied=dict.fromkeys(days, 510), doy=doy, last_appended="now", census=1)
+        for date, t in slots.items():
+            for y0, y1, x0, x1 in WINDOWS:
+                window = lazy[date].isel(northing=slice(y0, y1), easting=slice(x0, x1))
+                region = {"time": slice(t, t + 1), "northing": slice(y0, y1), "easting": slice(x0, x1)}
+                bare = window.drop_vars([c for c in ("time", "northing", "easting") if c in window.coords])
+                to_icechunk(bare, batch.session, mode="r+", region=region, align_chunks=True)
 
 
 def _read(source: tuple[Block, np.ndarray]):
@@ -123,7 +142,7 @@ def _assert_same_store(blocks: str, lazy: str) -> None:
 
 @pytest.mark.parametrize("provenance", [False, True], ids=["plain", "provenance"])
 @pytest.mark.parametrize("sensor", ["optical", "radar"])
-def test_blocks_leave_the_store_the_dask_write_leaves(tmp_path, request, disc, sensor, provenance) -> None:
+def test_blocks_leave_the_store_a_dask_write_leaves(tmp_path, request, disc, sensor, provenance) -> None:
     days = _two_days(request.getfixturevalue(f"{sensor}_day"))
     radar = sensor == "radar"
     load = {**(S1 if radar else S2), "source_index": provenance}

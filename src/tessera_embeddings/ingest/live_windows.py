@@ -49,35 +49,22 @@ logger = logging.getLogger(__name__)
 #: matches, while a key of different rank (``c/1/2/3``) deliberately does not.
 _CHUNK_KEY_RE = re.compile(r"(?:^|/)c/(\d+)/(\d+)$")
 
-#: Cap on the graph a single region write may build, in TASKS — the unit that saturates, because
-#: the scheduler dispatches tasks on a single-threaded event loop. Not chunk area: the tasks a
-#: chunk costs depend on band count and block geometry, so a chunk-denominated cap would change
-#: meaning whenever either moves. See :func:`merge_bands`.
+#: Cap on one window's size, in units of :data:`DEFAULT_TASKS_PER_CHUNK` a chunk. It splits a tall band of
+#: land; the windows are written block by block, so how a band is split changes no block. See
+#: :func:`merge_bands`.
 MAX_TASKS_PER_WINDOW = 24_000
 
-#: Graph tasks one window chunk is assumed to cost, for turning the task cap into a
-#: chunk area. Deliberately conservative — the cap should bind slightly early rather
-#: than late — and overridable by callers that have measured their own geometry.
+#: What one chunk counts for against that cap.
 DEFAULT_TASKS_PER_CHUNK = 200
 
-#: What one window write costs when each window is its own SEQUENTIAL blocking region
-#: write, expressed as the chunk area that costs the same. Extra computed area is
-#: parallel and cheap; a serial window boundary is not. Calibration in
-#: ``context_docs/ingest/campaign-ingest-measurements.md``. Still the right value for the
-#: sequential write path — S1 is on it (``overlap_window_writes`` defaults False there).
-WINDOW_COST_IN_CHUNKS = 200
-
-#: The same exchange rate once a date's windows share ONE dask graph (``overlap_window_writes``),
-#: which makes a window boundary cheap rather than a serial stall: a window then costs a
-#: client-side subgraph, one leaf in the merge reduction and one changeset — order 15 chunks
-#: against the 200 a serial write costs.
+#: What one more window is worth, as the chunk area it has to save. A date's windows are written
+#: together, block by block, so a boundary costs little; area that holds no land costs every date the
+#: reads and masking of its blocks.
 #:
-#: Lower is not free: paying less per window makes the DP merge less, so it stops dragging ocean
-#: into ragged-edge merges but issues more windows. Measured over all 112 zone masks, 200 -> 20
-#: cuts covered area 6.0% for 14.4% more windows, and total submitted tasks FALL 6% because area
-#: dominates. The knee is 10-20: 200->50 buys 74 chunks per added window, 50->20 buys 28, 20->10
-#: buys 13.5. Per-zone spread in ``yield-embeddings/context_docs/measurements/`` (2026-07-27).
-WINDOW_COST_IN_CHUNKS_OVERLAPPED = 20
+#: Measured over all 112 zone masks, 20 covers 6.0% less area than 200, for 14.4% more windows. The knee
+#: is 10-20: 50->20 saves 28 chunks per added window and 20->10 saves 13.5. Per-zone spread in
+#: ``yield-embeddings/context_docs/measurements/`` (2026-07-27).
+WINDOW_COST_IN_CHUNKS = 20
 
 
 @dataclass(frozen=True)
@@ -97,7 +84,7 @@ class LiveWindow:
 def _open_mask(mask_path: str, storage_options: StorageOptions = None) -> zarr.Array:
     """Open + validate the ROI mask array (the shape both mask writers produce).
 
-    ``storage_options`` mirrors :func:`ingest.roi.read_roi_mask` in both senses: a deployment
+    ``storage_options`` mirrors :class:`ingest.roi.RoiMask` in both senses: a deployment
     whose mask needs non-default fsspec/S3 settings must pass them here too, or window derivation
     fails where the ingest's own mask read succeeds; and a callable is resolved at the read, so a
     credential cannot be older than this call.
@@ -192,8 +179,7 @@ def live_chunk_grid(
     Reads one chunk-sized block at a time (~16 MB at the 4096 default), reducing each straight
     into its ``live`` cell — never a whole row band (hundreds of MB on a wide zone, unbounded on
     an arbitrary single ROI) and never the whole mask (tens of GB decompressed). Zarr fetches
-    per chunk either way, so this bounds memory without extra I/O. Plain zarr, no dask: a
-    metadata-scale scan must not cost a task graph.
+    per chunk either way, so this bounds memory without extra I/O.
     """
     z = _open_mask(mask_path, storage_options)
     height, width = z.shape
@@ -256,22 +242,17 @@ def merge_bands(
 ) -> list[LiveWindow]:
     """Group vertically-adjacent row bands to minimise total ingest cost.
 
-    One window per chunk-row computes the least *area*, but a date costs about
-    ``n_windows x F + chunk_area x V`` and the two terms differ wildly in scale: area is computed
-    in parallel across the fleet while a window boundary is a serial stall it all waits through.
-    ``window_cost_in_chunks`` is that exchange rate — the chunk area worth one saved write — and
-    it is large, so a strategy minimising area alone leaves most of the win unclaimed.
+    One window per chunk-row computes the least *area*, and every window costs something of its own.
+    ``window_cost_in_chunks`` is the exchange rate between the two: the chunk area worth one saved window.
 
     This minimises ``n_windows x window_cost_in_chunks + total_area`` EXACTLY, by dynamic
     programming over groupings of CONSECUTIVE bands: O(n^2) in a zone's live chunk-rows, a few
     hundred at most. A heuristic bound on wasted area cannot express "extra area is nearly free",
     so it under-merges precisely on the sparse ROIs where the absolute waste is trivial.
 
-    ``max_tasks_per_window`` bounds one window's GRAPH, converted to a chunk area through
-    ``tasks_per_chunk``. Tasks are the right unit: the scheduler dispatches them on a
-    single-threaded event loop, and past its throughput extra area stops being cheap — which is
-    how an unbounded objective over-merges into a saturated scheduler and gets slower. A single
-    row band over the cap is still emitted; being one chunk-row, it cannot be split.
+    ``max_tasks_per_window`` bounds one window's size, converted to a chunk area through
+    ``tasks_per_chunk``. A single row band over the cap is still emitted; being one chunk-row, it cannot
+    be split.
 
     Grouping only unions adjacent chunk-row ranges, so windows stay chunk-aligned and mutually
     chunk-disjoint — the property that lets one session write a whole date and commit once.
@@ -450,8 +431,7 @@ def windows_for_date(
 
     ``window_cost_in_chunks`` must be the value the RUN's windows were built with
     (:func:`live_windows_for_mask`): the re-merge below is the same exchange-rate decision made
-    again on a smaller grid, and the sequential default would buy dead area to save window
-    boundaries the overlapped write path has already made cheap.
+    again on a smaller grid.
     """
     if not windows:
         return windows
@@ -489,16 +469,11 @@ def live_windows_for_mask(
     multiple of ``chunk_px``; ``None`` means the mask's grid. The mask itself stays at
     ``chunk_px``, so the fast key-listing path is unaffected.
 
-    ``window_cost_in_chunks`` is what one window is assumed to cost, in chunk area, and the
-    caller owns it because it depends on how that caller WRITES: pass
-    :data:`WINDOW_COST_IN_CHUNKS_OVERLAPPED` when a date's windows share one dask graph, and
-    leave the default when each window is its own blocking write. Backwards is a regression, not
-    a mis-tuning — a sequential writer on the overlapped rate pays extra serial boundaries for
-    area it does not care about.
+    ``window_cost_in_chunks`` is what one window is assumed to cost, in chunk area.
 
     ``prefer_keys=False`` forces the read path and ``merge=False`` the unmerged row bands, which
     is how each is held against the other in tests. ``storage_options`` mirrors
-    :func:`ingest.roi.read_roi_mask`, so a deployment whose mask needs non-default fsspec/S3
+    :class:`ingest.roi.RoiMask`, so a deployment whose mask needs non-default fsspec/S3
     settings derives windows where its ingest already reads the mask.
     """
     window_px = window_px or chunk_px
@@ -521,15 +496,14 @@ def live_windows_for_mask(
 
 
 def run_live_windows(
-    mask_path: str, *, overlapped: bool, storage_options: StorageOptions = None
+    mask_path: str, *, storage_options: StorageOptions = None
 ) -> tuple[int, list[LiveWindow], list[tuple[int, int, int, int]]]:
     """A run's live windows at the ingest chunk size: ``(window_cost, windows, as_tuples)``.
 
-    The merge cost depends on how the run writes (see :data:`WINDOW_COST_IN_CHUNKS_OVERLAPPED`)
-    and is returned so per-date narrowing re-merges on the same terms; the tuples are the
-    ``(y0, y1, x0, x1)`` form the writers take.
+    The merge cost (:data:`WINDOW_COST_IN_CHUNKS`) is returned so per-date narrowing re-merges on the
+    same terms; the tuples are the ``(y0, y1, x0, x1)`` form the block planner takes.
     """
-    window_cost = WINDOW_COST_IN_CHUNKS_OVERLAPPED if overlapped else WINDOW_COST_IN_CHUNKS
+    window_cost = WINDOW_COST_IN_CHUNKS
     windows = live_windows_for_mask(
         mask_path, window_px=INGEST_CHUNK_SIZE, window_cost_in_chunks=window_cost, storage_options=storage_options
     )
