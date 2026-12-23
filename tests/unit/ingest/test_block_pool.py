@@ -6,6 +6,7 @@ import itertools
 import logging
 import multiprocessing
 import os
+import re
 import signal
 import threading
 import time
@@ -18,6 +19,7 @@ from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool, PoolLost
 from tessera_embeddings.ingest.duplicates import is_provider_refusal, is_unreadable_source
 from tessera_embeddings.ingest.loader_failures import clear_local_refusals, collect_aborted_hrefs, refusal_wait_out
 from tessera_embeddings.ingest.roi_processing import read_failure_context
+from tessera_embeddings.profiling.ingest.ingest_log_queries import QUERIES
 
 #: The verbatim refusal of a radar read in production.
 ASF_DENIED = (
@@ -75,6 +77,11 @@ def _refused(n: int) -> int:
 
 
 _held: list[int] = []
+
+
+def _nap(seconds: float) -> float:
+    time.sleep(seconds)
+    return seconds
 
 
 def _hold(value: int) -> None:
@@ -211,6 +218,23 @@ def test_a_loan_that_cannot_be_had_fails_the_run(pool) -> None:
     with pool.lending(refused, _hold), pytest.raises(ConnectionError, match="token service"):
         list(pool.run(_square, range(3)))
     assert list(pool.run(_square, [3])) == [9]
+
+
+def test_the_health_line_says_how_busy_the_pool_is_and_the_log_query_reads_it(caplog, monkeypatch) -> None:
+    """The query's pattern and the line are written apart, so the line is run through it."""
+    monkeypatch.setattr("tessera_embeddings.ingest.block_pool._HEALTH_INTERVAL_S", 0.2)
+    with caplog.at_level(logging.INFO, logger="tessera_embeddings.ingest.block_pool"), BlockPool(2) as pool:
+        assert len(list(pool.run(_nap, [0.3] * 8))) == 8
+        time.sleep(0.5)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Block pool: busy=")]
+    pattern = QUERIES["pool_health"][1].split("parse @message /", 1)[1].split("/ | stats", 1)[0]
+    seen = [re.search(pattern.replace("\\/", "/").replace("(?<", "(?P<"), line) for line in lines]
+    assert seen and all(seen), lines
+    assert {(m["busy"], m["processes"]) for m in seen} >= {("2", "2"), ("0", "2")}, lines
+    assert any(int(m["queued"]) > 0 for m in seen) and any(float(m["blocks_s"]) > 0 for m in seen), lines
+    assert all(float(m["mem_gib"]) > 0 for m in seen)
+    time.sleep(0.5)
+    assert len([r for r in caplog.records if "busy=" in r.getMessage()]) == len(lines), "it outlived the pool"
 
 
 def test_workers_exit_when_the_process_that_started_them_is_killed(tmp_path) -> None:

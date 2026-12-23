@@ -81,6 +81,7 @@ dependencies = [
     # dependencies beyond its own runtime.
     "polars>=2.0.0",
     "cloudpickle",
+    "psutil",  # the ingest pool's health line: memory and network
     "tqdm",
     "pyyaml",
     "python-dotenv",
