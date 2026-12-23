@@ -277,7 +277,7 @@ class TestArmingThePatienceOnEvidenceTheChainDoesNotCarry:
         """The refusal is stated on every attempt it refuses, which is when GDAL logs it."""
         calls, slept = _exhausted(
             self._decode_failure(),
-            wait_out=refusal_wait_out(None),
+            wait_out=refusal_wait_out(),
             new_failure=self._decode_failure,
             while_attempting=lambda: logging.getLogger("rasterio._env").warning(self.REFUSAL),
         )
@@ -305,7 +305,7 @@ class TestArmingThePatienceOnEvidenceTheChainDoesNotCarry:
 
         calls, slept = _exhausted(
             self._decode_failure(),
-            wait_out=refusal_wait_out(None),
+            wait_out=refusal_wait_out(),
             new_failure=self._decode_failure,
             while_attempting=_state_it_once,
         )
@@ -325,7 +325,7 @@ class TestArmingThePatienceOnEvidenceTheChainDoesNotCarry:
         assert (
             _exhausted(
                 self._decode_failure(),
-                wait_out=refusal_wait_out(None),
+                wait_out=refusal_wait_out(),
                 new_failure=self._decode_failure,
             )[0]
             == STORE_WRITE_ATTEMPTS
@@ -336,7 +336,7 @@ class TestArmingThePatienceOnEvidenceTheChainDoesNotCarry:
         assert (
             _exhausted(
                 self._decode_failure(),
-                wait_out=refusal_wait_out(None),
+                wait_out=refusal_wait_out(),
                 new_failure=self._decode_failure,
             )[0]
             == STORE_WRITE_ATTEMPTS

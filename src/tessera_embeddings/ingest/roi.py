@@ -2,9 +2,9 @@
 
 Reading
 -------
-``read_roi_metadata`` and ``read_roi_mask`` load an existing Zarr ROI store (local or S3) and
-extract the spatial metadata STAC queries and odc.stac.load need: WGS84 bounding box, native CRS,
-grid dimensions.
+``read_roi_metadata`` reads from an existing Zarr ROI store (local or S3) the spatial metadata
+STAC queries and block planning need: WGS84 bounding box, native CRS, grid dimensions.
+:class:`RoiMask` reads its pixels, a window at a time.
 
 Generation
 ----------
@@ -17,19 +17,16 @@ index on S3 as a shortcut for tile-aligned ROIs.
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 from dataclasses import dataclass
 from typing import cast
 
-import dask.array as da
 import fsspec
 import fsspec.utils
 import numpy as np
 import zarr
 from affine import Affine
-from dask.array.core import normalize_chunks
 from odc.geo.geobox import GeoBox
 from pyproj import Transformer
 from rasterio.crs import CRS
@@ -131,7 +128,9 @@ class RoiMask:
     """The ROI's mask, read one window at a time by whichever process needs the pixels.
 
     The store is opened for every read, so a ``storage_options`` provider resolves when the read
-    happens and no credential outlives the one it was asked for.
+    happens and no credential outlives the one it was asked for. Prefer a provider for S3: ``None``
+    lets fsspec take credentials from the environment, which in a radar worker holds the SOURCE's
+    short-lived token rather than our own role.
     """
 
     path: str
@@ -141,44 +140,6 @@ class RoiMask:
         """The mask over ``(y0, y1, x0, x1)``; True inside the ROI."""
         y0, y1, x0, x1 = window
         return np.asarray(_open_roi_mask(self.path, self.storage_options)[y0:y1, x0:x1])
-
-
-def _read_roi_mask_block(roi_path: str, storage_options: StorageOptions, block_info: dict) -> np.ndarray:
-    """One block of :func:`read_roi_mask`, read from a store opened for this block alone."""
-    (y0, y1), (x0, x1) = block_info[None]["array-location"]
-    return RoiMask(roi_path, storage_options).read((y0, y1, x0, x1))
-
-
-def read_roi_mask(
-    roi_path: str,
-    chunks: dict[str, int],
-    storage_options: StorageOptions = None,
-) -> da.Array:
-    """Read ROI mask from a Zarr store as a chunked dask array.
-
-    Args:
-        roi_path: Path to the Zarr ROI store (local or s3:// or any fsspec URI).
-        chunks: Dict with ``"northing"`` and ``"easting"`` chunk sizes.
-        storage_options: fsspec storage options, or a callable returning them. Prefer the
-            callable for S3: it is re-invoked per block read, so the credential cannot be older
-            than that read. ``None`` lets fsspec infer credentials from the environment — which
-            on the radar path holds the SOURCE's short-lived token rather than our own role, so
-            ``None`` is only safe locally.
-
-    Returns:
-        Chunked dask boolean array aligned to the target grid (True = inside ROI).
-    """
-    # Each block opens the store itself, so the provider resolves when the read HAPPENS.
-    # Handing a store to ``da.from_zarr`` bakes ONE resolution into the graph, and the
-    # write that computes it can outlive that credential.
-    z = _open_roi_mask(roi_path, storage_options)
-    return da.map_blocks(
-        # A module-level function, so every task pickles it by reference, not by value.
-        functools.partial(_read_roi_mask_block, roi_path, storage_options),
-        dtype=z.dtype,
-        chunks=normalize_chunks((chunks["northing"], chunks["easting"]), shape=z.shape, dtype=z.dtype),
-        meta=np.empty((0, 0), dtype=z.dtype),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +384,7 @@ def rasterize_roi_zarr(
         output_path: Path to output Zarr store (local directory or ``s3://`` URI).
         resolution: Output pixel size in meters.
         chunk_size: Spatial chunk size in pixels. Defaults to ``INGEST_CHUNK_SIZE``, matching the
-            ingestion pipeline's ``load_chunks`` so the ROI mask read during ingest is a clean
-            merge rather than a cross-chunk shuffle.
+            ingestion pipeline's blocks, so each one's mask is one chunk.
         force_crs: Optional EPSG string (e.g. ``"EPSG:32633"``) overriding automatic UTM zone
             selection.
         input_path: Path to input GeoJSON file (local or ``s3://``).
@@ -466,8 +426,8 @@ def rasterize_roi_zarr(
     # chunk's extent contribute pixels; rasterio does the spatial filtering internally.
     geom_pairs = [(mapping(g), 1) for g in reprojected]
 
-    # Spatial chunking matches the ingestion pipeline so downstream da.from_zarr reads are
-    # zero-copy.
+    # Spatial chunking matches the ingestion pipeline so a block's mask read is one
+    # whole chunk.
     z = zarr.open(
         output_path,
         mode="w",

@@ -136,7 +136,7 @@ QUERIES: dict[str, tuple[str, str]] = {
     ),
     "lost_pools": (
         "Every time a leg's worker pool was lost, and why: a worker process died (often out of memory), "
-        "or none finished a block in time. The first is retried on a new pool and the second fails the leg.",
+        "or none finished a block in time. The first loss of either kind starts a new pool; a second fails the leg.",
         r"fields @timestamp, @logStream, @message"
         r" | filter @message like /Block pool lost/"
         r" | sort @timestamp desc"

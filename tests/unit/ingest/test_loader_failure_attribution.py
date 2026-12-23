@@ -15,9 +15,7 @@ Both properties are stated against a date shaped like a real wide-ROI one: many 
 tiles, one of them broken.
 
 The reason is held in the exception's CAUSE, and the tests for it run the exception through
-Dask's own error path rather than a stand-in, because the loss happens inside that path. A
-hand-made substitute is what let the loss ship: it looked like the flattened exception the
-orchestrator receives without being produced the way the real one is.
+the block pool's own error path rather than a stand-in, because that is where it would be lost.
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ import copyreg
 import ctypes
 import inspect
 import logging
+import pickle
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -34,11 +33,11 @@ from datetime import UTC, datetime
 import pytest
 import rasterio
 import rasterio._base
-from distributed.core import clean_exception, error_message
 from rasterio._err import CPLE_AppDefinedError, CPLE_BaseError
 from rasterio.errors import RasterioIOError, WarpOperationError
 
 from tessera_embeddings.ingest import loader_failures
+from tessera_embeddings.ingest.block_pool import _capture_failure, _rebuild
 from tessera_embeddings.ingest.duplicates import (
     ReadFailure,
     alternates_for,
@@ -50,8 +49,7 @@ from tessera_embeddings.ingest.duplicates import (
     step_down_copies,
 )
 from tessera_embeddings.ingest.loader_failures import (
-    AbortedReadCapture,
-    ReadRescuesNotInstalledError,
+    absorb_evidence,
     carry_logged_refusal,
     clear_local_refusals,
     collect_aborted_hrefs,
@@ -61,7 +59,6 @@ from tessera_embeddings.ingest.loader_failures import (
     implicated_items,
     implicated_tile_dates,
     install_capture,
-    install_capture_everywhere,
     keep_causes_picklable,
     label_objects,
     read_local_refusals,
@@ -180,7 +177,7 @@ class TestCapturingWhatTheLoaderReports:
         install_capture()
         drain_local()
         logging.getLogger("odc.loader._rio").error(ABORT_MESSAGE)
-        assert len(collect_aborted_hrefs(None)) == 1
+        assert len(collect_aborted_hrefs()) == 1
 
 
 #: How GDAL worded a refusal in its own log during the 2026-08-24 ASF outage, copied verbatim
@@ -338,71 +335,14 @@ class TestCapturingWhatGdalLogsButDoesNotRaise:
     def test_collection_without_a_cluster_returns_the_local_record(self) -> None:
         """A serial run has no client, and its verdicts must be reached the same way."""
         _gdal_logs(LOGGED_REFUSAL)
-        assert collect_logged_refusals(None) == [LOGGED_REFUSAL]
+        assert collect_logged_refusals() == [LOGGED_REFUSAL]
 
-    def test_a_slow_collection_does_not_age_out_the_evidence_it_is_fetching(self) -> None:
-        """The cutoff is taken AFTER the round trip, because the workers' ages include it.
-
-        A worker reports how old its lines are at the moment it answers. Compared against a
-        duration the caller measured before issuing the call, a line logged during a short read
-        looks older than the read itself as soon as scheduling and RPC latency exceed it — and
-        discarding it leaves the codec exception classified as unreadable data, which costs the
-        date. Here the trip takes far longer than the read did.
-        """
+    def test_a_line_keeps_its_age_when_a_failed_block_brings_it_back(self) -> None:
+        """Ages and not timestamps: the worker's clock means nothing in the process that judges."""
         read_began = time.monotonic()
-        logged = time.monotonic()  # the worker logs its refusal during the read
-
-        class _SlowCluster:
-            """A cluster whose round trip dwarfs the read being judged."""
-
-            @staticmethod
-            def run(fn, on_error=None):
-                time.sleep(0.02)
-                return {"worker-0": [(time.monotonic() - logged, LOGGED_REFUSAL)]}
-
-        assert collect_logged_refusals(_SlowCluster(), since=read_began) == [LOGGED_REFUSAL]
-
-    def test_a_worker_that_did_not_answer_is_named(self, caplog) -> None:
-        """A short answer must say it is short, or a lost refusal reads as bad bytes.
-
-        The buffer lives on the worker that read, so a worker dying or being retired between the
-        failure and this collection takes its evidence with it. Nothing can be done about that
-        here — raising while handling a read failure would replace a recoverable error with an
-        unrecoverable one — but returning fewer lines in silence lets the date be given up with
-        nothing recording that the evidence was merely unreachable.
-
-        This is why the collection asks for ``on_error="return"`` and not ``"ignore"``: Dask's
-        ``"ignore"`` REMOVES the failed worker from the result dict, so a worker that died holding
-        the only line is indistinguishable from one that had nothing, and no count can exist.
-        """
-
-        class _HalfDeadCluster:
-            @staticmethod
-            def run(fn, on_error=None):
-                assert on_error == "return", f"a removed worker cannot be counted: on_error={on_error!r}"
-                # (age, message) pairs, as a worker reports them.
-                return {"worker-0": [(0.1, LOGGED_REFUSAL)], "worker-1": RuntimeError("gone")}
-
-        with caplog.at_level(logging.WARNING):
-            found = collect_logged_refusals(_HalfDeadCluster())
-
-        assert found == [LOGGED_REFUSAL], "what did answer is still used"
-        said = [r.getMessage() for r in caplog.records if "did not answer" in r.getMessage()]
-        assert len(said) == 1, f"the incomplete collection must be named exactly once: {said}"
-        assert "1 of 2" in said[0] and "1 did not answer" in said[0]
-
-    def test_a_complete_collection_says_nothing(self, caplog) -> None:
-        """The control. A warning that fires on every healthy collection is one nobody reads."""
-
-        class _HealthyCluster:
-            @staticmethod
-            def run(fn, on_error=None):
-                return {"worker-0": [], "worker-1": []}
-
-        with caplog.at_level(logging.WARNING):
-            collect_logged_refusals(_HealthyCluster())
-
-        assert not [r for r in caplog.records if "did not answer" in r.getMessage()]
+        absorb_evidence([], [(0.0, LOGGED_REFUSAL), (3000.0, "CPLE_AppDefined in HTTP response code: 429")])
+        assert collect_logged_refusals(since=read_began - 1) == [LOGGED_REFUSAL]
+        assert len(collect_logged_refusals()) == 2
 
     def test_a_line_older_than_the_read_is_still_refused(self) -> None:
         """The control: latency widens the window, it does not remove it.
@@ -413,7 +353,7 @@ class TestCapturingWhatGdalLogsButDoesNotRaise:
         _gdal_logs(LOGGED_REFUSAL)
         time.sleep(0.01)
         read_began = time.monotonic()
-        assert collect_logged_refusals(None, since=read_began) == []
+        assert collect_logged_refusals(since=read_began) == []
 
 
 def test_the_capture_hears_gdal_at_the_level_rasterio_really_uses() -> None:
@@ -565,7 +505,7 @@ class TestTheReasonGdalDidNotRaise:
         terms — the chain really does say a codec failed, and that really does mean give up.
         """
         failure = _decode_failure_over_a_refused_object()
-        carry_logged_refusal(failure, None)
+        carry_logged_refusal(failure)
         assert classify_read_failure(failure) is ReadFailure.UNREADABLE
         assert is_unreadable_source(failure) is True
 
@@ -575,7 +515,7 @@ class TestTheReasonGdalDidNotRaise:
         """
         _gdal_logs(LOGGED_REFUSAL)
         failure = _decode_failure_over_a_refused_object()
-        carry_logged_refusal(failure, None)
+        carry_logged_refusal(failure)
 
         assert classify_read_failure(failure) is ReadFailure.PROVIDER_REFUSED
         assert is_provider_refusal(failure) is True
@@ -595,9 +535,9 @@ class TestTheReasonGdalDidNotRaise:
         _gdal_logs(LOGGED_REFUSAL)
 
         first = _decode_failure_over_a_refused_object()
-        carry_logged_refusal(first, None)
+        carry_logged_refusal(first)
         second = _decode_failure_over_a_refused_object()
-        carry_logged_refusal(second, None)
+        carry_logged_refusal(second)
 
         assert is_provider_refusal(first) is True
         assert is_provider_refusal(second) is True, "the second read was left with no evidence"
@@ -610,7 +550,7 @@ class TestTheReasonGdalDidNotRaise:
         failure = _decode_failure_over_a_refused_object()
         for _ in range(3):
             _gdal_logs(LOGGED_REFUSAL)
-            carry_logged_refusal(failure, None)
+            carry_logged_refusal(failure)
         assert failure.__notes__ == [f"{loader_failures._REFUSAL_NOTE} {LOGGED_REFUSAL}"]
 
     def test_a_failure_that_is_not_the_source_readers_is_left_alone(self) -> None:
@@ -620,11 +560,11 @@ class TestTheReasonGdalDidNotRaise:
         """
         _gdal_logs(LOGGED_REFUSAL)
         conflict = RuntimeError("DuplicateDateError: 2021-04-12 is already on the time axis")
-        carry_logged_refusal(conflict, None)
+        carry_logged_refusal(conflict)
 
         assert getattr(conflict, "__notes__", ()) == ()
         assert is_provider_refusal(conflict) is False
-        assert collect_logged_refusals(None) == [LOGGED_REFUSAL], "the read's evidence was consumed"
+        assert collect_logged_refusals() == [LOGGED_REFUSAL], "the read's evidence was consumed"
 
     def test_attached_evidence_can_never_cost_a_date(self) -> None:
         """The direction this capture is allowed to move a verdict, asserted rather than argued.
@@ -637,7 +577,7 @@ class TestTheReasonGdalDidNotRaise:
         """
         _gdal_logs("CPLE_AppDefined in HTTP response code: 503")
         failure = _decode_failure_over_a_refused_object()
-        carry_logged_refusal(failure, None)
+        carry_logged_refusal(failure)
         assert is_unreadable_source(failure) is False
 
 
@@ -653,7 +593,7 @@ class TestArmingThePatience:
         runs in: the retry policy is constructed, the attempt reads, GDAL logs, the attempt
         fails. Each call considers the evidence of the attempt that just failed.
         """
-        armed = refusal_wait_out(None)
+        armed = refusal_wait_out()
         _gdal_logs(LOGGED_REFUSAL)
 
         assert armed(_decode_failure_over_a_refused_object()) is True
@@ -666,7 +606,7 @@ class TestArmingThePatience:
         """
         _gdal_logs(LOGGED_REFUSAL)
         time.sleep(0.01)
-        armed = refusal_wait_out(None)
+        armed = refusal_wait_out()
 
         assert armed(_decode_failure_over_a_refused_object()) is False
 
@@ -675,7 +615,7 @@ class TestArmingThePatience:
         codec failure recomputes to the same verdict, so every second spent on it is a fleet
         held idle to reach the answer it already had.
         """
-        assert refusal_wait_out(None)(_decode_failure_over_a_refused_object()) is False
+        assert refusal_wait_out()(_decode_failure_over_a_refused_object()) is False
 
 
 class TestMappingObjectsBackToCopies:
@@ -836,9 +776,9 @@ def _as_rasterio_ships() -> None:
 def gdal_errors_travel_as_shipped() -> Iterator[None]:
     """Start every test from rasterio as shipped, and put back whatever was installed.
 
-    The reducer is an attribute on a third-party class and tblib registers itself in
-    ``copyreg``, so both are process-global for the rest of the session. Any earlier test that
-    starts an ingest installs the reducer, and a test asserting the loss would then observe a
+    The reducer is an attribute on a third-party class, so it is
+    process-global for the rest of the session. Any earlier test that
+    installs it leaves it behind, and a test asserting the loss would then observe a
     rescue it never asked for — which is order-dependent, and which is what happened: the same
     three tests passed alone and failed after a radar leg test in the same worker.
 
@@ -846,7 +786,6 @@ def gdal_errors_travel_as_shipped() -> Iterator[None]:
     leaves the assertion at the mercy of what ran before it.
     """
     installed = CPLE_BaseError.__dict__.get("__reduce__")
-    dispatch = dict(copyreg.dispatch_table)
     _as_rasterio_ships()
     try:
         yield
@@ -855,8 +794,6 @@ def gdal_errors_travel_as_shipped() -> Iterator[None]:
             _as_rasterio_ships()
         else:
             CPLE_BaseError.__reduce__ = installed  # type: ignore[method-assign]
-        copyreg.dispatch_table.clear()
-        copyreg.dispatch_table.update(dispatch)
 
 
 def _codec_failure_reading_a_tile() -> RasterioIOError:
@@ -889,43 +826,26 @@ def _refusal_behind_the_warp_wrapper() -> WarpOperationError:
 
 
 def _across_the_worker_boundary(exc: BaseException) -> BaseException:
-    """What the orchestrating worker receives for ``exc`` raised on a reading worker.
-
-    Dask's own two halves, unmodified. ``error_message`` runs where the read failed and
-    pickles the exception, and — this is the half that matters — it unpickles its own output
-    first and substitutes a flattened exception when that fails. So the loss is decided on the
-    SENDING side, which is why a reducer installed only where the failure lands is too late.
-    """
-    message = error_message(exc)
-    payload = message["exception"]
-    _, arrived, _ = clean_exception(exception=getattr(payload, "data", payload))
-    assert arrived is not None
-    return arrived
+    """What the starting process gets for ``exc`` raised in a worker: the pool's own two halves."""
+    return _rebuild(pickle.loads(pickle.dumps(_capture_failure(exc))))
 
 
-@pytest.mark.usefixtures("gdal_errors_travel_as_shipped")
-class TestTheReasonDoesNotSurviveTheWorkerBoundary:
-    """What arrives without the reducer — the shape every read verdict was reached from."""
+def test_a_cause_that_cannot_be_pickled_still_decides_the_verdict(monkeypatch) -> None:
+    """Its stand-in keeps the type's name and the message, which is what the classifier reads."""
 
-    def test_the_cause_is_replaced_by_the_wrappers_repr(self) -> None:
-        """The exact production shape, produced rather than imitated.
+    def refuse(_exc: BaseException) -> None:
+        raise TypeError("cannot be pickled")
 
-        A plain ``Exception`` whose entire message is the outer exception's repr, and no chain
-        under it. tblib rebuilds an exception with a custom ``__init__`` by assigning to
-        ``args``, GDAL publishes ``args`` read-only, the assignment throws, and Dask falls back
-        to this. The GDAL class, its error number and the codec's message are all gone.
-        """
-        arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
-
-        assert type(arrived) is Exception
-        assert str(arrived) == repr(RasterioIOError(READ_FAILED))
-        assert arrived.__cause__ is None
-        assert CODEC_FAILURE not in str(arrived)
+    monkeypatch.setitem(copyreg.dispatch_table, CPLE_AppDefinedError, refuse)
+    arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
+    assert type(arrived.__cause__) is RuntimeError
+    assert str(arrived.__cause__) == f"CPLE_AppDefinedError: {CODEC_FAILURE}"
+    assert is_unreadable_source(arrived)
 
 
 @pytest.mark.usefixtures("gdal_errors_travel_as_shipped")
 class TestTheReasonSurvivesOnceTheReducerIsInstalled:
-    """The same failures, through the same Dask path, with the reducer on the sending side."""
+    """The same failures, through the same path, with the reducer on the sending side."""
 
     def test_the_whole_chain_arrives(self) -> None:
         keep_causes_picklable()
@@ -956,7 +876,7 @@ class TestTheReasonSurvivesOnceTheReducerIsInstalled:
         assert "503" in str(arrived.__cause__.__cause__)
 
     def test_installing_twice_changes_nothing(self) -> None:
-        """A worker's plugin setup runs again on reconnect."""
+        """One process may be readied more than once."""
         keep_causes_picklable()
         keep_causes_picklable()
         arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
@@ -979,7 +899,7 @@ class TestTheReasonSurvivesOnceTheReducerIsInstalled:
     def test_no_other_exception_in_the_read_stack_needs_an_entry(self) -> None:
         """Why the entry is one class and not a list to keep in step with rasterio.
 
-        tblib's assignment only fails where ``args`` is a read-only property, and every class
+        Rebuilding only fails where ``args`` is a read-only property, and every class
         in the loaded read stack with one is a ``CPLE_BaseError``. That is what makes the entry
         complete rather than merely current, so it is checked rather than asserted in prose.
         """
@@ -1005,72 +925,3 @@ def _all_subclasses(cls: type) -> list[type]:
         found[id(current)] = current
         todo += current.__subclasses__()
     return list(found.values())
-
-
-@pytest.mark.usefixtures("gdal_errors_travel_as_shipped")
-class TestBothRescuesReachTheWorker:
-    """The wiring. Each rescue needs code running on the reader BEFORE the read fails, and
-    the plugin is the only thing that reaches a worker that joined after the ingest started.
-    """
-
-    def test_the_plugin_installs_the_reducer_as_well_as_the_capture(self) -> None:
-        AbortedReadCapture().setup(worker=None)
-
-        arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
-        assert type(arrived.__cause__) is CPLE_AppDefinedError
-
-        drain_local()
-        logging.getLogger("odc.loader._rio").error(ABORT_MESSAGE)
-        assert len(drain_local()) == 1
-
-    def test_a_serial_run_with_no_cluster_still_gets_both(self) -> None:
-        """Reads happen in-process when there is no client, and must be as decidable there."""
-        install_capture_everywhere(None)
-        arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
-        assert type(arrived.__cause__) is CPLE_AppDefinedError
-
-    @pytest.mark.parametrize(
-        ("registers", "answers", "expected"),
-        [
-            pytest.param(
-                OSError("scheduler unreachable"), None, "cannot classify read failures", id="registration-refused"
-            ),
-            pytest.param(
-                None, {"tcp://a": True, "tcp://b": False}, "reported it missing", id="a-worker-says-it-is-missing"
-            ),
-            pytest.param(None, {"tcp://a": True, "tcp://b": True}, None, id="every-worker-confirms"),
-        ],
-    )
-    def test_a_fleet_that_cannot_classify_refuses_to_start(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        registers: Exception | None,
-        answers: dict[str, bool] | None,
-        expected: str | None,
-    ) -> None:
-        """USED TO BE TOLERATED, and that was right while these rescues only sharpened attribution.
-
-        The reducer now decides whether a read failure is decidable at all, and an undecidable
-        failure strands the whole zone-year on one bad object rather than costing a date. Verified
-        rather than assumed, because registration returning is not the worker having run setup.
-        """
-        # The attempts are what this asserts; their spacing is not, and paying it would put the
-        # backoff's wall clock on every run of the failing path.
-        monkeypatch.setattr(loader_failures, "_REGISTRATION_BACKOFF_S", 0.0)
-
-        class _Client:
-            def register_plugin(self, *_a: object, **_k: object) -> None:
-                if registers is not None:
-                    raise registers
-
-            def run(self, *_a: object, **_k: object) -> dict[str, bool]:
-                assert answers is not None, "must not be reached when registration itself failed"
-                return answers
-
-        if expected is None:
-            install_capture_everywhere(_Client())  # type: ignore[arg-type]
-            arrived = _across_the_worker_boundary(_codec_failure_reading_a_tile())
-            assert type(arrived.__cause__) is CPLE_AppDefinedError
-            return
-        with pytest.raises(ReadRescuesNotInstalledError, match=expected):
-            install_capture_everywhere(_Client())  # type: ignore[arg-type]

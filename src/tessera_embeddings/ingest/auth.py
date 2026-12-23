@@ -15,22 +15,18 @@ Cumulus app approved under Authorized Apps at urs.earthdata.nasa.gov.
 
 from __future__ import annotations
 
-import contextlib
 import datetime
-import functools
 import logging
 import os
 import random
 import re
 import threading
 import time
-from collections.abc import Generator, Iterable, Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse, urlsplit
 
 import requests
-from dask.distributed import Lock, Variable, WorkerPlugin, get_client  # noqa: TID251 — cluster-wide plugin and token
-from distributed.worker import WORKER_ANY_RUNNING, Worker
 from odc.loader._rio import ThreadSession as _OdcThreadSession
 from odc.loader._rio import _local as _odc_thread_session
 from requests.adapters import HTTPAdapter
@@ -76,13 +72,10 @@ _sas_tokens: dict[tuple[str, str], tuple[str, float, float]] = {}
 #: Held by the one thread in this process renewing a token.
 _sas_lock = threading.Lock()
 _NO_TOKEN = ("", 0.0, 0.0)
-#: The token records of a process outside a Dask cluster. A worker's live on the scheduler. Times
-#: are Unix floats because a Dask ``Variable`` holds only msgpack-serialisable values.
-_sas_records: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def _after_pause() -> float:
-    """When a holder may try again after a failed renewal: a jittered 30-60 s, so a fleet does not retry in step."""
+    """When a holder may try again after a failed renewal: a jittered 30-60 s, so several legs do not retry in step."""
     return time.time() + random.uniform(30, 60)
 
 
@@ -91,8 +84,8 @@ def sign_azure_href(href: str) -> str:
 
     Anything else is returned unchanged. A token already on the href is replaced, so signing again
     never reads on a stale one. One token signs a whole storage container. Each process keeps a
-    copy, which reads use without asking anyone until the copy is due for renewal; on a Dask worker
-    renewal goes through the token the whole fleet shares (:func:`_renew_sas_token`). One thread
+    copy, which reads use without asking anyone until the copy is due for renewal; a pool's workers are
+    lent theirs (:class:`LentSasTokens`). One thread
     renews, and its read waits for it while the others carry on with the copy; only a copy that
     has expired makes every read wait.
     """
@@ -152,92 +145,37 @@ def adopt_sas_tokens(tokens: Mapping[tuple[str, str], tuple[str, float]]) -> Non
             _sas_tokens[key] = (token, expiry, expiry)
 
 
-def _renewed_copy(key: tuple[str, str]) -> tuple[str, float, float]:
-    """This process's copy of ``key``'s token after renewal, and when it is next due.
-
-    It is due ten minutes before expiry, or once the fleet's pause after a failed attempt ends,
-    and never later than expiry.
-    Any failure to renew, including losing the scheduler, keeps a still-valid copy in use and
-    puts off this process's next attempt (:func:`_after_pause`); without a valid copy it is raised.
-    """
-    copy = _sas_tokens.get(key, _NO_TOKEN)
-    if time.time() < copy[2]:  # another thread renewed it while this one waited
-        return copy
-    try:
-        token, expiry, next_try = _renew_sas_token(key)
-    except Exception:  # the token service or the scheduler; a valid copy outlives either
-        if copy[1] <= time.time():
-            raise
-        logger.warning("Planetary Computer token renewal failed; reading on the current one", exc_info=True)
-        return copy[0], copy[1], min(copy[1], _after_pause())
-    return token, expiry, min(expiry, max(expiry - _SAS_REFRESH_MARGIN, next_try))
-
-
 _SAS_ERRORS = (requests.RequestException, NonJsonResponseError, ValueError, KeyError)
 
 
-def _renew_sas_token(key: tuple[str, str]) -> tuple[str, float, float]:
-    """The freshest token for ``key``, its expiry, and when its holders may next ask the service.
+def _renewed_copy(key: tuple[str, str]) -> tuple[str, float, float]:
+    """``key``'s token after renewal, its expiry, and when it is next due. Under :data:`_sas_lock`.
 
-    The record is the fleet's on a Dask worker (:func:`_token_record`), so a worker usually adopts
-    a token another worker fetched. Once less than ten minutes is left on it, the holder fetches
-    a new one: with a single attempt while the record's token is still valid, patiently
-    (:func:`_sas_session`) once it is not. A failed single attempt keeps the valid token in use
-    and stops every holder of the record from asking again until :func:`_after_pause`. Without a
-    valid token the error is raised.
+    Due ten minutes before expiry. The service is asked once while the token held is still valid, and
+    patiently (:func:`_sas_session`) once it is not. A failed single attempt keeps the valid token in use
+    and puts off the next one (:func:`_after_pause`), never past expiry. Without a valid token the error
+    is raised.
     """
-    with _token_record(key) as record:
-        expiry, now = record.get("expiry", 0.0), time.time()
-        if expiry < now + _SAS_REFRESH_MARGIN and (expiry <= now or now >= record.get("next_try", 0.0)):
-            try:
-                record.update(_fetch_sas_token(key, patient=expiry <= now))
-            except _SAS_ERRORS:
-                if expiry <= time.time():
-                    raise
-                record["next_try"] = _after_pause()
-        return record["token"], record["expiry"], record.get("next_try", 0.0)
+    token, expiry, due = _sas_tokens.get(key, _NO_TOKEN)
+    now = time.time()
+    if now < due:  # another thread renewed it while this one waited
+        return token, expiry, due
+    try:
+        token, expiry = _fetch_sas_token(key, patient=expiry <= now)
+    except _SAS_ERRORS:
+        if expiry <= time.time():
+            raise
+        logger.warning("Planetary Computer token renewal failed; reading on the current one", exc_info=True)
+        return token, expiry, min(expiry, _after_pause())
+    return token, expiry, expiry - _SAS_REFRESH_MARGIN
 
 
-@contextlib.contextmanager
-def _token_record(key: tuple[str, str]) -> Generator[dict[str, Any]]:
-    """The token record for ``key`` that every reader of it shares, held exclusively while open.
-
-    On a Dask worker it is the fleet's: a Dask ``Variable`` on the scheduler, under a cluster-wide
-    ``Lock``. The worker is found through ``Worker._instances`` because ``get_worker()`` works only
-    on a task's own thread, and a read may run on another; a worker Dask has paused for memory
-    still finishes the reads it started, so it counts. Elsewhere the record is this process's,
-    under ``_sas_lock``, which the caller holds.
-    """
-    worker = next((w for w in Worker._instances if w.status in WORKER_ANY_RUNNING), None)
-    if worker is None:
-        yield _sas_records.setdefault(key, {})
-        return
-    variable, lock = _fleet_token_handles("planetary-computer-token/" + "/".join(key), worker)
-    with lock:
-        try:
-            shared = dict(variable.get(timeout=0))
-        except TimeoutError:  # no worker has fetched one yet
-            shared = {}
-        record = dict(shared)
-        try:
-            yield record
-        finally:
-            if record != shared:
-                variable.set(record)
-
-
-@functools.cache
-def _fleet_token_handles(name: str, worker: Worker) -> tuple[Variable, Lock]:
-    """The shared record and its lock, made once per worker: each ``Lock`` keeps its lease alive on a timer."""
-    return Variable(name, client=worker.client), Lock(name, scheduler_rpc=worker.scheduler, loop=worker.loop)
-
-
-def _fetch_sas_token(key: tuple[str, str], *, patient: bool) -> dict[str, Any]:
-    """Ask the token service for ``(account, container)``'s token."""
+def _fetch_sas_token(key: tuple[str, str], *, patient: bool) -> tuple[str, float]:
+    """Ask the token service for ``(account, container)``'s token and its expiry."""
     response = _sas_session(patient).get(_SAS_TOKEN_URL.format(account=key[0], container=key[1]), timeout=30)
     response.raise_for_status()
     body = json_or_raise(response, log_body=False)
-    return {"token": body["token"], "expiry": datetime.datetime.fromisoformat(body["msft:expiry"]).timestamp()}
+    return body["token"], datetime.datetime.fromisoformat(body["msft:expiry"]).timestamp()
 
 
 def _sas_session(patient: bool) -> requests.Session:
@@ -553,15 +491,15 @@ def _patch_odc_thread_session_for_env_drift() -> None:
     """Make odc.loader's per-thread AWSSession cache self-invalidate on env drift.
 
     odc.loader's ThreadSession caches a boto3 AWSSession in threading.local on first use, and
-    ignores later os.environ updates for that thread's lifetime. Dask task pool threads are
-    long-lived, so an initial STS token (1 hr TTL) gets pinned across refreshes and expires
-    mid-read. Resetting _local from the plugin setup() clears only the worker's main thread;
+    ignores later os.environ updates for that thread's lifetime. A worker process outlives many
+    one-hour STS tokens, so the first would stay pinned and expire mid-read. Resetting _local
+    (:func:`adopt_s3_credentials`) clears only the calling thread's;
     patching session() pushes the check into every thread — on each call, if the cached session's
     access key differs from AWS_ACCESS_KEY_ID in env, drop it and rebuild from current env.
 
     Dropping it must NOT go through ``ThreadSession.reset()``: that also calls
     ``rasterio.env.delenv()``, and ``session()`` is called from inside ``rio_env()``, nested in
-    the environment odc wraps around a whole Dask chunk task. Tearing that down loses the task's
+    the environment a whole band's read is wrapped in. Tearing that down loses the read's
     GDAL options — the HTTP retry ladder among them — for every read after the refresh.
 
     Idempotent.
@@ -590,84 +528,21 @@ def _patch_odc_thread_session_for_env_drift() -> None:
 
 
 # Installed at module import, before any thread can call ThreadSession.session() and cache a session without the drift
-# check. Runs on the orchestrator and on workers alike, since this module is imported when the pickled plugin is
-# unpickled.
+# check. A worker imports this module with the first function it is sent.
 _patch_odc_thread_session_for_env_drift()
-
-
-class _S3CredentialPlugin(WorkerPlugin):
-    """Dask WorkerPlugin that sets ASF S3 credentials on every worker.
-
-    Unlike ``client.run``, a plugin's ``setup`` runs on workers that join *after* registration —
-    critical under adaptive scaling.
-
-    What it distributes is a SNAPSHOT: the credential is frozen at construction and stored on the
-    scheduler, so a worker joining N minutes after the last broadcast starts with the remaining
-    (TTL - N), and past the TTL with none. The broadcast CADENCE, not just the credential's own
-    margin, is therefore a correctness condition — the caller must re-broadcast on a timer for
-    late joiners to be usable.
-    """
-
-    name = "s3-creds"
-
-    def __init__(self, creds: dict[str, str]) -> None:
-        self.env = _build_aws_env(creds)
-
-    def setup(self, worker: object) -> None:  # noqa: ARG002
-        os.environ.update(self.env)
-        # Reset the main-thread AWSSession cache; task pool threads refresh themselves via the module-level env-drift
-        # patch on their next session() call. Together they ensure rasterio.env.Env (used by odc.loader on every
-        # /vsis3/ open) signs with the new key, which makes gdal.SetConfigOption and gdal.VSICurlClearCache redundant
-        # here.
-        _odc_thread_session.reset()
 
 
 def adopt_s3_credentials(creds: dict[str, str] | None) -> None:
     """Read OPERA on ``creds`` in this worker process from now on; ``None``, or the same ones, change nothing.
 
     The worker's half of :meth:`~tessera_embeddings.ingest.block_pool.BlockPool.lending`, called before
-    every block. Only the imagery reads use them: the store and the ROI mask resolve the machine's own role,
-    which skips these variables.
+    every block. rasterio resolves credentials through boto3, which reads these variables, so nothing
+    has to be told to GDAL itself. They are never put back, deliberately: only the imagery reads use them,
+    since the store and the ROI mask resolve the machine's own role, which skips these variables.
     """
     if creds is None or os.environ.get("AWS_ACCESS_KEY_ID") == creds["accessKeyId"]:
         return
     os.environ.update(_build_aws_env(creds))
-    _odc_thread_session.reset()
-
-
-def set_s3_credentials(creds: dict[str, str]) -> None:
-    """Inject ASF STS credentials for GDAL/rasterio S3 reads.
-
-    Sets AWS env vars on the orchestrator and, if a Dask cluster is active, registers a
-    ``WorkerPlugin`` that sets them on all current and future workers. Rasterio resolves
-    credentials through boto3, which reads env vars.
-
-    Credentials are never restored, deliberately: cleanup on one thread would race with another
-    thread still using them, and every non-GDAL S3 caller (icechunk writes, store cleanup) strips
-    the ``env`` provider from botocore's credential chain, so those always resolve IAM
-    credentials whatever the env vars say.
-
-    Args:
-        creds: Dict from get_s3_credentials() with accessKeyId,
-            secretAccessKey, sessionToken.
-    """
-    # Register plugin on all current + future Dask workers
-    try:
-        client = get_client()
-        client.register_plugin(_S3CredentialPlugin(creds))
-        logger.info(
-            "S3 credentials broadcast to workers: key=...%s expiration=%s",
-            creds["accessKeyId"][-8:],
-            creds.get("expiration", "<unknown>"),
-        )
-    except ValueError as e:
-        raise RuntimeError("No Dask client found — S3 credentials cannot be broadcast to workers") from e
-
-    # On the orchestrator too. odc.loader's rio_env() wraps rasterio.env.Env around _local.session() on every /vsis3/
-    # open, and rasterio.env.Env passes the AWSSession's frozen credentials into GDAL on entry, so updating os.environ
-    # suffices to sign with the new key.
-    env = _build_aws_env(creds)
-    os.environ.update(env)
     _odc_thread_session.reset()
 
 
