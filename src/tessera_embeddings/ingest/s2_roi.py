@@ -1,59 +1,56 @@
 """Sentinel-2 L2A reflectance ingestion for ROI-based regions.
 
-Orchestrator-unaware: no Prefect imports, no ``get_run_logger``, no ``get_client``. Callers
-supply a connected :class:`dask.distributed.Client` and a logger.
+Orchestrator-unaware: no Prefect imports, no ``get_run_logger``. Callers supply a running
+:class:`~tessera_embeddings.ingest.block_pool.BlockPool` and a logger. This process plans, decides and
+commits; the pool's workers read every pixel and store it, one block of one date at a time.
 
-1. Read ROI metadata + mask and total its pixels for the coverage denominator. Lazy and
-   totalled over the live windows only — the coverage ratio is cropped on BOTH sides, giving
-   identical numbers because the mask is False outside them, and neither the mask nor
-   ``any_valid`` is persisted, so no full-extent array is ever materialised.
+1. Read ROI metadata and total the mask's pixels over the live windows, for the coverage denominator.
+   Outside them the mask is False, so the cropped total is the whole one.
 2. Query STAC for the full date range; reduce duplicate items to one copy per tile-date
    (newest reprocessing preferred — see ``ingest.duplicates``), then sort clearest-first,
    which is the order the loader's fuser keeps.
 3. Group items by ``solar_day``.
 4. For each day:
 
-   * Phase 1 — load only SCL, compute coverage from the same ``solar_day`` mosaic; reject
-     days below ``min_valid_coverage``.
-   * Phase 2 — load all bands, mask invalid pixels via the Phase 1 ``any_valid`` mask, apply
-     the ROI mask, write the date's live windows via
-     :func:`tessera_embeddings.storage.zarr_store.write_day_windows` with a narrow tenacity
-     retry on transient GDAL errors. Past that retry, a source object that will never read —
+   * Plan it: which sources reach which blocks, and what each block needs (``block_load.plan_day``).
+   * Gate it: count the usable pixels per block from SCL alone, and reject a day below
+     ``min_valid_coverage``.
+   * Write it: each block is read, masked and stored by one worker, with a narrow tenacity
+     retry on transient failures. Past that retry, a source object that will never read —
      corrupt, or never published — steps DOWN to the tile-date's next catalogue copy; when
      every copy has failed the date is skipped and the loss logged.
 
-Step 4 is split into a prepare half and a write half so ``pipeline_dates`` can overlap one
-date's preparation with the previous date's write, and so ``batch_dates`` can compute several
-dates' writes as one graph (one commit per BATCH — see ``storage.zarr_store.write_days_windows``
-for why that unit is forced). Writes stay in date order under every mode.
+Planning and gating a batch of dates overlaps the previous batch's write under ``pipeline_dates``, in
+the same pool. ``batch_dates`` lets several dates share one commit (one commit per BATCH — see
+``storage.zarr_store.write_days_blocks`` for why that unit is forced). Writes stay in date order under
+every mode.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import operator
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from functools import reduce
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from typing import Any, cast, final
 
-import dask.array as da
-import dask.distributed
-import numpy as np
-import xarray as xr
-
-from tessera_embeddings.config.ingest import (
-    AUTO_BATCH_DATES,
-    INGEST_CHUNK_SIZE,
-    INGEST_CHUNKS,
-    SOURCE_INDEX_VAR,
-)
+from tessera_embeddings.config.ingest import AUTO_BATCH_DATES, INGEST_CHUNK_SIZE, INGEST_CHUNKS
 from tessera_embeddings.config.providers import PROVIDERS, S2Source
-from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest._pipeline import pipelined
 from tessera_embeddings.ingest.asset_locations import Harmonisation
+from tessera_embeddings.ingest.auth import LentSasTokens, adopt_sas_tokens
+from tessera_embeddings.ingest.block_load import (
+    BlockSpec,
+    blocks_to_write,
+    count_roi,
+    count_valid_in_roi,
+    plan_day,
+    read_in_roi,
+    split_windows,
+)
+from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.duplicates import (
     copies_label,
     is_unreadable_source,
@@ -67,14 +64,10 @@ from tessera_embeddings.ingest.loader_failures import (
     collect_aborted_hrefs,
     implicated_items,
     implicated_tile_dates,
-    install_capture_everywhere,
     label_objects,
 )
 from tessera_embeddings.ingest.provenance import SkippedDays, day_granules, mark_duplicates, mark_stepped_down
-from tessera_embeddings.ingest.roi import (
-    read_roi_mask,
-    read_roi_metadata,
-)
+from tessera_embeddings.ingest.roi import RoiMask, read_roi_metadata
 from tessera_embeddings.ingest.roi_processing import (
     DEFAULT_MIN_VALID_COVERAGE,
     read_failure_context,
@@ -93,7 +86,6 @@ from tessera_embeddings.ingest.stac import (
     collection_harmonisation,
     extract_baselines,
     group_items_by_date,
-    load_stac_items,
     query_stac_items,
     s2_source_for_window,
     selection_read_keys,
@@ -102,14 +94,15 @@ from tessera_embeddings.ingest.stac import (
 )
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import (
+    DayBlocks,
+    MosaicTarget,
     StorageOptions,
     get_existing_dates,
     get_root_attr,
     record_assessed_window,
     resolve_storage_options,
     store_write_retrying,
-    write_day_windows,
-    write_days_windows,
+    write_days_blocks,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,85 +164,31 @@ class IngestResult:
     dates_refused_producer_conflict: int = 0
 
 
-def _sum_over_windows(mask: da.Array, windows: list[tuple[int, int, int, int]]) -> da.Array:
-    """Total a full-extent ROI mask over its live windows only.
+def _passes_coverage(valid_pixels: int, roi_pixels: int, min_valid_coverage: float) -> bool:
+    """Whether a date's usable pixels are enough of the ROI to keep the date.
 
-    Equal to the full-extent sum because the mask is False outside every window,
-    and free of double counting because row-band windows are chunk-disjoint. An
-    empty window list yields 0 (an all-ocean ROI has no live pixels).
+    Both counts are over live windows, the date's and the run's. The ROI mask is False outside them, so
+    the ratio is the whole ROI's; the date's count further rests on no usable pixel lying outside its own
+    footprint (``live_windows.footprint_grid``).
+
+    An ROI with no live pixel at all, such as open water, passes no date rather than dividing by zero.
+    The campaign screens those out before ingest, but the public ROI path has no such preflight.
     """
-    parts = [mask[y0:y1, x0:x1].sum() for y0, y1, x0, x1 in windows]
-    return reduce(operator.add, parts) if parts else da.zeros((), dtype="int64")
+    return roi_pixels > 0 and float(100.0 * valid_pixels / roi_pixels) >= min_valid_coverage
 
 
-def _coverage_from_scl(
-    scl_2d: xr.DataArray,
-    roi_mask: da.Array,
-    roi_pixel_count: int,
-    min_valid_coverage: float,
-    client: dask.distributed.Client,
-    windows: list[tuple[int, int, int, int]] | None = None,
-) -> tuple[bool, xr.DataArray | None]:
-    """Decide whether a date passes coverage, from an ALREADY-LOADED SCL slice.
-
-    Takes the SCL array rather than loading it so the gate and the write share one
-    ``odc.stac.load`` graph: SCL is one of the written bands, so loading it separately costs a
-    second graph build in the driver and a second read of the same data for no information.
-
-    Both sides of the coverage ratio must be cropped together or every percentage is skewed:
-    under ``windows`` the numerator reduces over the windows only, which equals the full-extent
-    count because the mask is False outside them and row bands are chunk-disjoint. The ingest
-    passes ONE DATE's footprint windows, a subset of the run's, so the count further rests on no
-    valid pixel lying outside that footprint (``live_windows.footprint_grid``). ``any_valid``
-    stays LAZY there — materialising it would defeat the cropping, and the write pulls only
-    window slices of it.
-
-    Returns:
-        ``(passes, any_valid)``; ``any_valid`` is ``None`` when the date fails.
-    """
-    # An ROI with no live pixel at all — an all-ocean mask yields no live window and so a zero
-    # denominator (see _sum_over_windows). No date can have coverage of nothing, so fail the date
-    # rather than divide: the campaign screens these out with zone_has_live_tiles, but the public
-    # ROI path has no such preflight.
-    if roi_pixel_count == 0:
-        return (False, None)
-
-    invalid_classes = np.array(sorted(S2_SCL_INVALID_CLASSES), dtype=scl_2d.dtype)
-    # Element-wise, not `DataArray.isin`: dask builds that as a reduction over a shared constant
-    # array, which blocks fusion, so this way the gate and the mask fuse to one task per chunk.
-    any_valid = xr.apply_ufunc(
-        np.isin,
-        scl_2d,
-        kwargs={"test_elements": invalid_classes, "invert": True},
-        dask="parallelized",
-        output_dtypes=[bool],
-    )
-
-    if windows is not None:
-        masked = any_valid & roi_mask
-        parts = [masked.isel(northing=slice(y0, y1), easting=slice(x0, x1)).sum() for y0, y1, x0, x1 in windows]
-        # Submitted through the client explicitly rather than by a bare .compute(): the gate runs
-        # off the driver thread under date pipelining, and this reduce must go to the caller's
-        # scheduler, not whichever one dask's default resolution finds from the current thread.
-        valid_count_val = int(client.compute(reduce(operator.add, parts)).result()) if parts else 0
-    else:
-        valid_count = (any_valid & roi_mask).sum()
-        any_valid, valid_count = client.persist([any_valid, valid_count])
-        valid_count_val = valid_count.compute().item()
-
-    passes = float(100.0 * valid_count_val / roi_pixel_count) >= min_valid_coverage
-    return (True, any_valid) if passes else (False, None)
+def _valid_pixels(pool: BlockPool, day: DayBlocks) -> int:
+    """The usable pixels a date has inside the ROI, counted block by block from SCL alone."""
+    return sum(pool.run(count_valid_in_roi, (block.source for block in day.blocks)))
 
 
-BATCH_CHUNKS_PER_WORKER = 12
-"""Storage chunks one S2 batch may write per worker in the fleet: the batch's budget.
+BATCH_BLOCKS_PER_PROCESS = 4
+"""Blocks one S2 batch may write per process of the pool: the batch's budget.
 
-Empirical, and deliberately conservative; no theory sets it. Batching saves each write's fixed
-overhead (graph submission, drain and commit) and cannot make the write itself faster, so it pays
-for sparse writes and loses where one date's write already fills the fleet. Twelve a worker sits at
-or below the smallest per-worker batch size measured to gain. Tune it from production
-``Batch timings`` lines, which carry ``chunks=N``. Evidence:
-``context_docs/ingest/campaign-ingest-measurements.md`` §3.16 and §3.21.
+Every batch ends with the pool idling while its slowest blocks finish, and then a commit. A larger batch
+spreads that over more blocks, and holds more dates uncommitted when a leg fails. Four is Phase 0's
+value and is provisional: Phase 3 sweeps 2, 4 and 8. ``Batch timings`` lines carry ``chunks=N``, the size
+in this unit.
 """
 
 
@@ -288,57 +227,68 @@ def _group_by_budget(weights: Sequence[int], cap: int, budget: int) -> list[list
     return groups
 
 
-@dataclass
+@dataclass(frozen=True)
 class _PreparedDate:
-    """One date's write-ready state, or the reason it has none.
+    """One date ready to write, or the reason it is not.
 
-    ``day_ds is None`` means the date was skipped before the write (a producer conflict,
-    coverage-gate failure, or no reachable live window); ``skip_reason`` says
-    which, for the consume-side counters. Everything a retry of the write needs is
+    ``day is None`` means there is nothing to write: the date was skipped (a producer conflict,
+    coverage-gate failure, or no reachable live window), as ``skip_reason`` says for the consume-side
+    counters, or it could not be read (``read_error``). Everything a retry of the write needs is
     here, so preparation never re-runs on write failure.
     """
 
     date: str
-    day_ds: xr.Dataset | None
+    day: DayBlocks | None
     windows: list[tuple[int, int, int, int]]
     build_s: float
     gate_s: float
+    """This date's share of the wall clock its batch spent gating. A batch's dates are gated together,
+    so the shares add up to the time that passed, and each date's own elapsed time would not."""
     skip_reason: str | None = None
     items: Sequence[object] = ()
     """The day's STAC items, carried so the WRITE can name them on failure.
 
-    The write's compute is where the reflectance bands are first read, so a source object that
+    The write is where the reflectance bands are first read, so a source object that
     cannot be read fails there, after the coverage gate has already passed on SCL. Without the
     items the failure names no granule, and identifying the object then means correlating GDAL's
-    own stderr by timestamp across every worker in the fleet.
+    own stderr by timestamp across every worker.
     """
-    baselines: dict[str, int] = field(default_factory=dict)
-    """The processing baseline each of THESE items declares. Provenance, and nothing else.
-
-    Derived where the items are known rather than once per query, because a query-wide map is
-    built before duplicate copies are pruned and before a read failure steps down to an older
-    one, so it can name the baseline of a copy the loader never opened. It reaches the store as
-    the ``baselines_applied`` attribute, whose contract is the vintage of the item actually
-    loaded, so a wrong entry misreports what the store holds.
-
-    **It decides no pixel.** The reflectance offset is decided per ASSET as each source is read,
-    from that source's own bucket and declared baseline
-    (:func:`~tessera_embeddings.ingest.boa_offset.source_decision`), so a date whose copies
-    straddle the threshold is corrected image by image while this map still names one baseline
-    for the date.
-    """
-    granules: str | None = None
-    """The provenance granule list for the slot, as written to the store; ``None`` with it off."""
     read_error: BaseException | None = None
     """Set when PREPARATION hit a source that would not read, instead of raising.
 
-    The coverage gate is the first compute of the date, so an unreadable object fails there —
+    The coverage gate is the first read of the date, so an unreadable object fails there —
     before the write, which is where the duplicate-copy ladder lives. Raising would carry that
     failure past the ladder and out of the leg, stranding the whole zone-year on one bad object;
     returning it lets the consume side step down exactly as it does for a write failure.
-    ``day_ds`` is None alongside it, so a caller that only checks for a skip must check this too
+    ``day`` is None alongside it, so a caller that only checks for a skip must check this too
     before counting the date as filtered.
     """
+
+    def skipped(self, reason: str, **changes: Any) -> _PreparedDate:  # noqa: ANN401 — field values
+        """This date with nothing to write, and why."""
+        return replace(self, day=None, windows=[], skip_reason=reason, **changes)
+
+    def gated(self, passes: bool) -> _PreparedDate:
+        """This date once its coverage is known: unchanged if it is kept, or skipped for its reason."""
+        if self.read_error is not None:
+            return self.skipped("unreadable")
+        if not passes:
+            return self.skipped("coverage")
+        # No live cell is reachable today. Reached only under a zero threshold, since an
+        # empty footprint counts zero pixels; writing no windows would commit an empty date.
+        return self if self.windows else self.skipped("no-live-window", items=())
+
+
+def _days_of(dates: Sequence[_PreparedDate]) -> list[DayBlocks]:
+    """What each date writes. Every date must have something: a skipped one is never handed to a write."""
+    days = [prepared.day for prepared in dates if prepared.day is not None]
+    assert len(days) == len(dates), f"nothing to write for one of {[p.date for p in dates]}"
+    return days
+
+
+def _hrefs(items: Iterable[Any]) -> list[str]:
+    """Every asset the items offer."""
+    return [asset.href for item in items for asset in item.assets.values()]
 
 
 def expected_s2_manifest(
@@ -375,7 +325,7 @@ def ingest_s2_roi_reflectance(
     start_date: str,
     end_date: str,
     store_path: str,
-    client: dask.distributed.Client,
+    pool: BlockPool,
     min_valid_coverage: float = DEFAULT_MIN_VALID_COVERAGE,
     provider: str | None = None,
     collection: str | None = None,
@@ -383,10 +333,9 @@ def ingest_s2_roi_reflectance(
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     storage_options: StorageOptions = None,
     stream_stac_monthly: bool = True,
-    overlap_window_writes: bool = True,
-    pipeline_dates: bool = False,
+    pipeline_dates: bool = True,
     batch_dates: int | None = None,
-    batch_chunk_budget: int | None = None,
+    batch_blocks_per_process: int = BATCH_BLOCKS_PER_PROCESS,
     allow_ingest_code_mismatch: bool = False,
     s3_region: str | None = None,
     provenance: bool = False,
@@ -398,8 +347,8 @@ def ingest_s2_roi_reflectance(
         start_date: Inclusive start date (``YYYY-MM-DD``).
         end_date: Inclusive end date (``YYYY-MM-DD``).
         store_path: Base path for satellite mosaics; ``reflectance.zarr`` is created underneath.
-        client: Connected :class:`dask.distributed.Client`, supplied by the flow shell or plain
-            runner. We do NOT call :func:`dask.distributed.get_client` inside.
+        pool: Running worker pool, supplied by the flow shell or plain runner. Its process count is
+            the ingest's whole width.
         min_valid_coverage: Minimum percentage of valid ROI pixels (from SCL) to keep a date.
         provider: STAC provider key from :data:`tessera_embeddings.config.providers.PROVIDERS`,
             given together with ``collection`` or not at all. Neither reads the source
@@ -416,36 +365,25 @@ def ingest_s2_roi_reflectance(
             whole year's items do not fit in the worker this runs on. ``False`` restores the
             single up-front query and is a rollback path only — a year-long window cannot
             complete under it.
-        overlap_window_writes: Submit every window of a date as one dask compute instead of one
-            blocking compute per window, so the windows' critical paths overlap across the fleet
-            rather than summing. Identical stores either way; falls back to the sequential write
-            when the overlapped machinery is unavailable.
-        pipeline_dates: Prepare the next date — load graph, coverage gate, footprint narrowing,
-            masking — on a background thread while the current date is written, so preparation
-            costs wall clock only when the write cannot cover it. The WRITE stays serial and in
-            date order: one commit per date, one writer either way. Identical stores either way,
-            which rests on preparation being side-effect-free.
-        batch_dates: Write up to this many consecutive PASSING dates as one dask compute and one
-            commit, so the dates' graphs pack the fleet together — one date's straggling reads
-            backfill with another's work — and the per-write overhead (graph submission, drain
-            tail, commit) is paid once per batch. The commit unit becomes the batch: a mid-batch
+        pipeline_dates: Plan and gate the next batch of dates on a background thread while the current
+            one is written, so preparation costs wall clock only when the write cannot cover it. The
+            gate's reads share the pool with the write. The WRITE stays serial and in date order, one
+            writer either way. Identical stores either way, which rests on preparation being
+            side-effect-free. ``False`` prepares each batch only once the last is written, for
+            comparison.
+        batch_dates: Write up to this many consecutive PASSING dates in one commit, so one date's
+            slow blocks run beside another's work and the per-write overhead is paid once per
+            batch. The commit unit becomes the batch: a mid-batch
             failure commits none of its dates and the retry re-ingests exactly those (per-date
             sessions are impossible — each date's append resizes the time axis, so sibling
-            sessions conflict on array metadata). Identical stores either way. COMPOSES with
-            ``pipeline_dates``: batches are decided before any date is prepared, and the next
-            whole batch is prepared while this one writes. ``None``
+            sessions conflict on array metadata). Identical stores either way. ``None``
             (the default) caps it at :data:`~tessera_embeddings.config.ingest.AUTO_BATCH_DATES`;
             1 forces the one-commit-per-date path.
-        batch_chunk_budget: The most storage chunks one batch may write. Batching pays for
-            SPARSE writes only: it saves per-write overhead and cannot make the write itself
-            faster, so where one date's write already fills the fleet a bigger batch just
-            queues and crowds out the preparation running beside it. Sparsity is measured per
-            date, as the chunks its footprint-narrowed windows cover, so a batch fills with
-            sparse dates up to ``batch_dates`` and a date that would push it past the budget
-            starts a new one; a date over the budget on its own writes alone. ``None`` derives
-            it as :data:`BATCH_CHUNKS_PER_WORKER` per worker the client reports when the ingest
-            starts. The S2 flow passes it from the fleet's planned width instead, because a
-            Fargate fleet may still be starting.
+        batch_blocks_per_process: The most blocks one batch may write, per process of the pool.
+            Measured per date as the blocks its footprint-narrowed windows cover, so a batch fills
+            with sparse dates up to ``batch_dates``, and a date that would push it past the budget
+            starts a new one; a date over the budget on its own writes alone. See
+            :data:`BATCH_BLOCKS_PER_PROCESS`.
         allow_ingest_code_mismatch: Off by default. See the field of the same name on
             :class:`~tessera_embeddings.storage.manifest.IngestManifest`.
 
@@ -467,12 +405,6 @@ def ingest_s2_roi_reflectance(
     if batch_dates is not None and batch_dates < 1:
         raise ValueError(f"batch_dates must be >= 1 or None for auto, got {batch_dates}")
     reflectance_store = f"{store_path}/reflectance.zarr"
-
-    # Before the first read, because what it keeps is only kept AS the read happens, on
-    # whichever worker hit it: the object the loader gave up on, which it names only in its own
-    # log record, and the failure's cause, which is otherwise destroyed on the way out of the
-    # worker. Installed on every current and future worker; never fatal.
-    install_capture_everywhere(client)
 
     roi = read_roi_metadata(roi_zarr_path, storage_options=storage_options)
 
@@ -511,20 +443,18 @@ def ingest_s2_roi_reflectance(
     # its own imagery reaches (``windows_for_date`` below), because a satellite covers only a
     # fraction of a wide ROI per pass.
     #
-    # The merge exchange rate follows how this run WRITES: overlapped windows share one graph, so
-    # a boundary is cheap and the DP should stop trading ocean area for fewer windows; sequential
-    # writes still pay the serial cost. Bound once because per-date narrowing re-merges on the
+    # The merge exchange rate follows how this run WRITES: a date's windows are written together, so
+    # a boundary is cheap and the DP should not trade ocean area for fewer windows. Bound once
+    # because per-date narrowing re-merges on the
     # same terms, and a second differing rate there would undo this for every narrowed date.
     window_cost, run_windows, live_windows = run_live_windows(
-        roi_zarr_path, overlapped=overlap_window_writes, storage_options=storage_options
+        roi_zarr_path, overlapped=True, storage_options=storage_options
     )
     log.info("Writing %d live window(s)", len(run_windows))
 
     if batch_dates is None:
         batch_dates = AUTO_BATCH_DATES
-    if batch_chunk_budget is None:
-        # At least one worker: a client that reports none (a test double) still gets a budget.
-        batch_chunk_budget = BATCH_CHUNKS_PER_WORKER * max(1, len(client.scheduler_info()["workers"]))
+    batch_chunk_budget = batch_blocks_per_process * pool.processes
     if batch_dates == 1:
         log.info("Writing one date per commit")
     else:
@@ -535,23 +465,15 @@ def ingest_s2_roi_reflectance(
             batch_chunk_budget,
         )
 
-    # Load blocks match the store's chunks, so a date's read parallelism is one task
-    # per (chunk, band) and the write needs no rechunk at all.
-    spatial_chunks = {"northing": INGEST_CHUNKS["northing"], "easting": INGEST_CHUNKS["easting"]}
-
-    # Leg-entry read, for the pixel total ONLY — computed immediately below, so the credential it
-    # resolves cannot go stale before use. Every per-date consumer builds its own graph instead
-    # (see ``date_mask``); do not reuse this one there.
-    roi_mask = read_roi_mask(roi_zarr_path, spatial_chunks, storage_options=storage_options)
-    # The mask stays LAZY and the total comes from the live windows only. No persist — it would
-    # materialise the whole zone grid, while every consumer (the SCL reduce below, the masking
-    # pass) slices to windows, so dask culls the reads and a per-date re-read beats pinning it.
+    # Every block's mask is read where the block is, and opened for that read alone, so the credential
+    # behind it is resolved then rather than here (see ``RoiMask``).
     #
     # The window total equals the full-extent total because the mask is False outside every
-    # window, and row bands are chunk-disjoint so nothing is counted twice. _coverage_from_scl
+    # window, and row bands are chunk-disjoint so nothing is counted twice. The gate
     # relies on that same property for the numerator: both sides of the coverage ratio must stay
     # cropped together, or every percentage is silently skewed.
-    roi_pixel_count = int(_sum_over_windows(roi_mask, live_windows).compute())
+    mask = RoiMask(roi_zarr_path, storage_options)
+    roi_pixel_count = sum(pool.run(count_roi, ((mask, window) for window in split_windows(live_windows))))
 
     if roi_pixel_count == 0:
         # Say so ONCE, here, rather than leaving the reader to infer it from every date
@@ -624,6 +546,26 @@ def ingest_s2_roi_reflectance(
     #: and copies that would not read and were replaced. Their granule list names them too.
     dropped_by_day: dict[str, list] = {}
 
+    spec = BlockSpec(
+        provider=provider,
+        collection=collection,
+        extra_bands=_LOADED_EXTRA_BANDS,
+        resampling="bilinear",
+        source_index=provenance,
+    )
+    target = MosaicTarget(
+        path=reflectance_store,
+        roi=roi,
+        manifest=ingest_manifest,
+        tile_id=roi_zarr_path,
+        crs=roi.native_crs,
+        chunks=INGEST_CHUNKS,
+        s3_region=s3_region,
+    )
+    #: Read tokens for imagery on Azure, kept current here and sent with every block. Empty for the
+    #: sources that need none.
+    tokens = LentSasTokens()
+
     def _narrow(day_items: list) -> list:
         """The live windows a date's imagery reaches: pure geometry, no read."""
         return windows_for_date(
@@ -634,49 +576,52 @@ def ingest_s2_roi_reflectance(
             window_cost_in_chunks=window_cost,
         )
 
-    def _prepare_date(day_items: list, narrowed: list | None = None) -> _PreparedDate:
-        """Build one solar day's write-ready dataset, or the reason it has none.
+    def _plan_date(day_items: list, narrowed: list | None = None) -> _PreparedDate:
+        """Decide everything about one solar day that takes no pixel: its blocks, and its record.
 
         A closure so the streamed and single-query paths run byte-identical work; the per-date
         logic must not fork on how its items were supplied.
 
-        The processing baselines are derived HERE, from the items actually being loaded, and
-        travel back on the result — which makes it unrepresentable for the recorded provenance to
-        name a copy the loader never opened.
+        The processing baselines are derived HERE, from the items actually being loaded, rather than
+        once per query: a query-wide map is built before duplicate copies are pruned and before a read
+        failure steps down to an older one, so it can name the baseline of a copy no one opened. They
+        are provenance and decide no pixel. The reflectance offset is decided per ASSET as each source
+        is planned (:func:`~tessera_embeddings.ingest.boa_offset.source_decision`).
 
-        SIDE-EFFECT-FREE by contract: under ``pipeline_dates`` this runs on a background thread
-        while the previous date is being written, so anything it mutated outside its return value
-        would race the writer. Everything the write needs travels back in the
+        SIDE-EFFECT-FREE by contract, as is :func:`_gate_date`: under ``pipeline_dates`` both run on a
+        background thread while the previous batch is being written, so anything they mutated outside
+        their return value would race the writer. Everything the write needs travels back in the
         :class:`_PreparedDate` — including a read failure, which is RETURNED rather than raised
         for the same reason (see ``read_error``).
         """
-        baselines = extract_baselines(day_items)
+        started = time.monotonic()
         # THE GROUP'S SOLAR DAY, which is what this mosaic slice represents. Every item shares it
-        # by construction — it is the grouping key — so any item yields it. Deliberately NOT taken
-        # from the loaded dataset's own time coordinate, which odc stamps from `group[0]` and so
-        # depends on whichever item the sort left first. Items are solar-day-normalised at the
-        # query chokepoint, so no offset is applied here and there is no dependence on order.
+        # by construction — it is the grouping key — so any item yields it. Items are
+        # solar-day-normalised at the query chokepoint, so no offset is applied here.
         date = day_items[0].datetime.strftime("%Y-%m-%d")
 
-        # ONE load per date, serving both the coverage gate and the write: SCL is among the
-        # written bands, so a separate gate-only load would re-read it and pay a second
-        # graph build in the driver. A date that then fails the gate discards a graph it built,
-        # which is cheap — construction is the same order either way and nothing was computed.
-        stage_started = time.monotonic()
-        try:
-            day_ds = load_stac_items(
-                day_items,
-                provider=provider,
-                collection=collection,
-                baselines=baselines,
-                bbox=roi.bbox_wgs84,
-                chunks=INGEST_CHUNKS,
-                extra_bands=_LOADED_EXTRA_BANDS,
-                resampling="bilinear",
-                groupby="solar_day",
-                geobox=roi.geobox,
-                source_index=provenance,
+        # Narrow this date to the land its own imagery reaches, so the gate and the write both run
+        # over it. The run's windows cover the whole ROI's land on every date, but one pass images a
+        # fraction of a wide ROI, so most hold nothing today.
+        #
+        # The gate's NUMERATOR counts over these windows; its denominator stays the constant
+        # `roi_pixel_count`, so the ratio is still "how much of the ROI's land did this date see".
+        # The count is unchanged because the footprint is conservative (`footprint_grid`), so no
+        # valid pixel lies outside it — and it is now exactly the valid pixels the write keeps.
+        # An EMPTY list is planned as-is: it counts zero and the date is skipped as "coverage".
+        windows = live_windows
+        if run_windows:
+            # Passed in when batching, which narrowed every date up front to size its batches.
+            narrowed = _narrow(day_items) if narrowed is None else narrowed
+            windows = [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
+
+        def prepared(day: DayBlocks | None, reason: str | None = None) -> _PreparedDate:
+            return _PreparedDate(
+                date, day, windows, time.monotonic() - started, 0.0, skip_reason=reason, items=day_items
             )
+
+        try:
+            plan = plan_day(day_items, spec, roi.geobox, windows)
         except HeterogeneousProducerError as exc:
             # The day has no correct offset decision, so it is SKIPPED — loudly, and alone.
             #
@@ -703,162 +648,101 @@ def ingest_s2_roi_reflectance(
                 roi_label,
                 exc,
             )
-            return _PreparedDate(
-                date,
-                None,
-                [],
-                time.monotonic() - stage_started,
-                0.0,
-                "producer-conflict",
-                items=day_items,
-                baselines=baselines,
-            )
+            return prepared(None, "producer-conflict")
 
-        # The gate is where the graph is first COMPUTED, so it is where a source read actually
-        # fails — `load_stac_items` above only builds. Retried per date, and named with zone and
-        # date on failure so the message identifies the cell.
-        built_at = time.monotonic()
-        # The mask graph is rebuilt PER DATE, not reused from leg entry. The reads recur per date
-        # either way (nothing is persisted), but a graph built once carries whatever credential was
-        # resolved then — and an IAM role credential expires in hours, which a leg outlives.
-        # Rebuilding moves the resolution to the date that consumes it, and the graph itself is
-        # cheap next to the pixels it reads.
-        date_mask = read_roi_mask(roi_zarr_path, spatial_chunks, storage_options=storage_options)
-
-        # Narrow this date to the land its own imagery reaches, BEFORE the gate, so the gate and
-        # the write both run over it. The run's windows cover the whole ROI's land on every date,
-        # but one pass images a fraction of a wide ROI, so most hold nothing today: tasks over them
-        # find no data, and an all-fill chunk is never stored.
-        #
-        # The gate's NUMERATOR reduces over these windows; its denominator stays the constant
-        # `roi_pixel_count`, so the ratio is still "how much of the ROI's land did this date see".
-        # The count is unchanged because the footprint is conservative (`footprint_grid`), so no
-        # valid pixel lies outside it — and it is now exactly the valid pixels the write keeps.
-        # An EMPTY list is passed as-is: it counts zero and the date is skipped as "coverage".
-        date_windows: list[tuple[int, int, int, int]] = live_windows
-        if run_windows:
-            # Passed in when batching, which narrowed every date up front to size its batches.
-            narrowed = _narrow(day_items) if narrowed is None else narrowed
-            date_windows = [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
-        try:
-            with read_failure_context(log, roi=roi_label, date=date, items=day_items, client=client):
-                for attempt in source_read_retrying(log):
-                    with attempt:
-                        passes, any_valid = _coverage_from_scl(
-                            day_ds["scl"].isel(time=0),
-                            date_mask,
-                            roi_pixel_count,
-                            min_valid_coverage,
-                            client,
-                            windows=date_windows,
-                        )
-        except Exception as exc:
-            # The gate is the FIRST compute of the date, so an SCL object that will never read
-            # fails here, one stage before the write where the duplicate-copy ladder lives. Raising
-            # would send it straight out of the leg and strand the whole zone-year on one bad
-            # preferred copy, identically on every retry. Returned instead, it reaches the same
-            # ladder the write's failures do and an older copy of the tile-date gets its turn.
-            if not is_unreadable_source(exc):
-                raise
-            build_s, gate_s = built_at - stage_started, time.monotonic() - built_at
-            return _PreparedDate(
-                date, None, [], build_s, gate_s, "unreadable", items=day_items, baselines=baselines, read_error=exc
-            )
-        build_s, gate_s = built_at - stage_started, time.monotonic() - built_at
-        if not passes:
-            return _PreparedDate(date, None, [], build_s, gate_s, "coverage", items=day_items)
-
-        # Stamp the slice with its SOLAR DAY. The axis is day-granular either way; taking the
-        # value from the grouping rather than from odc's label is what makes it identify the day
-        # it describes, unique per slice and monotonic across them.
-        day_ds["time"] = [np.datetime64(date, "ns")]
-
-        if narrowed is not None and not narrowed:
-            # No live cell is reachable today. Reached only under a zero threshold, since an
-            # empty footprint counts zero above; writing no windows would commit an empty date.
-            # DEBUG: per skipped date; counted in the coverage-filter summary.
-            log.debug("Skipping date: its imagery reaches no live window")
-            return _PreparedDate(date, None, [], build_s, gate_s, "no-live-window")
-        if narrowed and len(narrowed) != len(run_windows):
-            # DEBUG, not INFO: this fires once per date, and Prefect ships every task log
-            # line to the orchestrator API from whichever DASK WORKER ran the task
-            # (logging.to_api is on by default), so a per-date INFO line scales with total
-            # worker count rather than cell count. The per-date TIMING line stays at INFO as
-            # the progress signal; this one is detail, and its numbers appear there too.
-            log.debug(
-                "Date footprint: writing %d of %d live window(s)",
-                len(narrowed),
-                len(run_windows),
-            )
-
-        # ONE masking pass, not two. Zeroing invalid pixels and zeroing outside the
-        # ROI both fill with 0, so `x.where(A, 0).where(B, 0)` is `x.where(A & B, 0)`
-        # — and each `where` is a graph task per (chunk, band), which is the budget
-        # that limits ingest. SCL keeps only the ROI mask: it is categorical, and
-        # zeroing it by its own validity would rewrite the class codes it carries. The source
-        # index keeps it too: it names the granule behind every pixel, cloudy or not, and the
-        # model's own validity test decides later which of them it saw.
-        roi_2d = date_mask
-        keep = roi_2d if any_valid is None else (any_valid & roi_2d)
-        for var in day_ds.data_vars:
-            mask_for_var = roi_2d if str(var) in ("scl", SOURCE_INDEX_VAR) else keep
-            day_ds[str(var)] = day_ds[str(var)].where(mask_for_var, other=0)
-
-        # Listed now, from the positions THIS load stamped: a fallback copy re-prepares the date
-        # and re-stamps, and its list must describe its own fuse.
+        tokens.cover(_hrefs(day_items))
+        # Listed now, from the positions THIS plan stamped: a fallback copy is planned afresh and
+        # re-stamps, and its list must describe its own fuse.
         granules = day_granules([*day_items, *dropped_by_day.get(date, ())], **source)[date] if provenance else None
-        return _PreparedDate(
-            date, day_ds, date_windows, build_s, gate_s, items=day_items, baselines=baselines, granules=granules
+        return prepared(
+            DayBlocks(
+                date=date,
+                dtypes=plan.dtypes,
+                blocks=blocks_to_write(plan, mask),
+                baselines=extract_baselines(day_items),
+                granules=granules,
+            )
         )
 
-    def _write_date(prepared: _PreparedDate, stall_s: float) -> None:
-        """Write one prepared date's pixels: the store's only writer.
+    def _gate_date(planned: _PreparedDate) -> _PreparedDate:
+        """Read the date's SCL and decide whether the date is kept.
 
-        Runs on the driver thread, one date at a time, under both modes — icechunk
-        commits are sequential on one branch and one commit per date is the contract,
-        so this half is what stays serial when preparation is overlapped.
+        The first read of the date, so an SCL object that will never read fails here, one stage before
+        the write where the duplicate-copy ladder lives. Raising
+        would send it straight out of the leg and strand the whole zone-year on one bad
+        preferred copy, identically on every retry. Returned instead, it reaches the same
+        ladder the write's failures do and an older copy of the tile-date gets its turn.
         """
-        day_ds = prepared.day_ds
-        assert day_ds is not None, f"date {prepared.date} was skipped ({prepared.skip_reason}); nothing to write"
-        write_started = time.monotonic()
+        day = planned.day
+        if day is None:
+            return planned
+        started = time.monotonic()
+        read_error: Exception | None = None
+        passes = False
+        try:
+            with read_failure_context(log, roi=roi_label, date=planned.date, items=planned.items):
+                for attempt in source_read_retrying(log):
+                    with attempt:
+                        passes = _passes_coverage(_valid_pixels(pool, day), roi_pixel_count, min_valid_coverage)
+        except Exception as exc:
+            if not is_unreadable_source(exc):
+                raise
+            read_error = exc
+        return replace(planned, gate_s=time.monotonic() - started, read_error=read_error).gated(passes)
 
-        # Retries intermittent GDAL errors under high parallelism; a failed cropped date commits
-        # nothing, so the retry re-runs only the write from the graph already prepared. A second
-        # writer is excluded from the retry — see store_write_retrying.
-        #
-        # Named on failure, exactly as the coverage gate and the radar write are: the reflectance
-        # bands are first READ here, so a source object that cannot be read fails at this point
-        # rather than at the gate (which only reads SCL), and a permanently unreadable object
-        # exhausts the retry and kills the leg. Which object it was is the difference between a
-        # one-command diagnosis and a fleet-wide log correlation.
-        with read_failure_context(log, roi=roi_label, date=prepared.date, items=prepared.items, client=client):
+    def _prepare_date(day_items: list) -> _PreparedDate:
+        return _gate_date(_plan_date(day_items))
+
+    def _prepare_batch(group: list[tuple[list, list | None]]) -> list[_PreparedDate]:
+        """Plan one batch's dates in order, with the windows they were sized by, then gate them together.
+
+        Together because one sparse date's few SCL blocks would leave most of the pool idle. Each date
+        keeps its own retries and its own verdict.
+        """
+        planned = [_plan_date(day_items, narrowed) for day_items, narrowed in group]
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=len(planned)) as dates:
+            gated = list(dates.map(_gate_date, planned))
+        share = (time.monotonic() - started) / len(gated)
+        return [replace(date, gate_s=share) for date in gated]
+
+    def _commit(dates: list[_PreparedDate]) -> tuple[float, float]:
+        """Write prepared dates in ONE commit; return the write's seconds, and those since the last commit.
+
+        The store's only writer: it runs on the driver thread, in date order, under every mode.
+        A failed write commits nothing, so the retry re-runs only the write, from the plans already
+        made. A second writer is excluded from the retry — see store_write_retrying.
+
+        Named on failure, exactly as the coverage gate and the radar write are: the reflectance bands
+        are first READ here. Without the context a failure would be classified from the codec exception
+        alone, so a refusal GDAL only logged would read as unreadable data, and a batch would be redone
+        date by date during exactly the outage its patience exists to outlast. A batch names its span
+        and no items, having no single date's list.
+        """
+        nonlocal last_commit_at
+        write_started = time.monotonic()
+        first, last = dates[0], dates[-1]
+        span = first.date if first is last else f"{first.date}..{last.date}"
+        days = _days_of(dates)
+        with read_failure_context(log, roi=roi_label, date=span, items=first.items if first is last else ()):
             for attempt in store_write_retrying(log):
                 with attempt:
-                    write_day_windows(
-                        reflectance_store,
-                        day_ds,
-                        prepared.windows,
-                        roi=roi,
-                        manifest=ingest_manifest,
-                        baselines=prepared.baselines,
-                        tile_id=roi_zarr_path,
-                        crs=roi.native_crs,
-                        chunks=INGEST_CHUNKS,
-                        parallel_windows=overlap_window_writes,
-                        s3_region=s3_region,
-                        granules=prepared.granules,
-                    )
+                    write_days_blocks(target, days, pool, read_in_roi)
         skipped.written()
-        # One line per kept date, partitioning its wall clock into the graph build in the driver,
-        # the coverage-gate compute and the write (windows + commit). Stable format: CloudWatch
+        committed_at = time.monotonic()
+        since_last, last_commit_at = committed_at - last_commit_at, committed_at
+        return committed_at - write_started, since_last
+
+    def _write_date(prepared: _PreparedDate, stall_s: float) -> None:
+        """Write one prepared date in a commit of its own, and log its timings."""
+        write_s, _ = _commit([prepared])
+        # One line per kept date, partitioning its wall clock into the planning in the driver,
+        # the coverage gate and the write (blocks + commit). Stable format: CloudWatch
         # queries and the pipeline analysis key off it. `total` is build+gate+write, the date's
         # SERIAL-EQUIVALENT cost, so it stays comparable across modes however much was hidden.
-        nonlocal last_commit_at
-        last_commit_at = time.monotonic()
-        write_s = last_commit_at - write_started
         prepare_s = prepared.build_s + prepared.gate_s
         log.info(
-            "Stage timings roi=%s date=%s: build=%.1fs gate=%.1fs write=%.1fs total=%.1fs windows=%d mode=%s",
+            "Stage timings roi=%s date=%s: build=%.1fs gate=%.1fs write=%.1fs total=%.1fs windows=%d mode=blocks",
             roi_label,
             prepared.date,
             prepared.build_s,
@@ -866,7 +750,6 @@ def ingest_s2_roi_reflectance(
             write_s,
             prepare_s + write_s,
             len(prepared.windows),
-            "parallel" if overlap_window_writes else "sequential",
         )
         # What the overlap bought: `stall` is the preparation the write could not cover, `hidden`
         # the part it did. Emitted in BOTH modes — serially, every date stalls for its whole
@@ -880,55 +763,11 @@ def ingest_s2_roi_reflectance(
         )
 
     def _write_batch(batch: list[_PreparedDate], stall_s: float = 0.0) -> None:
-        """Write a batch of prepared dates: one dask compute, ONE commit.
-
-        The same retry contract as ``_write_date``, at batch granularity: the
-        batched write commits nothing on failure, so a retry re-runs the whole
-        batch cleanly from the graphs already prepared.
-        """
-        write_started = time.monotonic()
-        # The same evidence collection a single date's write gets. Without it a batch failure is
-        # classified from the codec exception alone, so a refusal reads as unreadable data: the
-        # batch burns its whole retry ladder, `_write_batch_or_isolate` recomputes every date in it
-        # singly, and only the per-date context finally sees the refusal — several full-batch
-        # recomputations, on every worker at once, during exactly the outage the budget exists to
-        # outlast.
-        #
-        # `date` names the span rather than a day, and `items` is empty: a batch has no single
-        # date's item list, and the objects a load aborted on are drained by the per-date ladder
-        # from a SEPARATE buffer that this must not empty.
-        with read_failure_context(
-            log,
-            roi=roi_label,
-            date=f"{batch[0].date}..{batch[-1].date}",
-            client=client,
-        ):
-            for attempt in store_write_retrying(log):
-                with attempt:
-                    days: list[tuple[xr.Dataset, list[tuple[int, int, int, int]]]] = []
-                    for p in batch:
-                        assert p.day_ds is not None, f"date {p.date} was skipped ({p.skip_reason}); not batchable"
-                        days.append((p.day_ds, p.windows))
-                    write_days_windows(
-                        reflectance_store,
-                        days,
-                        roi=roi,
-                        manifest=ingest_manifest,
-                        baselines={d: b for p in batch for d, b in p.baselines.items()},
-                        tile_id=roi_zarr_path,
-                        crs=roi.native_crs,
-                        chunks=INGEST_CHUNKS,
-                        parallel_windows=overlap_window_writes,
-                        s3_region=s3_region,
-                        granules=[p.granules for p in batch if p.granules is not None] if provenance else None,
-                    )
-        skipped.written()
-        # The batch's write is ONE compute, so a per-date write time does not exist as a
+        """Write a batch of prepared dates in ONE commit, and log its timings."""
+        write_s, total_s = _commit(batch)
+        # The batch's dates are written together, so a per-date write time does not exist as a
         # measurement: this line is the batched counterpart of `Stage timings` and analysis
-        # divides by n. build/gate are sums of the real per-date values.
-        nonlocal last_commit_at
-        committed_at = time.monotonic()
-        write_s, total_s, last_commit_at = committed_at - write_started, committed_at - last_commit_at, committed_at
+        # divides by n.
         prepare_s = sum(p.build_s + p.gate_s for p in batch)
         log.info(
             "Batch timings roi=%s dates=%s..%s n=%d: build=%.1fs gate=%.1fs write=%.1fs windows=%d "
@@ -944,9 +783,7 @@ def ingest_s2_roi_reflectance(
             prepare_s,
             # What the look-ahead bought: `stall` is the preparation the previous batch's write
             # could not cover. Unpipelined, every batch stalls for all of its preparation and
-            # hides none, so both modes read from one grep — and, as on the per-date line,
-            # `hidden` is bounded by the SERIAL prepare cost, never by a pipelined `prepare`
-            # figure inflated by contention.
+            # hides none, so both modes read from one grep.
             max(prepare_s - stall_s, 0.0),
             stall_s,
             # The batch's size in what the budget measures.
@@ -1079,15 +916,15 @@ def ingest_s2_roi_reflectance(
             another copy to try. Only when every copy has failed is the date given up, and that is
             recorded rather than swallowed.
 
-            Which copies step down is decided by ASKING THE CLUSTER what it aborted on, the
-            exception itself naming nothing. That collection is destructive and cluster-wide, so a
-            date failing while a concurrent date's read aborts can drain the other's evidence; the
+            Which copies step down is decided by what the pool's workers aborted on, the
+            exception itself naming nothing. That collection is destructive and covers every read in
+            flight, so a date failing while a concurrent date's read aborts can drain the other's evidence; the
             other date then attributes nothing and steps its whole ladder. That is the right
             direction for the race to fail — a lost attribution costs precision, a borrowed one
             would step down a tile that read.
             """
             nonlocal total_processed, total_filtered
-            if prepared.day_ds is None and prepared.read_error is None:
+            if prepared.day is None and prepared.read_error is None:
                 _record_skip(prepared)
                 return
             attempt: _PreparedDate = prepared
@@ -1109,10 +946,10 @@ def ingest_s2_roi_reflectance(
                         raise
                     exc = write_exc
 
-                hrefs = collect_aborted_hrefs(client)
+                hrefs = collect_aborted_hrefs()
                 # An href matching nothing in THIS date belongs to another date, or is a stale
-                # line from a failure already handled — the collection is cluster-wide and
-                # destructive, so both happen. An empty match therefore means "could not
+                # line from a failure already handled — the collection covers every date in
+                # flight and is destructive, so both happen. An empty match therefore means "could not
                 # attribute", not "no copies to try": passing the empty set on would step down
                 # nothing and record a recoverable date as permanently lost. `None` puts it back
                 # on the whole-date ladder.
@@ -1148,7 +985,7 @@ def ingest_s2_roi_reflectance(
                     "objects" if blamed else "whole-date",
                 )
                 attempt = _prepare_date(stepped_items)
-                if attempt.day_ds is None and attempt.read_error is None:
+                if attempt.day is None and attempt.read_error is None:
                     # The fallback copy was prepared and skipped on its own merits (it
                     # failed coverage, or reaches no live window). That is a legitimate
                     # skip, not a read failure, and must not be recorded as data loss.
@@ -1222,7 +1059,6 @@ def ingest_s2_roi_reflectance(
                 last_written_date,
             )
         total_seen += len(by_date)
-        prepare = _prepare_date
         if batch_dates > 1:
             # BATCHES ARE DECIDED HERE, before any date is prepared, from what each date will
             # write: its footprint against the live windows, which is geometry and reads nothing.
@@ -1242,22 +1078,18 @@ def ingest_s2_roi_reflectance(
                 for group in _group_by_budget(weights, batch_dates, batch_chunk_budget)
             ]
 
-            def prepare_group(group: list[tuple[list, list | None]]) -> list[_PreparedDate]:
-                """Prepare one batch's dates, in order, with the windows they were sized by."""
-                return [prepare(day_items, n) for day_items, n in group]
-
             supply = (
-                pipelined(groups, prepare_group)
+                pipelined(groups, _prepare_batch)
                 if pipeline_dates
                 # Unpipelined: prepare inline and report the whole preparation as stall,
                 # so the two modes stay comparable from one log line.
-                else ((lambda ps: (ps, sum(p.build_s + p.gate_s for p in ps)))(prepare_group(g)) for g in groups)
+                else ((lambda ps: (ps, sum(p.build_s + p.gate_s for p in ps)))(_prepare_batch(g)) for g in groups)
             )
             for prepared_group, stall_s in supply:
                 batch: list[_PreparedDate] = []
                 for prepared in prepared_group:
                     if prepared.read_error is not None:
-                        # Preparation could not read a source: no dataset to batch, and the
+                        # Preparation could not read a source: nothing to batch, and the
                         # duplicate ladder lives in the per-date consume — so hand it there rather
                         # than counting it filtered, which would record a recoverable date as gone
                         # without ever trying its older copy.
@@ -1272,7 +1104,7 @@ def ingest_s2_roi_reflectance(
                             batch, stall_s = [], 0.0
                         _consume(prepared, 0.0)
                         continue
-                    if prepared.day_ds is None:
+                    if prepared.day is None:
                         _record_skip(prepared)
                         continue
                     batch.append(prepared)
@@ -1282,15 +1114,19 @@ def ingest_s2_roi_reflectance(
             # The pipeline drains at each month boundary, since it lives inside one
             # _drive call: one unhidden preparation per month, not worth threading
             # the buffer across the streamed months.
-            for prepared, stall_s in pipelined(by_date.values(), prepare):
+            for prepared, stall_s in pipelined(by_date.values(), _prepare_date):
                 _consume(prepared, stall_s)
         else:
             for day_items in by_date.values():
-                prepared = prepare(day_items)
+                prepared = _prepare_date(day_items)
                 # Serially the driver waits out the whole preparation, so ALL of it is stall and
                 # none is hidden. Reporting 0.0 would print the serial baseline as a
                 # perfectly-hidden pipeline and make the two modes incomparable.
                 _consume(prepared, prepared.build_s + prepared.gate_s)
+
+    def _drive_on_current_tokens(items: list) -> None:
+        with pool.lending(tokens.current, adopt_sas_tokens):
+            _drive(items)
 
     if query_start_date > end_date:
         # The store already holds this window's last day, so every day in it is closed and there
@@ -1325,7 +1161,7 @@ def ingest_s2_roi_reflectance(
             mid_longitude=mid_longitude,
             log=log,
         ):
-            _drive(month_items)
+            _drive_on_current_tokens(month_items)
     else:
         # One query for the whole window, needing the SAME own-versus-query separation the
         # streamed path uses: asking for exactly [start, end] cannot return imagery that belongs
@@ -1349,7 +1185,7 @@ def ingest_s2_roi_reflectance(
         )
         owned = owned_items(normalize_to_solar_day(items, mid_longitude=mid_longitude), window)
         if owned:
-            _drive(owned)
+            _drive_on_current_tokens(owned)
 
     log.info("%d/%d dates passed coverage filter", total_processed, total_seen)
 

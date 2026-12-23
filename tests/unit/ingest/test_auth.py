@@ -391,6 +391,37 @@ def test_only_azure_hrefs_are_signed(token_service: Callable[..., _TokenService]
     assert service.calls == 0
 
 
+def test_a_worker_reads_on_the_token_it_was_lent(token_service: Callable[..., _TokenService]) -> None:
+    """One process asks the service; the ones reading for it adopt what it holds and ask nobody."""
+    service = token_service(45)
+    lent = auth.LentSasTokens()
+    lent.cover([_BLOB, _BLOB.replace("B02", "B03"), "s3://sentinel-cogs/B02.tif"])
+    tokens = lent.current()
+    assert list(tokens) == [_KEY] and service.calls == 1
+
+    auth._sas_tokens.clear()  # a worker process, which starts with nothing
+    auth._sas_records.clear()
+    auth.adopt_sas_tokens(tokens)
+    assert auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=1"
+    assert service.calls == 1
+
+
+def test_a_lent_token_is_renewed_by_its_owner_and_an_older_one_never_adopted(
+    token_service: Callable[..., _TokenService],
+) -> None:
+    service = token_service(5)  # always inside the renewal margin, so every asking renews
+    lent = auth.LentSasTokens()
+    lent.cover([_BLOB])
+    old, new = lent.current(), lent.current()
+    assert (old[_KEY][0], new[_KEY][0]) == ("sig=1", "sig=2")
+
+    auth._sas_tokens.clear()
+    auth.adopt_sas_tokens(new)
+    auth.adopt_sas_tokens(old)  # a block sent earlier can start later
+    assert auth.sign_azure_href(_BLOB) == f"{_BLOB}?sig=2"
+    assert service.calls == 2, "a worker near a token's expiry reads on it rather than asking for another"
+
+
 def test_a_fleet_shares_one_token(token_service: Callable[..., _TokenService]) -> None:
     """A worker that starts with no token adopts the one another worker fetched."""
     service = token_service(45)

@@ -64,7 +64,7 @@ from prefect.deployments import arun_deployment
 from prefect.runtime import flow_run as flow_run_ctx
 from pydantic import BaseModel
 
-from tessera_embeddings.config.ingest import IngestSettings
+from tessera_embeddings.config.ingest import IngestSettings, pool_processes
 from tessera_embeddings.config.paths import BucketPaths
 from tessera_embeddings.config.providers import S2Source
 from tessera_embeddings.config.time_windows import parse_time_window
@@ -301,6 +301,9 @@ def _write_ingest_marker(store_path: str, fingerprint: dict, *, get_credentials:
 # a single worker; the caller's max_workers stays the hard cap (quota).
 _WORKERS_PER_LIVE_CHUNK = 0.5
 _WORKERS_FLOOR = 10
+
+# S2's worker processes under ``use_local``, where the machine is a laptop and not sized to the cell.
+_LOCAL_PROCESSES = 4
 
 
 def _scaled_max_workers(live_chunks: int, settings: IngestSettings) -> int:
@@ -798,9 +801,6 @@ async def ingest_zone_year(
         "start_date": start_date,
         "end_date": end_date,
         "store_path": mosaic_base,
-        "min_workers": ingest_settings.floor_for(max_workers),
-        "max_workers": max_workers,
-        "use_local": use_local,
         "allow_ingest_code_mismatch": allow_ingest_code_mismatch,
         "provenance": ingest_settings.provenance,
         # The children open and CREATE the mosaic repos; without this they sign against the
@@ -815,11 +815,12 @@ async def ingest_zone_year(
     # earlier ones; the per-child suffix separates the S1 orbits from S2 within a cell.
     perf_cell = ingest_settings.perf_report_uri
     perf_base = f"{perf_cell.rstrip('/')}/{zone}-{year}" if perf_cell else None
-    # S1 runs NARROWER than S2, overriding the shared width in `common`. Its work is a fixed
+    # S1 runs NARROWER than S2. Its work is a fixed
     # fraction of S2's, so an equal fleet finishes early then holds quota it cannot use — and
     # quota is what limits concurrent cells, hence the campaign's schedule.
     s1_workers = _s1_max_workers(max_workers, ingest_settings)
-    log.info("Zone %s: S2 max_workers=%d, each S1 orbit max_workers=%d", zone, max_workers, s1_workers)
+    s2_processes = _LOCAL_PROCESSES if use_local else pool_processes(max_workers)
+    log.info("Zone %s: S2 processes=%d, each S1 orbit max_workers=%d", zone, s2_processes, s1_workers)
     # Stamped on every child so the terminal hooks can find them from this flow-run id alone
     # (see _CHILD_TAG_PREFIX). None outside a Prefect run — a direct .fn() call in tests
     # dispatches nothing worth sweeping.
@@ -835,11 +836,9 @@ async def ingest_zone_year(
                 **common,
                 "orbit": orbit,
                 "batch_days": ingest_settings.batch_days,
-                # Its OWN floor: `common` resolved against the S2 width, and an S1 orbit is a
-                # fraction of that, so inheriting it would request more workers than this leg
-                # was sized for and the fleet could never reach its minimum.
                 "min_workers": ingest_settings.floor_for(s1_workers),
                 "max_workers": s1_workers,
+                "use_local": use_local,
                 "perf_report_uri": f"{perf_base}/s1-{orbit}.html" if perf_base else None,
             },
             _leg_store(mosaic_base, orbit),
@@ -853,7 +852,7 @@ async def ingest_zone_year(
                 **common,
                 "min_valid_coverage": ingest_settings.min_valid_coverage,
                 "s2_sources": ingest_settings.s2_sources,
-                "perf_report_uri": f"{perf_base}/s2.html" if perf_base else None,
+                "processes": s2_processes,
             },
             _leg_store(mosaic_base, None),
         )

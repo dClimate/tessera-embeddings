@@ -10,7 +10,11 @@ adds:
   a read failure says why, so a failed block sends its whole chain, with the object it gave up on and
   the refusals GDAL only logged (:mod:`~tessera_embeddings.ingest.loader_failures`).
 * **An end to every wait.** A pool that finishes nothing for ``stall_timeout_s`` is killed, as is one
-  that lost a process. It is rebuilt once, for the caller's retry; the second loss is final.
+  that lost a process. It is rebuilt once, for the caller's retry; the second loss is final. A worker
+  whose starting process was killed exits by itself.
+* **Credentials that stay current.** Hundreds of processes asking a token service at once are refused,
+  so the starting process keeps the credential and each block takes the current one along
+  (:meth:`BlockPool.lending`).
 
 Workers are **spawned**, never forked: forking after icechunk and zarr have started their threads
 deadlocks the children.
@@ -36,6 +40,8 @@ from typing import Any
 import zarr
 
 from tessera_embeddings.config.environment import configure_gdal_environment
+from tessera_embeddings.config.fault_injection import hard_exit_after_flush
+from tessera_embeddings.errors import PoolClosedError
 from tessera_embeddings.ingest.loader_failures import (
     absorb_evidence,
     drain_local,
@@ -43,7 +49,7 @@ from tessera_embeddings.ingest.loader_failures import (
     keep_causes_picklable,
     read_local_refusals,
 )
-from tessera_embeddings.storage.shard_writer import terminate_pool
+from tessera_embeddings.utils import terminate_pool
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +93,14 @@ _POLL_S = 5.0
 
 class PoolLostError(RuntimeError):
     """The pool died or stalled, so every block in flight is lost and the write must be retried."""
+
+
+@dataclass(frozen=True)
+class _Loan:
+    """What every block takes along: see :meth:`BlockPool.lending`."""
+
+    current: Callable[[], Any]
+    adopt: Callable[[Any], None]
 
 
 @dataclass(frozen=True)
@@ -140,6 +154,7 @@ def _start_worker(all_started: threading.Barrier) -> None:
     Returns only once every worker has got here, which is what makes :meth:`BlockPool._start` start
     them all.
     """
+    threading.Thread(target=_exit_with_parent, name="parent-watch", daemon=True).start()
     configure_gdal_environment()
     zarr.config.set({"threading.max_workers": 1})
     install_capture()
@@ -147,8 +162,23 @@ def _start_worker(all_started: threading.Barrier) -> None:
     all_started.wait(_START_TIMEOUT_S)
 
 
-def _call(fn: Callable[[Any], Any], payload: Any) -> Any:  # noqa: ANN401
+def _exit_with_parent() -> None:
+    """End this worker when the process that started it dies without closing the pool.
+
+    A cancelled flow is SIGKILLed, so nothing of its own runs. Its workers would wait for work for
+    ever, holding open the output pipe that keeps the container, and its bill, alive.
+    """
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        parent.join()
+        hard_exit_after_flush(1, log=logger, message="The process that started this pool is gone; exiting")
+
+
+def _call(fn: Callable[[Any], Any], payload: Any, lent: tuple[Callable[[Any], None], Any] | None) -> Any:  # noqa: ANN401
     try:
+        if lent is not None:
+            adopt, value = lent
+            adopt(value)
         return fn(payload)
     except Exception as exc:
         return _capture_failure(exc)
@@ -188,6 +218,7 @@ class BlockPool:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _losses: int = field(default=0, init=False)
     _last_finish: float = field(default=0.0, init=False)
+    _loan: _Loan | None = field(default=None, init=False)
 
     def __enter__(self) -> BlockPool:
         """Start every worker."""
@@ -200,6 +231,22 @@ class BlockPool:
             executor, self._executor = self._executor, None
         if executor is not None:
             terminate_pool(executor)
+
+    @contextmanager
+    def lending(self, current: Callable[[], Any], adopt: Callable[[Any], None]) -> Generator[None]:
+        """Send ``current()`` with every block run inside, for the worker to ``adopt`` before it.
+
+        For what a read needs and a long run outlives, such as a source's token. ``current`` is called
+        in this process as each block is sent, from whichever thread sends it, so it must be cheap
+        while nothing changed. ``adopt`` is a module-level function. The loan is the whole pool's, so
+        enter this around every run that overlaps it, not once per thread. An error from ``adopt`` fails
+        its block; one from ``current`` ends the run at once, abandoning the blocks in flight.
+        """
+        before, self._loan = self._loan, _Loan(current, adopt)
+        try:
+            yield
+        finally:
+            self._loan = before
 
     def _start(self) -> ProcessPoolExecutor:
         if self.processes < 1:
@@ -244,12 +291,14 @@ class BlockPool:
         failure reports every object that would not read; then the first is raised.
 
         Raises:
-            PoolLostError: a worker died, or none finished a block for ``stall_timeout_s``.
+            PoolLostError: a worker died, or none finished a block for ``stall_timeout_s``. A retry
+                gets a new pool.
+            PoolClosedError: there is no pool, and there will not be one.
         """
         with self._lock:
             executor = self._executor
         if executor is None:
-            raise PoolLostError("the block pool is closed, or was lost twice")
+            raise PoolClosedError("the block pool is closed, or was lost twice")
         limit = max_in_flight or 2 * self.processes
         queue = iter(payloads)
         running: set[Future] = set()
@@ -286,9 +335,11 @@ class BlockPool:
         """Start payloads until ``limit`` are in flight or none are left."""
         if not running:
             self._last_finish = time.monotonic()  # idle until now, which is not a stall
+        loan = self._loan
         for payload in itertools.islice(queue, limit - len(running)):
+            lent = None if loan is None else (loan.adopt, loan.current())
             try:
-                running.add(executor.submit(_call, fn, payload))
+                running.add(executor.submit(_call, fn, payload, lent))
             except RuntimeError as exc:  # broken, or shut down by another caller that lost it
                 raise self._lose(executor, "it stopped accepting blocks") from exc
 

@@ -43,3 +43,11 @@ class ProviderRefusedReadsError(RuntimeError):
     Deliberately absent from the leg classifier's non-retryable set: waiting is the remedy, so a
     re-dispatch is exactly what it is asking for.
     """
+
+
+class PoolClosedError(RuntimeError):
+    """An ingest leg's worker pool is gone for good: closed, or lost a second time.
+
+    Never retried in place, since no pool is left to run anything. The leg fails and resumes from its
+    last commit.
+    """

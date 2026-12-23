@@ -26,7 +26,6 @@ import tessera_embeddings.orchestration.prefect.flows.run_global_campaign as cam
 import tessera_embeddings.orchestration.prefect.flows.tessera_embeddings as flows_mod
 from tessera_embeddings.orchestration.prefect.flows import _dask_lifecycle as dask_mod
 from tessera_embeddings.orchestration.prefect.flows.ingest_s1_roi_sar import ingest_s1_roi_sar
-from tessera_embeddings.orchestration.prefect.flows.ingest_s2_roi_reflectance import ingest_s2_roi_reflectance
 from tessera_embeddings.providers.aws.ray import RAY_DOWN_TIMEOUT_S
 
 _RUN_ID = "1cb5e1da-7454-4bd6-89f8-e20cd020dbaa"
@@ -134,7 +133,6 @@ def test_dask_hook_sweeps_by_the_flow_runs_tag(monkeypatch) -> None:
         (seq_mod.fill_zones_sequential_flow, lifecycle_mod.ray_cleanup_on_cancellation),
         (flows_mod.tessera_embeddings, lifecycle_mod.ray_cleanup_on_cancellation),
         # `ecs_cluster` tears down in a `finally` a hard cancel skips.
-        (ingest_s2_roi_reflectance, dask_mod.dask_cleanup_on_cancellation),
         (ingest_s1_roi_sar, dask_mod.dask_cleanup_on_cancellation),
         # Each dispatched child is an independent run that keeps writing and billing.
         (campaign_mod.run_global_campaign, campaign_mod._cancel_children_on_cancellation),

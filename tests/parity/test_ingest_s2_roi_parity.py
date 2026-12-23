@@ -1,8 +1,8 @@
 """Parity: S2 reflectance ingestion (Prefect flow vs domain function).
 
-Both call sites share a session-scoped LocalCluster; STAC HTTP
-responses are intercepted by ``pytest-recording`` against the
-cassette ``tests/fixtures/stac_cassettes/test_s2_roi_parity.yaml``.
+STAC HTTP responses are intercepted by ``pytest-recording`` against the
+cassette ``tests/fixtures/stac_cassettes/test_s2_roi_parity.yaml``, which
+is replayed from the start for each of the two runs.
 
 The actual COG pixel reads (``odc.stac.load`` → rasterio → GDAL curl)
 are NOT mocked — VCR sits at the Python HTTP layer; GDAL bypasses
@@ -21,8 +21,9 @@ import logging
 from pathlib import Path
 
 import pytest
-from dask.distributed import Client
+from vcr.cassette import Cassette
 
+from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.s2_roi import ingest_s2_roi_reflectance
 from tessera_embeddings.orchestration.prefect.flows import ingest_s2_roi_reflectance as flow_module
 from tests.parity.helpers import assert_zarr_equivalent, stage_quickstart_roi
@@ -32,6 +33,8 @@ CASSETTE_NAME = "test_s2_roi_parity"
 # Denver, CO. The fixture covers July 2024 — non-trivial S2
 # cloud coverage that exercises the cloud sort.
 DENVER_DATES = ("2024-07-01", "2024-07-31")
+#: The reads are over the network, so more processes than cores: they mostly wait.
+PROCESSES = 8
 
 
 @pytest.mark.parity
@@ -40,7 +43,7 @@ DENVER_DATES = ("2024-07-01", "2024-07-31")
 def test_s2_roi_parity(
     tmp_path: Path,
     fixture_quickstart_roi: Path,
-    parity_cluster: Client,
+    vcr: Cassette,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Domain function and Prefect flow produce identical S2 reflectance Zarrs."""
@@ -57,14 +60,15 @@ def test_s2_roi_parity(
     domain_log = logging.getLogger("parity-s2-domain")
     domain_log.setLevel(logging.INFO)
     domain_log.addHandler(logging.StreamHandler())
-    domain_result = ingest_s2_roi_reflectance(
-        roi_zarr_path=str(roi_zarr),
-        start_date=DENVER_DATES[0],
-        end_date=DENVER_DATES[1],
-        store_path=str(domain_store),
-        client=parity_cluster,
-        log=domain_log,
-    )
+    with BlockPool(PROCESSES) as pool:
+        domain_result = ingest_s2_roi_reflectance(
+            roi_zarr_path=str(roi_zarr),
+            start_date=DENVER_DATES[0],
+            end_date=DENVER_DATES[1],
+            store_path=str(domain_store),
+            pool=pool,
+            log=domain_log,
+        )
     assert domain_result.status == "success", (
         f"Domain ingest produced no output (result={domain_result}). "
         f"This usually means every date got rejected by the SCL coverage "
@@ -72,17 +76,15 @@ def test_s2_roi_parity(
     )
 
     # Flow path. We bypass the @flow wrapper via .fn so tests don't
-    # need a flow run; the body around our domain function is one
-    # concrete provider-selection branch (use_local) plus the task
-    # shell's submission to that cluster (run_on_cluster). Both paths
-    # eventually land in ingest_s2_roi_reflectance, so .fn-bypass is
-    # faithful to the production code path.
+    # need a flow run; the body is the task shell, which starts its own
+    # pool and calls the same domain function.
+    vcr.rewind()
     flow_module.ingest_s2_roi_reflectance.fn(  # type: ignore[attr-defined]
         roi_zarr_path=str(roi_zarr),
         start_date=DENVER_DATES[0],
         end_date=DENVER_DATES[1],
         store_path=str(flow_store),
-        use_local=True,
+        processes=PROCESSES,
     )
 
     # Both stores must materialise
@@ -91,8 +93,4 @@ def test_s2_roi_parity(
     assert domain_zarr.exists(), f"Domain output missing: {domain_zarr}"
     assert flow_zarr.exists(), f"Flow output missing: {flow_zarr}"
 
-    # Compare with float32-ULP tolerance — odc.stac.load can produce
-    # bit-different floats across runs due to threading-order effects
-    # in baseline corrections. Strict equality is too tight for a
-    # parity check; correctness is what we're after.
-    assert_zarr_equivalent(domain_zarr, flow_zarr, rtol=1e-6, atol=1e-6)
+    assert_zarr_equivalent(domain_zarr, flow_zarr)

@@ -1,7 +1,9 @@
 """Prefect task shells for ingest domain functions.
 
-Each shell pulls ``client`` and ``log`` from Prefect / Dask context, delegates to the domain
-function, and converts the dataclass result to a dict at the boundary.
+Each shell gathers what the domain function cannot make for itself (the logger, the credentials, and
+its workers), delegates to it, and converts the dataclass result to a dict at the boundary. The optical
+shell runs in the flow's own process and starts a pool of worker processes beside it. The radar shell
+runs on a Dask worker and takes the client from context.
 
 This file is one of the few places in the package that imports from :mod:`prefect`. Domain
 modules under ``ingest/`` never do.
@@ -18,9 +20,10 @@ from dask.distributed import get_client  # noqa: TID251 — task shells fetch th
 from prefect import get_run_logger, task
 
 from tessera_embeddings.config.ingest import INGEST_MANIFEST_SPLIT
+from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool
 from tessera_embeddings.ingest.roi_processing import DEFAULT_MIN_VALID_COVERAGE
 from tessera_embeddings.ingest.s1_roi import S1Orbit, ingest_s1_roi_sar
-from tessera_embeddings.ingest.s2_roi import ingest_s2_roi_reflectance
+from tessera_embeddings.ingest.s2_roi import BATCH_BLOCKS_PER_PROCESS, ingest_s2_roi_reflectance
 from tessera_embeddings.storage.zarr_store import StorageOptions, credentials_provider, manifest_split
 
 
@@ -37,18 +40,19 @@ def process_roi_reflectance(
     s2_sources: dict[int, tuple[str, str]] | None = None,
     storage_options: StorageOptions = None,
     stream_stac_monthly: bool = True,
-    overlap_window_writes: bool = True,
-    pipeline_dates: bool = False,
+    pipeline_dates: bool = True,
     # ``int | None``, not ``int``: None is the value that means "the default cap"
     # (config.ingest.AUTO_BATCH_DATES), so an ``int``-annotated shell defaulting to 1 cannot
     # express it and pins any caller that omits the flag to never batching.
     batch_dates: int | None = None,
-    batch_chunk_budget: int | None = None,
+    batch_blocks_per_process: int = BATCH_BLOCKS_PER_PROCESS,
     allow_ingest_code_mismatch: bool = False,
     provenance: bool = False,
     s3_region: str | None = None,
+    processes: int,
+    worker_env_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Prefect task: ingest S2 reflectance for one ROI.
+    """Prefect task: ingest S2 reflectance for one ROI, on ``processes`` worker processes it starts.
 
     Returns the domain dataclass as a dict (Prefect's UI displays dicts cleanly).
 
@@ -63,13 +67,18 @@ def process_roi_reflectance(
     # it. The ROI's fsspec options default the same way, because a plain zarr read does not
     # travel on the Icechunk callback either.
     cred_provider_cm: Any = nullcontext()
+    worker_env_cm: Any = nullcontext({})
     if store_path.startswith("s3://"):
         from tessera_embeddings.providers.aws.credentials import (
             iam_icechunk_credentials,
             iam_s3_storage_options,
+            shared_role_credentials,
         )
 
         cred_provider_cm = credentials_provider(iam_icechunk_credentials)
+        # Every worker resolves the role for itself, through the callables above. This process does it
+        # once for all of them: the endpoint refuses hundreds of processes asking together.
+        worker_env_cm = shared_role_credentials()
         if storage_options is None and roi_zarr_path.startswith("s3://"):
             # The CALLABLE, not its result: a role credential resolved once here is a
             # snapshot and an S2 leg outlives it (see the radar task's note).
@@ -77,28 +86,29 @@ def process_roi_reflectance(
 
     # Shard the mosaic's manifests: the store is created and appended to entirely
     # within this call, so create and every later append see the same config.
-    with cred_provider_cm, manifest_split(INGEST_MANIFEST_SPLIT):
-        result = ingest_s2_roi_reflectance(
-            roi_zarr_path=roi_zarr_path,
-            start_date=start_date,
-            end_date=end_date,
-            store_path=store_path,
-            client=get_client(),
-            min_valid_coverage=min_valid_coverage,
-            provider=provider,
-            collection=collection,
-            s2_sources=s2_sources,
-            log=get_run_logger(),
-            storage_options=storage_options,
-            stream_stac_monthly=stream_stac_monthly,
-            overlap_window_writes=overlap_window_writes,
-            pipeline_dates=pipeline_dates,
-            s3_region=s3_region,
-            batch_dates=batch_dates,
-            batch_chunk_budget=batch_chunk_budget,
-            allow_ingest_code_mismatch=allow_ingest_code_mismatch,
-            provenance=provenance,
-        )
+    with cred_provider_cm, manifest_split(INGEST_MANIFEST_SPLIT), worker_env_cm as worker_env:
+        env = {**WORKER_ENV, **worker_env, **(worker_env_overrides or {})}
+        with BlockPool(processes, env=env) as pool:
+            result = ingest_s2_roi_reflectance(
+                roi_zarr_path=roi_zarr_path,
+                start_date=start_date,
+                end_date=end_date,
+                store_path=store_path,
+                pool=pool,
+                min_valid_coverage=min_valid_coverage,
+                provider=provider,
+                collection=collection,
+                s2_sources=s2_sources,
+                log=get_run_logger(),
+                storage_options=storage_options,
+                stream_stac_monthly=stream_stac_monthly,
+                pipeline_dates=pipeline_dates,
+                s3_region=s3_region,
+                batch_dates=batch_dates,
+                batch_blocks_per_process=batch_blocks_per_process,
+                allow_ingest_code_mismatch=allow_ingest_code_mismatch,
+                provenance=provenance,
+            )
     return asdict(result)
 
 

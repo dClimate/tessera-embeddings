@@ -220,18 +220,16 @@ def test_perf_report_uri_scoped_by_cell_then_child(wired, monkeypatch):
     """The base URI is scoped by (zone, year) FIRST, then per child.
 
     run-global-campaign hands the same IngestSettings to every cell, so a
-    base-only path would have concurrent cells racing on one s2.html and later
-    cells silently overwriting earlier ones.
+    base-only path would have concurrent cells racing on one report and later
+    cells silently overwriting earlier ones. Radar only: a report is of a Dask cluster.
     """
     monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
     _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(perf_report_uri="s3://in/perf/"))
 
     params = [p for _, p in wired["arun"]]
-    s2 = next(p for p in params if "min_valid_coverage" in p)
     s1 = next(p for p in params if "orbit" in p)
     # zone 33N / year 2025 (see _run's defaults) separates the cells.
-    assert s2["perf_report_uri"] == "s3://in/perf/33N-2025/s2.html"
     assert s1["perf_report_uri"] == "s3://in/perf/33N-2025/s1-ascending.html"
 
 
@@ -291,7 +289,8 @@ def test_coverage_failure_leaves_no_marker(wired, monkeypatch):
 
 
 class TestChunkScaledWorkers:
-    """Cropped cells size their Dask fleet from live chunks, not zone extent.
+    """Cropped cells size their legs from live chunks, not zone extent: S1 in Dask workers, S2 in
+    three processes for each worker it used to get.
 
     The 03S incident: a 4-tile zone hit the 50-worker ceiling because the fleet
     was sized for a full-extent mosaic. With writes cropped to live windows the
@@ -317,13 +316,13 @@ class TestChunkScaledWorkers:
         monkeypatch.setattr(mod, "live_chunk_count", land_mask.live_chunk_count)
         wired["arun"].clear()  # the fixture accumulates; a test may dispatch more than once
         _run(ingest_settings=mod.IngestSettings(**settings_kwargs), s1_orbit="ascending")
-        # Dispatch order is S1 orbits then S2, so the LAST entry is always S2's width.
-        return [p["max_workers"] for _, p in wired["arun"]]
+        s1, s2 = (p for _, p in wired["arun"])  # dispatched S1 orbits first, then S2
+        return s1["max_workers"], s2["processes"]
 
     def test_sparse_zone_gets_the_floor_not_the_ceiling(self, wired, monkeypatch):
         # 03S in miniature: 4 live tiles in one 4096-chunk -> 1 chunk -> floor(10).
         s1, s2 = self._dispatch(wired, monkeypatch, tile_live=[[True, True], [True, True]])
-        assert s2 == 10
+        assert s2 == 30
         # S1 takes its fraction of that, which on a tiny zone is a couple of workers. A
         # fixed S1 width would have exceeded S2's own fleet here.
         assert s1 == 2
@@ -332,7 +331,7 @@ class TestChunkScaledWorkers:
 
         tiles = np.ones((40, 40), dtype=bool)  # 400 live chunks -> 200 > cap
         s1, s2 = self._dispatch(wired, monkeypatch, tile_live=tiles, max_workers=37)
-        assert s2 == 37
+        assert s2 == 37 * 3
         assert s1 == 8  # round(37 * 0.22)
 
     def test_mid_zone_scales_half_worker_per_chunk(self, wired, monkeypatch):
@@ -340,8 +339,13 @@ class TestChunkScaledWorkers:
         tiles = np.zeros((20, 20), dtype=bool)
         tiles[::2, ::2] = True  # every 2x2 tile block live -> all 100 chunks live
         s1, s2 = self._dispatch(wired, monkeypatch, tile_live=tiles, max_workers=200)
-        assert s2 == 50
+        assert s2 == 150
         assert s1 == 11
+
+    def test_no_leg_asks_for_more_processes_than_one_box_was_measured_to_use(self, wired, monkeypatch):
+        tiles = np.ones((40, 40), dtype=bool)
+        _, s2 = self._dispatch(wired, monkeypatch, tile_live=tiles, max_workers=200)
+        assert s2 == 288
 
     def test_s1_is_never_wider_than_s2_nor_below_min_workers(self, wired, monkeypatch):
         """The two clamps that keep a narrow S2 fleet from being out-sized by its S1 pair.
@@ -351,7 +355,7 @@ class TestChunkScaledWorkers:
         """
         tiles = [[True, True], [True, True]]  # smallest zone: S2 lands on the floor
         s1, s2 = self._dispatch(wired, monkeypatch, tile_live=tiles, s1_worker_fraction=1.0)
-        assert s1 == s2, "fraction 1.0 must give parity, never more"
+        assert s1 * 3 == s2, "fraction 1.0 must give parity, never more"
         s1, s2 = self._dispatch(wired, monkeypatch, tile_live=tiles, min_workers=6, s1_worker_fraction=0.01)
         assert s1 == 6, "a tiny fraction must still respect min_workers"
 

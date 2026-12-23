@@ -25,6 +25,7 @@ import ast
 import collections
 import contextlib
 import functools
+import pickle
 import re
 import threading
 import urllib.error
@@ -44,7 +45,7 @@ import zarr.storage
 from affine import Affine
 from odc.geo.geobox import GeoBox
 
-from tessera_embeddings.ingest.roi import read_roi_mask, resolve_storage_options
+from tessera_embeddings.ingest.roi import RoiMask, read_roi_mask, resolve_storage_options
 from tessera_embeddings.ingest.roi_processing import apply_roi_mask
 from tessera_embeddings.providers.aws.credentials import _resolve_iam_credentials, iam_s3_storage_options
 from tessera_embeddings.storage.manifest import IngestManifest
@@ -91,42 +92,19 @@ class TestTheCallersPassAProviderAndReResolve:
             "calling it here freezes the credential for the whole leg — the original defect"
         )
 
-    def test_the_optical_path_rebuilds_its_mask_per_date(self) -> None:
-        """One graph reused across a leg carries one credential across a leg.
-
-        Checked by CONTAINMENT: the read must be inside the per-date function, not merely
-        present in the file, since the leg-entry read for the pixel total is legitimate.
-        """
-        tree = ast.parse((_SRC / "ingest" / "s2_roi.py").read_text())
-        prepare = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("_prepare_date")
-        )
-        reads = [
-            node
-            for node in ast.walk(prepare)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "read_roi_mask"
-        ]
-        assert reads, "the per-date path must build its own mask graph, not reuse the leg's"
-        for call in reads:
-            assert any(kw.arg == "storage_options" for kw in call.keywords), (
-                f"the per-date mask read at line {call.lineno} must pass storage_options — "
-                "without them fsspec resolves the environment, which holds the SOURCE token"
-            )
-
     def test_no_mask_read_omits_storage_options(self) -> None:
         """A read with no options resolves the poisoned environment and eventually fails."""
-        offenders = []
+        offenders, reads = [], set()
         for module in ("s1_roi.py", "s2_roi.py"):
             tree = ast.parse((_SRC / "ingest" / module).read_text())
             for node in ast.walk(tree):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("read_roi_mask", "RoiMask")):
                     continue
-                if node.func.id != "read_roi_mask":
-                    continue
-                if not any(kw.arg == "storage_options" for kw in node.keywords):
+                reads.add(module)
+                given = [getattr(value, "id", None) for value in [*node.args, *(kw.value for kw in node.keywords)]]
+                if "storage_options" not in given:
                     offenders.append(f"{module}:{node.lineno}")
+        assert reads == {"s1_roi.py", "s2_roi.py"}, "a sensor reads its mask some other way; this checks nothing"
         assert not offenders, f"mask read(s) with no storage_options: {offenders}"
 
 
@@ -344,11 +322,11 @@ def test_the_closure_survives_a_process_based_scheduler(process_client, roi_on_s
 
 
 # ---------------------------------------------------------------------------
-# 4. Both sensors read through the one reader (section C runs it under expiry once, via radar)
+# 4. The radar leg reads through the lazy reader. The optical leg reads block by block, with RoiMask.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("module", ["s1_roi.py", "s2_roi.py"])
+@pytest.mark.parametrize("module", ["s1_roi.py"])
 def test_each_sensor_reads_through_the_one_fixed_reader(module: str) -> None:
     """Neither sensor may build a mask any other way.
 
@@ -372,7 +350,7 @@ def test_each_sensor_reads_through_the_one_fixed_reader(module: str) -> None:
     assert reads, f"{module} no longer reads the ROI mask; this test is checking nothing"
 
 
-@pytest.mark.parametrize("module", ["s1_roi.py", "s2_roi.py"])
+@pytest.mark.parametrize("module", ["s1_roi.py"])
 def test_no_sensor_freezes_its_mask_by_persisting_it(module: str) -> None:
     """``persist()`` on the mask would resolve every block's credential at persist time.
 
@@ -626,6 +604,18 @@ def test_the_radar_masking_step_survives_a_credential_that_expired_after_graph_b
     assert int(masked["band"].sum().compute()) == 7 * 64, "the mask read returned the wrong pixels"
     assert door.signed_by, "the compute made no S3 request; the test proves nothing"
     assert not door.expired & set(door.signed_by), "the radar masking step presented a graph-build credential"
+
+
+def test_a_block_reads_its_mask_on_a_credential_resolved_for_that_read(role_only_s3) -> None:
+    """One ``RoiMask`` serves a whole leg, in processes that outlive any credential."""
+    door = role_only_s3
+    mask = pickle.loads(pickle.dumps(RoiMask("s3://test-bucket/roi.zarr", iam_s3_storage_options)))
+    assert mask.read((0, 4, 0, 8)).all()
+    for _ in range(2):
+        _expire_everything_resolved_so_far(door)
+        assert mask.read((4, 8, 0, 4)).shape == (4, 4)
+        assert door.signed_by and not door.expired & set(door.signed_by)
+        assert SOURCE_KEY not in door.signed_by
 
 
 def test_a_second_compute_of_one_graph_re_resolves_again(role_only_s3) -> None:

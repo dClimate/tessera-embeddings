@@ -3,8 +3,8 @@
 ``pipeline_dates`` moves WHEN a date is prepared, and nothing else: the same
 dates must be written, in the same order, with the same counters, and a failure
 must still reach the caller. Everything outside the loop is stubbed here — the
-STAC query, the band load, the ROI store, the write — so what these tests
-actually exercise is the loop, the gate's dask arithmetic, and the two log lines
+STAC query, the plan, the pixel reads, the ROI store, the write — so what these tests
+actually exercise is the loop, the gate's arithmetic, and the two log lines
 the A/B is read from.
 
 Every behavioural test runs under BOTH modes against the same literal
@@ -14,28 +14,28 @@ both modes the same way still fails.
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import re
+import threading
 import time
+from dataclasses import dataclass
 from itertools import pairwise
 from types import SimpleNamespace
 
-import dask
-import dask.array as da
 import numpy as np
 import pytest
-import xarray as xr
 from tenacity import Retrying, stop_after_attempt
 
-from tessera_embeddings.config.ingest import SOURCE_INDEX_VAR
-from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest import live_windows as live_windows_mod
 from tessera_embeddings.ingest import provenance, roi_processing, s2_roi
+from tessera_embeddings.ingest.block_load import DayPlan
 from tessera_embeddings.ingest.provenance import FUSION_POSITION, stamp_fusion_positions
 from tessera_embeddings.ingest.stac import HeterogeneousProducerError
 from tessera_embeddings.storage.zarr_store import store_write_retrying
 from tests.stac_items import fake_stac_item
+from tests.unit.in_process_pool import InProcessPool
 
 
 @pytest.fixture(autouse=True)
@@ -62,8 +62,6 @@ BOTH_MODES = pytest.mark.parametrize("pipeline_dates", [False, True], ids=["seri
 SERIAL_ONLY = pytest.mark.parametrize("pipeline_dates", [False], ids=["serial"])
 
 SIZE = 8
-VALID_CLASS = next(c for c in range(12) if c not in S2_SCL_INVALID_CLASSES)
-INVALID_CLASS = sorted(S2_SCL_INVALID_CLASSES)[0]
 COVERAGE_THRESHOLD = 50.0
 
 _ROI = SimpleNamespace(
@@ -75,56 +73,27 @@ _ROI = SimpleNamespace(
 )
 
 
-class _FakeClient:
-    """Identity ``persist``, so the gate's reduce runs on dask's local scheduler.
+@dataclass(frozen=True)
+class _Block:
+    """One planned block, which knows whether its scene classification is clear or all cloud."""
 
-    This does not stub the gate itself — its validity arithmetic really executes.
-    Only the hand-off to a distributed scheduler is replaced.
-    """
-
-    @staticmethod
-    def persist(obj):
-        return obj
-
-    @staticmethod
-    def compute(obj):
-        """The cropped gate submits its reduce explicitly; hand back a local future."""
-        return SimpleNamespace(result=obj.compute)
-
-    @staticmethod
-    def scheduler_info():
-        """One worker, so a run given no batch budget derives one worker's worth."""
-        return {"workers": {"inproc://fake": {}}}
-
-    @staticmethod
-    def register_plugin(_plugin):
-        """Accept the plugin. A worker's ``setup`` is what installs the rescues on a real
-        cluster; here the in-process install has already run, which is what ``run`` reports.
-        """
-        return None
-
-    @staticmethod
-    def run(fn, *args, **kwargs):
-        """Answer for one worker by really calling ``fn`` in this process.
-
-        Faithful rather than convenient: the leg now refuses to start unless every worker
-        confirms the rescues are installed, so a stub that ignored this would assert a fleet
-        state nothing had established.
-        """
-        return {"inproc://fake": fn(*args, **kwargs)}
+    window: tuple[int, int, int, int]
+    valid: bool
+    cost: int = 1
 
 
-def _day_ds(date: str, *, valid: bool) -> xr.Dataset:
-    """One date's toy mosaic: one reflectance band plus the SCL the gate reads."""
-    scl = np.full((1, SIZE, SIZE), VALID_CLASS if valid else INVALID_CLASS, dtype="uint8")
-    blue = np.arange(SIZE * SIZE, dtype="uint16").reshape(1, SIZE, SIZE)
-    return xr.Dataset(
-        {
-            "blue": (("time", "northing", "easting"), da.from_array(blue, chunks=(1, SIZE, SIZE))),
-            "scl": (("time", "northing", "easting"), da.from_array(scl, chunks=(1, SIZE, SIZE))),
-        },
-        coords={"time": [np.datetime64(f"{date}T10:00:00", "ns")]},
-    )
+def _area(window: tuple[int, int, int, int]) -> int:
+    y0, y1, x0, x1 = window
+    return (y1 - y0) * (x1 - x0)
+
+
+def _count_roi(job) -> int:
+    """The worker's job over an ROI that is land everywhere."""
+    return _area(job[1])
+
+
+def _count_valid(job) -> int:
+    return _area(job.block.window) * job.block.valid
 
 
 class _Run:
@@ -137,6 +106,10 @@ class _Run:
         self.load_started: dict[str, float] = {}
         self.write_ended: dict[str, float] = {}
         self.attempts: list[str] = []
+        #: The dates of each write attempt, one list a commit.
+        self.commits: list[list[str]] = []
+        #: Date -> the windows it was planned, and so gated and written, over.
+        self.planned_windows: dict[str, list] = {}
         #: Date -> the provenance granule list its write carried.
         self.granules: dict[str, str | None] = {}
 
@@ -184,7 +157,7 @@ def run_ingest(monkeypatch):
         pipeline_dates: bool,
         fail_on: str | None = None,
         fail_with: str | None = None,
-        load_raises: BaseException | None = None,
+        plan_raises: BaseException | None = None,
         write_s: float = 0.0,
         log: logging.Logger | None = None,
         existing_dates: set[str] | None = None,
@@ -194,27 +167,20 @@ def run_ingest(monkeypatch):
         run = _Run()
         runs.append(run)  # so a test can inspect a run whose write raised
 
-        def load_stac_items(day_items, **kwargs):
-            if load_raises is not None:
-                raise load_raises
+        def plan_day(day_items, spec, _geobox, windows):
+            if plan_raises is not None:
+                raise plan_raises
             date = day_items[0].datetime.strftime("%Y-%m-%d")
             run.load_started[date] = time.monotonic()
             run.loaded.append(date)
-            ds = _day_ds(date, valid=dates[date])
-            if kwargs.get("source_index"):
-                # What the real loader does with the record on: stamp what it fused, add the band.
+            run.planned_windows[date] = list(windows)
+            if spec.source_index:
+                # What the real planner does with the record on: stamp what it fuses.
                 stamp_fusion_positions(day_items, day_items)
-                ds[SOURCE_INDEX_VAR] = xr.ones_like(ds["blue"])
-            return ds
+            blocks = tuple(_Block(w, valid=dates[date]) for w in windows)
+            return DayPlan(datetime.date.fromisoformat(date), blocks, {"blue": np.dtype("uint16")})
 
-        def _record_write(day_ds) -> None:
-            """The write stub's whole behaviour, shared by every writer it stands in for.
-
-            Kept in one place because the pipeline tests measure WHEN a write starts and
-            ends; a second copy that forgot ``write_s`` would silently stop testing the
-            overlap this module exists to check.
-            """
-            date = str(day_ds.time.dt.date.values[0])
+        def _record_write(date: str) -> None:
             run.attempts.append(date)
             if date == fail_on:
                 raise RuntimeError(fail_with or f"write of {date} failed")
@@ -222,34 +188,28 @@ def run_ingest(monkeypatch):
             run.written.append(date)
             run.write_ended[date] = time.monotonic()
 
-        def write_day_windows(_store, day_ds, _windows, **kwargs):
-            _record_write(day_ds)
-            run.granules[str(day_ds.time.dt.date.values[0])] = kwargs.get("granules")
-
-        def write_days_windows(_store, days, **kwargs):
-            # The batched writer takes (day_ds, windows) pairs; each still counts as its
-            # own write, which is what the one-commit-per-date accounting assumes.
-            lists = kwargs.get("granules") or [None] * len(days)
-            for (day_ds, _windows), granules in zip(days, lists, strict=True):
-                _record_write(day_ds)
-                run.granules[str(day_ds.time.dt.date.values[0])] = granules
+        def write_days_blocks(_target, days, _pool, _read):
+            run.commits.append([day.date for day in days])
+            for day in days:  # each counts as its own write, which the timing assertions assume
+                _record_write(day.date)
+                run.granules[day.date] = day.granules
 
         monkeypatch.setattr(
             s2_roi, "query_stac_items", lambda **_kwargs: (catalogue or [fake_stac_item(d) for d in dates], {})
         )
-        monkeypatch.setattr(s2_roi, "load_stac_items", load_stac_items)
+        monkeypatch.setattr(s2_roi, "plan_day", plan_day)
+        monkeypatch.setattr(s2_roi, "count_roi", _count_roi)
+        monkeypatch.setattr(s2_roi, "count_valid_in_roi", _count_valid)
         # What the store already holds. Default empty — a fresh ingest — but a test can
         # populate it to stand a run up over an existing store, which is what a resume is.
         monkeypatch.setattr(s2_roi, "get_existing_dates", lambda *_a, **_k: set(existing_dates or ()))
         monkeypatch.setattr(s2_roi, "read_roi_metadata", lambda *_a, **_k: _ROI)
-        monkeypatch.setattr(s2_roi, "read_roi_mask", lambda *_a, **_k: da.ones((SIZE, SIZE), dtype=bool))
         monkeypatch.setattr(
             s2_roi,
             "IngestManifest",
             SimpleNamespace(from_roi_store=lambda _p, **kw: SimpleNamespace(s2_source=kw["s2_source"])),
         )
-        monkeypatch.setattr(s2_roi, "write_day_windows", write_day_windows)
-        monkeypatch.setattr(s2_roi, "write_days_windows", write_days_windows)
+        monkeypatch.setattr(s2_roi, "write_days_blocks", write_days_blocks)
 
         run.result = s2_roi.ingest_s2_roi_reflectance(
             roi_zarr_path="memory://roi.zarr",
@@ -258,7 +218,7 @@ def run_ingest(monkeypatch):
             start_date=ingest_kwargs.pop("start_date", min(dates)),
             end_date=ingest_kwargs.pop("end_date", max(dates)),
             store_path="memory://store",
-            client=_FakeClient(),
+            pool=InProcessPool(),
             min_valid_coverage=COVERAGE_THRESHOLD,
             log=log,
             stream_stac_monthly=False,
@@ -272,9 +232,7 @@ def run_ingest(monkeypatch):
         return run
 
     _run.runs = runs  # type: ignore[attr-defined]
-    # The gate's reduce is a few 8x8 blocks; a thread pool per compute costs more than it does.
-    with dask.config.set(scheduler="synchronous"):
-        yield _run
+    return _run
 
 
 # A run of gate failures between two kept dates: the case where the pipeline is
@@ -360,8 +318,7 @@ def test_the_next_date_is_prepared_during_the_current_write(run_ingest):
     assert not any(overlaps[False]), "serial mode overlapped a preparation with a write"
 
 
-@pytest.mark.parametrize("overlapped", [False, True], ids=["sequential-writes", "overlapped-writes"])
-def test_per_date_narrowing_is_priced_like_the_run(run_ingest, monkeypatch, overlapped: bool):
+def test_per_date_narrowing_is_priced_like_the_run(run_ingest, monkeypatch):
     """The run's window price must reach the per-date re-merge, not stop at the run.
 
     The two merges answer the same question — is this window boundary worth the dead
@@ -382,17 +339,8 @@ def test_per_date_narrowing_is_priced_like_the_run(run_ingest, monkeypatch, over
 
     monkeypatch.setattr(live_windows_mod, "live_windows_for_mask", fake_live_windows_for_mask)
     monkeypatch.setattr(s2_roi, "windows_for_date", fake_windows_for_date)
-    monkeypatch.setattr(s2_roi, "write_day_windows", lambda *_a, **_k: None)
-    monkeypatch.setattr(s2_roi, "write_days_windows", lambda *_a, **_k: None)
-
-    run_ingest(
-        dict.fromkeys(["2024-01-01"], True),
-        pipeline_dates=False,
-        overlap_window_writes=overlapped,
-    )
-    expected = (
-        live_windows_mod.WINDOW_COST_IN_CHUNKS_OVERLAPPED if overlapped else live_windows_mod.WINDOW_COST_IN_CHUNKS
-    )
+    run_ingest({"2024-01-01": True}, pipeline_dates=False)
+    expected = live_windows_mod.WINDOW_COST_IN_CHUNKS_OVERLAPPED
     assert seen == {"run": expected, "date": expected}
 
 
@@ -402,17 +350,15 @@ def test_the_gate_counts_over_the_dates_own_windows(run_ingest, monkeypatch, bat
     """The gate's numerator runs over exactly the windows the date writes, an empty list included.
 
     Every window must reach it, or the count falls short. An empty footprint must reach it AS an
-    empty list: it counts zero, so the date is recorded as a coverage skip, where ``None`` would
-    fall back to the full window set and the date's all-valid SCL would pass the gate.
+    empty list: it counts zero, so the date is recorded as a coverage skip, where the run's full
+    window set would let the date's all-valid SCL pass the gate.
     """
     narrowed = [SimpleNamespace(y0=y0, y1=y1, x0=0, x1=SIZE) for y0, y1 in rows]
     monkeypatch.setattr(s2_roi, "windows_for_date", lambda *_a, **_k: narrowed)
-    gated, real = [], s2_roi._coverage_from_scl
-    monkeypatch.setattr(s2_roi, "_coverage_from_scl", lambda *a, **k: gated.append(k["windows"]) or real(*a, **k))
     reasons: list[str | None] = []
     monkeypatch.setattr(s2_roi.SkippedDays, "record", lambda _self, _day, _items, reason: reasons.append(reason))
     run = run_ingest({"2024-01-01": True}, pipeline_dates=False, batch_dates=batch_dates)
-    assert gated == [[(w.y0, w.y1, w.x0, w.x1) for w in narrowed]]
+    assert run.planned_windows == {"2024-01-01": [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]}
     assert (run.written, reasons) == ((["2024-01-01"], []) if rows else ([], ["coverage"]))
 
 
@@ -519,17 +465,18 @@ def test_dense_dates_are_written_at_once_and_prepared_one_ahead(run_ingest, monk
 
 
 @pytest.mark.parametrize(
-    ("chunks", "budget", "sizes"),
+    ("chunks", "batching", "sizes"),
     [
-        ([20, 1, 1], None, [1, 2]),  # no budget passed: one worker's budget, so a dense date writes alone
-        ([1, 0, 1, 1, 1, 1], None, [4, 1]),  # a date reaching no live window rides along without a slot
-        ([1, 1, 1, 1, 1], 10, [4, 1]),  # sparse dates fill a batch to the cap
-        ([2, 2, 3, 1, 1], 5, [2, 3]),  # a date that would cross the budget closes the batch first
-        ([1, 9, 1, 1], 5, [1, 1, 2]),  # a date over the budget on its own writes alone
+        ([20, 1, 1], {}, [1, 2]),  # one process's default budget: a dense date writes alone
+        ([1, 1, 1, 1, 1], {}, [4, 1]),  # and four blocks fill it
+        ([1, 0, 1, 1, 1, 1], {"batch_dates": 4, "batch_blocks_per_process": 10}, [4, 1]),  # a windowless date
+        ([1, 1, 1, 1, 1], {"batch_dates": 4, "batch_blocks_per_process": 10}, [4, 1]),  # filled to the cap
+        ([2, 2, 3, 1, 1], {"batch_blocks_per_process": 5}, [2, 3]),  # one that would cross the budget closes the batch
+        ([1, 9, 1, 1], {"batch_blocks_per_process": 5}, [1, 1, 2]),  # one over the budget on its own writes alone
     ],
 )
-def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypatch, caplog, chunks, budget, sizes):
-    """Batching pays for sparse writes only, so a batch is sized by the chunks each date writes."""
+def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypatch, caplog, chunks, batching, sizes):
+    """A batch is sized by the blocks each date writes, up to so many per process of the pool."""
     per_date = iter(chunks)
     one_chunk = SimpleNamespace(y0=0, y1=SIZE, x0=0, x1=SIZE)
     monkeypatch.setattr(s2_roi, "windows_for_date", lambda *_a, **_k: [one_chunk] * next(per_date))
@@ -537,7 +484,7 @@ def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypat
     log = logging.getLogger("s2-batch-budget-test")
     started = time.monotonic()
     with caplog.at_level(logging.INFO, logger=log.name):
-        run = run_ingest(dates, pipeline_dates=True, batch_dates=None, batch_chunk_budget=budget, log=log, write_s=0.1)
+        run = run_ingest(dates, pipeline_dates=True, **{"batch_dates": None, **batching}, log=log, write_s=0.1)
     elapsed = time.monotonic() - started
     assert [int(n) for n in re.findall(r"Batch timings .* n=(\d+):", caplog.text)] == sizes
     # `total` is wall clock between commits: each covers its own write, and together they fit the run.
@@ -547,6 +494,29 @@ def test_a_batch_holds_sparse_dates_up_to_its_chunk_budget(run_ingest, monkeypat
     assert all(total >= write >= 0.1 for write, total in timings)
     assert max(run.write_ended.values()) - started - 0.2 <= sum(t for _, t in timings) <= elapsed + 0.2
     assert run.written == [d for d, c in zip(dates, chunks, strict=True) if c]  # a windowless date writes nothing
+
+
+def test_a_batchs_dates_are_gated_together_and_judged_apart(run_ingest, monkeypatch, caplog):
+    """A sparse date's few blocks leave a pool idle, so a batch gates at once, and each date keeps its own verdict."""
+    dates = {"2024-01-01": True, "2024-01-02": True, "2024-01-03": False, "2024-01-04": True}
+    everyone = threading.Barrier(len(dates), timeout=10)  # breaks if the dates are gated one after another
+    real = s2_roi._valid_pixels
+    unread: set[str] = set()
+
+    def gate(pool, day):
+        if day.date not in unread:  # the first read only: the retries come one by one
+            unread.add(day.date)
+            everyone.wait()
+        return _missing_object_gate() if day.date == "2024-01-02" else real(pool, day)
+
+    monkeypatch.setattr(s2_roi, "_valid_pixels", gate)
+    log = logging.getLogger("s2-batch-gate-test")
+    with caplog.at_level(logging.INFO):
+        run = run_ingest(dates, pipeline_dates=True, batch_dates=4, log=log)
+    assert run.written == ["2024-01-01", "2024-01-04"]
+    assert run.commits == [["2024-01-01"], ["2024-01-04"]], "the unreadable date is recovered between its neighbours"
+    assert run.result.dates_filtered_coverage == 2
+    assert caplog.text.count("DATA LOSS roi=") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +561,7 @@ def test_a_coverage_gate_read_failure_reaches_the_duplicate_ladder(run_ingest, m
     def gate_cannot_read(*_a, **_k):
         raise RuntimeError("rasterio.errors.WarpOperationError: Chunk and warp failed: ZIPDecode error")
 
-    monkeypatch.setattr(s2_roi, "_coverage_from_scl", gate_cannot_read)
+    monkeypatch.setattr(s2_roi, "_valid_pixels", gate_cannot_read)
     with caplog.at_level(logging.ERROR):
         run = run_ingest({"2024-01-01": True, "2024-01-02": True}, pipeline_dates=False)
 
@@ -605,10 +575,8 @@ def test_a_coverage_gate_read_failure_reaches_the_duplicate_ladder(run_ingest, m
 def _missing_object_gate(*_a, **_k):
     """A coverage gate whose object is not there.
 
-    Raises the form the Dask boundary actually delivers: a plain ``Exception`` carrying
-    rasterio's repr, because tblib cannot rebuild the GDAL-backed class on the driver. A test
-    raising a live rasterio error would pass against code that only handles live rasterio
-    errors, which is not the code that runs.
+    Raises a plain ``Exception`` carrying rasterio's repr: what a failure is reduced to when its own
+    class cannot cross a process boundary. The verdict must hold for that form too.
     """
     raise Exception("RasterioIOError('ObjectNotFound: The specified key does not exist.')")
 
@@ -622,7 +590,7 @@ def test_a_handful_of_missing_objects_is_skipped_and_the_leg_completes(run_inges
     is rare enough per granule that a bound would only ever fire on a fault of some other kind,
     and the store carries a durable record of every date given up either way.
     """
-    monkeypatch.setattr(s2_roi, "_coverage_from_scl", _missing_object_gate)
+    monkeypatch.setattr(s2_roi, "_valid_pixels", _missing_object_gate)
     assessed: list[str] = []
     monkeypatch.setattr(s2_roi, "record_assessed_window", lambda path, *_a, **_k: assessed.append(path))
     dates = {"2024-01-01": True, "2024-01-02": True, "2024-01-03": True}
@@ -646,7 +614,7 @@ def test_a_non_read_failure_in_preparation_still_fails_the_leg(run_ingest, monke
     def gate_blows_up(*_a, **_k):
         raise RuntimeError("the ROI mask is the wrong shape")
 
-    monkeypatch.setattr(s2_roi, "_coverage_from_scl", gate_blows_up)
+    monkeypatch.setattr(s2_roi, "_valid_pixels", gate_blows_up)
     with pytest.raises(RuntimeError, match="wrong shape"):
         run_ingest({"2024-01-01": True}, pipeline_dates=False)
 
@@ -663,7 +631,7 @@ def test_a_producer_conflict_is_isolated_to_its_own_date(run_ingest, caplog):
         run = run_ingest(
             {"2024-01-01": True},
             pipeline_dates=False,
-            load_raises=HeterogeneousProducerError(
+            plan_raises=HeterogeneousProducerError(
                 "2024-01-01: fuses a raw item owed the offset correction with an already harmonised one"
             ),
         )
@@ -867,12 +835,12 @@ def test_a_dropped_copy_is_listed_with_its_reason(run_ingest, monkeypatch, newer
     """The losing duplicate, or the copy that would not read and was replaced, follows the fused one."""
     newer, older = _copies("2024-01-01")
     if newer_unreadable:
-        real = s2_roi._coverage_from_scl
+        real = s2_roi._valid_pixels
 
         def newer_will_not_read(*args, **kwargs):
             return _missing_object_gate() if FUSION_POSITION in newer.properties else real(*args, **kwargs)
 
-        monkeypatch.setattr(s2_roi, "_coverage_from_scl", newer_will_not_read)
+        monkeypatch.setattr(s2_roi, "_valid_pixels", newer_will_not_read)
     run = run_ingest({"2024-01-01": True}, pipeline_dates=False, provenance=True, catalogue=[newer, older])
     listed = [(g["granule_id"], g["status"], g["stepped_down"]) for g in json.loads(run.granules["2024-01-01"])]
     if newer_unreadable:
@@ -910,15 +878,13 @@ def test_every_way_of_giving_up_a_day_lists_it(run_ingest, monkeypatch, way):
     newer, older = _copies("2024-01-01")
     kwargs: dict = {"catalogue": [newer, older]}
     if way == "producer-conflict":
-        kwargs["load_raises"] = HeterogeneousProducerError("2024-01-01: no single offset decision fits")
+        kwargs["plan_raises"] = HeterogeneousProducerError("2024-01-01: no single offset decision fits")
     else:
         # The newer copy will not read; the older, if offered, reads and fails the gate.
         def gate(*_a, **_k):
-            return (
-                _missing_object_gate() if way == "unreadable" or FUSION_POSITION in newer.properties else (False, None)
-            )
+            return _missing_object_gate() if way == "unreadable" or FUSION_POSITION in newer.properties else 0
 
-        monkeypatch.setattr(s2_roi, "_coverage_from_scl", gate)
+        monkeypatch.setattr(s2_roi, "_valid_pixels", gate)
     run_ingest({"2024-01-01": True}, pipeline_dates=False, provenance=True, existing_dates={"2023-12-31"}, **kwargs)
     listed = [[(g["granule_id"], g["status"]) for g in day] for commit in committed for day in commit.values()]
     assert listed == [
@@ -942,7 +908,7 @@ def test_batch_dates_validation_rejects_bad_combinations(tmp_path) -> None:
         start_date="2024-01-01",
         end_date="2024-01-02",
         store_path=str(tmp_path / "s"),
-        client=None,  # never reached: validation refuses first
+        pool=None,  # never reached: validation refuses first
     )
     with pytest.raises(ValueError, match="batch_dates must be >= 1"):
         s2_roi.ingest_s2_roi_reflectance(**kwargs, batch_dates=0)
