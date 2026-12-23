@@ -126,10 +126,27 @@ def _open_roi_mask(roi_path: str, storage_options: StorageOptions) -> zarr.Array
     )
 
 
+@dataclass(frozen=True)
+class RoiMask:
+    """The ROI's mask, read one window at a time by whichever process needs the pixels.
+
+    The store is opened for every read, so a ``storage_options`` provider resolves when the read
+    happens and no credential outlives the one it was asked for.
+    """
+
+    path: str
+    storage_options: StorageOptions = None
+
+    def read(self, window: tuple[int, int, int, int]) -> np.ndarray:
+        """The mask over ``(y0, y1, x0, x1)``; True inside the ROI."""
+        y0, y1, x0, x1 = window
+        return np.asarray(_open_roi_mask(self.path, self.storage_options)[y0:y1, x0:x1])
+
+
 def _read_roi_mask_block(roi_path: str, storage_options: StorageOptions, block_info: dict) -> np.ndarray:
     """One block of :func:`read_roi_mask`, read from a store opened for this block alone."""
     (y0, y1), (x0, x1) = block_info[None]["array-location"]
-    return np.asarray(_open_roi_mask(roi_path, storage_options)[y0:y1, x0:x1])
+    return RoiMask(roi_path, storage_options).read((y0, y1, x0, x1))
 
 
 def read_roi_mask(

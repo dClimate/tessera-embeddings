@@ -57,6 +57,7 @@ from tessera_embeddings.inference.orchestration_helpers import (
 )
 from tessera_embeddings.inference.runner import run_inference
 from tessera_embeddings.ingest.auth import get_s3_credentials, set_s3_credentials
+from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.roi import rasterize_roi_zarr
 from tessera_embeddings.ingest.roi_processing import DEFAULT_MIN_VALID_COVERAGE
 from tessera_embeddings.ingest.s1_roi import ingest_s1_roi_sar
@@ -217,32 +218,28 @@ def _run_ingest(
     s1_use_s3_direct: bool,
     min_valid_coverage: float = DEFAULT_MIN_VALID_COVERAGE,
 ) -> None:
-    """Run S2 + S1 ingestion sequentially against a local Dask cluster.
+    """Run S2 then S1 ingestion: S2 on ``n_workers`` processes, S1 on a local Dask cluster that wide.
 
-    The two stages share one cluster but run sequentially because the plain runner is
-    single-process; the cost of separate clusters outweighs any concurrency win on a laptop.
+    One after the other, because a laptop has no cores to spare for both at once.
     """
     mosaic_base = paths.store_for(roi_name, "reflectance").rsplit("/", 1)[0]
 
-    with _dask_client(n_workers) as client:
-        log.info("Local Dask cluster ready: scheduler=%s", client.scheduler_info()["address"])
-
-        log.info("Ingesting S2 reflectance into %s", mosaic_base)
+    log.info("Ingesting S2 reflectance into %s", mosaic_base)
+    with BlockPool(n_workers) as pool:
         s2_result = ingest_s2_roi_reflectance(
             roi_zarr_path=roi_path,
             start_date=start_date,
             end_date=end_date,
             store_path=mosaic_base,
-            client=client,
+            pool=pool,
             min_valid_coverage=min_valid_coverage,
             log=log,
             storage_options=storage_options,
-            # As the S2 flow decides for every local cluster: no fleet here is wide enough for
-            # the overlap to cost more than it hides.
-            pipeline_dates=True,
         )
-        log.info("S2 ingestion: %s", s2_result)
+    log.info("S2 ingestion: %s", s2_result)
 
+    with _dask_client(n_workers) as client:
+        log.info("Local Dask cluster ready: scheduler=%s", client.scheduler_info()["address"])
         for orbit in _active_orbits(s1_orbit):
             log.info("Ingesting S1 SAR (orbit=%s, use_s3_direct=%s)", orbit, s1_use_s3_direct)
             # When S3 direct is on, the domain function expects callables that fetch ASF STS

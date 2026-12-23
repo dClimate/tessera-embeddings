@@ -148,8 +148,21 @@ INGEST_MANIFEST_SPLIT = {"time": 8}
 # constants should eventually be unified under one name with per-path defaults.
 DEFAULT_MIN_VALID_COVERAGE = 0.1
 
-# Dates fused per graph when batching turns on. The only batch size measured.
-AUTO_BATCH_DATES = 4
+# The most dates one S2 commit holds. Sparse dates reach it; a dense date fills a batch alone. Provisional: neither it
+# nor the block budget it goes with (ingest.s2_roi.BATCH_BLOCKS_PER_PROCESS) has been swept.
+AUTO_BATCH_DATES = 16
+
+# Processes that do the work of one 4-vCPU Fargate worker. Phase 0 matched 60 workers with 192 vCPUs of Graviton5 at 1.5
+# processes each, and the plan gives a dense S2 leg 120 vCPUs, so 180 processes for its 60 workers. Untested at that
+# reservation (context_docs/ingest/campaign-ingest-measurements.md §17).
+_PROCESSES_PER_WORKER = 3
+# As many as were measured to help on one 192-vCPU box; 384 was no faster.
+_PROCESSES_CAP = 288
+
+
+def pool_processes(workers: int) -> int:
+    """The worker processes for a leg sized as ``workers`` Dask workers."""
+    return min(workers * _PROCESSES_PER_WORKER, _PROCESSES_CAP)
 
 
 class IngestSettings(BaseModel):

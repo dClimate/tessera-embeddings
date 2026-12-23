@@ -10,8 +10,7 @@ the size of a pickled fork and the time spent merging.
 CPU seconds per block at each process count is the memory-bandwidth measurement: the work is the
 same, so a figure that climbs with the count is cores waiting on memory.
 
-``--reference`` instead ingests the same dates with the Dask path on a ``LocalCluster`` on this box,
-and ``--compare A B`` reports the chunks whose stored bytes or values differ between two stores.
+``--compare A B`` instead reports the pixels whose values differ between two stores.
 
 Run from the REPOSITORY ROOT on an in-region box::
 
@@ -31,7 +30,6 @@ import pickle
 import resource
 import threading
 import time
-from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import get_context
@@ -42,9 +40,18 @@ import numpy as np
 import psutil
 import zarr
 
-from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, INGEST_CHUNKS, INGEST_MANIFEST_SPLIT
+from tessera_embeddings.config.ingest import INGEST_CHUNKS, INGEST_MANIFEST_SPLIT
 from tessera_embeddings.ingest._pipeline import pipelined
-from tessera_embeddings.ingest.block_load import Block, BlockSpec, DayPlan, blocks_in, count_valid, plan_day, read_block
+from tessera_embeddings.ingest.block_load import (
+    Block,
+    BlockSpec,
+    DayPlan,
+    blocks_in,
+    count_valid,
+    plan_day,
+    read_block,
+    split_windows,
+)
 from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool
 from tessera_embeddings.ingest.live_windows import run_live_windows, windows_for_date
 from tessera_embeddings.ingest.roi import ROIMetadata, _open_roi_mask, read_roi_metadata
@@ -283,7 +290,7 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
     with BlockPool(processes, env=_worker_env(run)) as pool:
         start_s = time.monotonic() - launched
         windows = [(w.y0, w.y1, w.x0, w.x1) for w in run.run_windows]
-        run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in _tiles(windows))))
+        run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in split_windows(windows))))
         first = last = time.monotonic()
         written = 0
         for ready, stall in pipelined(run.batches(processes), functools.partial(run.prepare, pool)):
@@ -339,34 +346,6 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
     )
 
 
-def _tiles(windows: list[tuple[int, int, int, int]]) -> Iterator[tuple[int, int, int, int]]:
-    for y0, y1, x0, x1 in windows:
-        for y in range(y0, y1, INGEST_CHUNK_SIZE):
-            for x in range(x0, x1, INGEST_CHUNK_SIZE):
-                yield y, min(y + INGEST_CHUNK_SIZE, y1), x, min(x + INGEST_CHUNK_SIZE, x1)
-
-
-# ------------------------------------------------------------------------------------- the reference
-
-
-def _reference(args: argparse.Namespace, emit: Any) -> None:  # noqa: ANN401
-    """The same window through the Dask ingest, on worker processes shaped like the fleet's."""
-    from distributed import Client, LocalCluster
-
-    from tessera_embeddings.ingest.s2_roi import ingest_s2_roi_reflectance
-
-    workers = max(1, (os.cpu_count() or 4) // 4)
-    with LocalCluster(n_workers=workers, threads_per_worker=6, dashboard_address=None) as c, Client(c) as client:
-        started = time.monotonic()
-        result = ingest_s2_roi_reflectance(
-            roi_zarr_path=args.roi, start_date=args.start, end_date=args.end, store_path=f"{args.out}/reference",
-            client=client, pipeline_dates=True, batch_dates=1, provenance=args.provenance, log=log,
-        )  # fmt: skip
-        spent = time.monotonic() - started
-    dates = result.dates_processed
-    emit({"kind": "reference", "dates": dates, "total_s": round(spent, 1), "s_per_date": round(spent / dates, 1)})
-
-
 # ------------------------------------------------------------------------------------- comparison
 
 
@@ -392,7 +371,7 @@ def _compare(args: argparse.Namespace, emit: Any) -> None:  # noqa: ANN401
         raise SystemExit(f"the stores' first dates differ: {times}")
     names = [n for n, arr in a.arrays() if arr.ndim == 3]
     _, windows, _ = run_live_windows(args.roi, overlapped=True)
-    tiles = list(_tiles([(w.y0, w.y1, w.x0, w.x1) for w in windows]))
+    tiles = list(split_windows([(w.y0, w.y1, w.x0, w.x1) for w in windows]))
     jobs = [(left, right, n, i, w) for i, _ in shared for n in names for w in tiles]
     totals = {n: [0, 0, 0] for n in names}
     with ProcessPoolExecutor(os.cpu_count(), mp_context=get_context("spawn")) as pool:
@@ -418,9 +397,7 @@ def main() -> None:
     )
     p.add_argument("--usd-per-hour", type=float, default=8.34624, help="the box's price (c9g.48xlarge on demand)")
     p.add_argument("--provenance", action="store_true")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--reference", action="store_true", help="run the Dask ingest on this box instead")
-    mode.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two finished stores")
+    p.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two finished stores instead")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     rows: list[dict[str, Any]] = []
@@ -439,11 +416,6 @@ def main() -> None:
         if args.compare:
             os.environ.update(worker_env)
             _compare(args, emit)
-        elif args.reference:
-            # Inherited by the cluster's workers. GDAL's threads are a fleet worker's four: the library asks
-            # for one per CPU, which on this box is 192 a worker, and their lookups exhaust the box's DNS.
-            os.environ.update(worker_env, GDAL_NUM_THREADS="4")
-            _reference(args, emit)
         else:
             run = _load_run(args, worker_env)
             for processes in map(int, args.processes.split(",")):

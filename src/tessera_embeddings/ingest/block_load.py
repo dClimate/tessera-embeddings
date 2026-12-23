@@ -34,6 +34,7 @@ from odc.stac._stac_load import _collection, _group_items, _tyx_bins
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, SOURCE_INDEX_VAR
 from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest.provenance import unpack
+from tessera_embeddings.ingest.roi import RoiMask
 from tessera_embeddings.ingest.stac import LoadSpec, bands_and_resampling, select_for_load, source_reader
 from tessera_embeddings.ingest.transforms import amplitude_to_db_pixels
 
@@ -66,6 +67,15 @@ class Block:
     to_db: bool = False
     """See :attr:`BlockSpec.to_db`."""
 
+    @property
+    def cost(self) -> int:
+        """Relative time to read: the source reads the block takes."""
+        return sum(len(band.sources) for band in self.bands.values())
+
+    def hrefs(self) -> Iterator[str]:
+        """Every object the block reads."""
+        return (source.uri for band in self.bands.values() for source in band.sources)
+
 
 @dataclass(frozen=True)
 class DayPlan:
@@ -86,6 +96,14 @@ def blocks_in(windows: Iterable[Window], chunk_px: int = INGEST_CHUNK_SIZE) -> l
             for ix in range(x0 // chunk_px, -(-x1 // chunk_px)):
                 seen[iy, ix] = None
     return list(seen)
+
+
+def split_windows(windows: Iterable[Window], chunk_px: int = INGEST_CHUNK_SIZE) -> Iterator[Window]:
+    """Chunk-aligned windows cut into pieces of one block each."""
+    for y0, y1, x0, x1 in windows:
+        for y in range(y0, y1, chunk_px):
+            for x in range(x0, x1, chunk_px):
+                yield y, min(y + chunk_px, y1), x, min(x + chunk_px, x1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,7 +172,7 @@ def plan_day(items: list[Any], spec: BlockSpec, geobox: GeoBox, windows: Sequenc
         )
 
     # Most sources first. A date is done when its slowest block is, so the slow ones must not start last.
-    blocks.sort(key=lambda b: -sum(len(band.sources) for band in b.bands.values()))
+    blocks.sort(key=lambda b: -b.cost)
     dtypes = {name: np.dtype(np.uint16 if spec.to_db else cfg.dtype) for name, cfg in load_cfg.items()}
     if native is not None:
         if not spec.to_db:
@@ -207,3 +225,30 @@ def read_block(block: Block, roi_mask: np.ndarray) -> Iterator[tuple[str, np.nda
                 keep = roi_mask & scl_valid(pixels)
             mask = roi_mask if var in (SCL, SOURCE_INDEX_VAR) else keep
             yield var, np.where(mask, pixels, pixels.dtype.type(0))
+
+
+# ------------------------------------------------------------------------------ what a pool runs
+
+
+@dataclass(frozen=True)
+class RoiBlock:
+    """A block and the ROI mask that decides which of its pixels are kept. The worker reads both."""
+
+    mask: RoiMask
+    block: Block
+
+
+def count_roi(job: tuple[RoiMask, Window]) -> int:
+    """The ROI's pixels in one window."""
+    mask, window = job
+    return int(mask.read(window).sum())
+
+
+def count_valid_in_roi(job: RoiBlock) -> int:
+    """:func:`count_valid` for one block, reading its mask."""
+    return count_valid(job.block, job.mask.read(job.block.window))
+
+
+def read_in_roi(job: RoiBlock) -> Iterator[tuple[str, np.ndarray]]:
+    """:func:`read_block` for one block, reading its mask."""
+    return read_block(job.block, job.mask.read(job.block.window))

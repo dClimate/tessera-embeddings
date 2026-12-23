@@ -1,7 +1,7 @@
 """Parity-test shared fixtures.
 
-Fixtures here are session-scoped where possible (LocalCluster +
-prefect_test_harness are expensive to set up). Each parity test
+Fixtures here are session-scoped where possible (prefect_test_harness is
+expensive to set up). Each parity test
 gets isolation via per-function ``tmp_path``.
 """
 
@@ -11,7 +11,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from dask.distributed import Client, LocalCluster
 from prefect.testing.utilities import prefect_test_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -41,28 +40,6 @@ def fixture_quickstart_roi() -> Path:
     path = REPO_ROOT / "examples" / "quickstart" / "roi.geojson"
     assert path.exists(), f"Missing quickstart fixture at {path}"
     return path
-
-
-@pytest.fixture(scope="session")
-def parity_cluster() -> Iterator[Client]:
-    """Session-scoped LocalCluster + connected client for parity tests.
-
-    One worker per test is enough — parity tests are correctness
-    checks, not performance checks. Keeping the cluster small avoids
-    OOM on CI runners and keeps test wall-clock predictable.
-    """
-    cluster = LocalCluster(
-        n_workers=2,
-        threads_per_worker=2,
-        memory_limit="2GB",
-        dashboard_address=None,  # off — saves an aiohttp dep at test time
-    )
-    client = Client(cluster)
-    try:
-        yield client
-    finally:
-        client.close()
-        cluster.close()
 
 
 # ── pytest-recording configuration ────────────────────────────────
