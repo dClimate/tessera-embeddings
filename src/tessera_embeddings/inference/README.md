@@ -921,8 +921,9 @@ observation, negative where it rejected it, zero where no granule had data. It i
 tile's `provenance` attribute. A holes update cuts its planes to the pixels it embedded and stages
 that mask beside them, which becomes its `update_pixels`. Assembly then
 publishes the record beside the cell's shard write (`provenance_publish.py`,
-[`docs/provenance.md`](../../../docs/provenance.md)), and then writes any of the store's, the
-registry's and the record's READMEs that are missing (`storage/readmes.py`). Every mosaic read is pinned to the snapshot the
+[`docs/provenance.md`](../../../docs/provenance.md)), and then writes any missing README
+(`storage/readmes.py`): the store's at `v2/README.md`, beside the store and never inside it, and the
+registry's and the record's in their own folders. Every mosaic read is pinned to the snapshot the
 plan sampled, so the record describes what the model read.
 
 Publication opens the staged tiles, writes the granule tables, then copies each tile's planes into

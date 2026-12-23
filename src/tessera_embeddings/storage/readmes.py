@@ -15,6 +15,7 @@ overwritten, and a deleted one comes back with the next run that publishes prove
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from importlib.resources import files
 from pathlib import Path
 
@@ -45,18 +46,23 @@ def readme_uris(registry_root: str) -> dict[str, str]:
 
 
 def publish_readmes(
-    fs: AbstractFileSystem, registry_root: str, log: logging.Logger | logging.LoggerAdapter[logging.Logger]
+    open_fs: Callable[[], AbstractFileSystem],
+    registry_root: str,
+    log: logging.Logger | logging.LoggerAdapter[logging.Logger],
 ) -> list[str]:
     """Write each README that does not yet exist; the addresses written.
 
     Each on its own, so a write refused for one, such as the store's folder lying outside a writer's
     grant, is logged and the others still land; a README already there, by hand or by an earlier run,
-    is not asked for again. The write is a conditional create (:func:`~.registry_master._put_if` with
-    no version): of two runs racing to write the same page, the second writes nothing.
+    is not asked for again. ``open_fs`` is called here, so credentials that cannot be refreshed are
+    logged too, rather than failing the finished record. The write is a conditional create
+    (:func:`~.registry_master._put_if` with no version): of two runs racing to write the same page,
+    the second writes nothing.
     """
     written = []
     for name, uri in readme_uris(registry_root).items():
         try:
+            fs = open_fs()
             if not fs.exists(uri) and _put_if(fs, uri, page(name), None, _CONTENT_TYPE):
                 written.append(uri)
         except Exception:  # a missing README must not fail the record it describes

@@ -28,10 +28,10 @@ def test_missing_readmes_are_written_once_and_a_hand_edit_survives(tmp_path: Pat
     Path(uris["registry.md"]).parent.mkdir(parents=True)
     Path(uris["registry.md"]).write_text("refreshed by hand")
 
-    assert sorted(publish_readmes(fs, root, _LOG)) == sorted([uris["store-v2.md"], uris["provenance.md"]])
+    assert sorted(publish_readmes(lambda: fs, root, _LOG)) == sorted([uris["store-v2.md"], uris["provenance.md"]])
     assert all(Path(uris[name]).read_bytes() == page(name) for name in ("store-v2.md", "provenance.md"))
     assert Path(uris["registry.md"]).read_text() == "refreshed by hand"
-    assert publish_readmes(fs, root, _LOG) == []
+    assert publish_readmes(lambda: fs, root, _LOG) == []
 
 
 def test_a_refused_readme_does_not_stop_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -45,4 +45,11 @@ def test_a_refused_readme_does_not_stop_the_others(tmp_path: Path, monkeypatch: 
         return real(fs, path, *args)
 
     monkeypatch.setattr(readmes, "_put_if", refuse_the_store)
-    assert sorted(publish_readmes(fs, root, _LOG)) == sorted([uris["registry.md"], uris["provenance.md"]])
+    assert sorted(publish_readmes(lambda: fs, root, _LOG)) == sorted([uris["registry.md"], uris["provenance.md"]])
+
+
+def test_credentials_that_cannot_be_refreshed_do_not_fail_the_record(tmp_path: Path) -> None:
+    def expired():
+        raise PermissionError("ExpiredToken")
+
+    assert publish_readmes(expired, str(tmp_path / "dclimate.registry"), _LOG) == []

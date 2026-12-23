@@ -317,7 +317,7 @@ def publish_provenance(
         metadata=metadata | {"unrecorded_tiles": ",".join(unrecorded)},
     )
     summary = {"granules": granules, "shard_dates": shard_dates, "shards": len(shards), "unrecorded": unrecorded}
-    if written := publish_readmes(_fs(), registry_root, log):
+    if written := publish_readmes(_fs, registry_root, log):
         log.info("Published README(s) that were missing: %s", ", ".join(written))
     log.info(
         "Provenance %s run %s: %d granule row(s), %d shard-date row(s) over %d shard(s), %d holes mask(s)%s",
