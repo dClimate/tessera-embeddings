@@ -658,7 +658,7 @@ async def run_global_campaign(
             is the cap over the cluster count ROUNDED UP, so an uneven split aims the fleet
             above its own gate and logs a width it never runs at. Measurement favours many
             narrow fleets over few wide ones, so raising this means sizing ``num_actors`` and
-            ``IngestSettings.max_workers`` down to match, or the aggregate fleet exceeds the
+            ``IngestSettings.max_processes`` down to match, or the aggregate fleet exceeds the
             account's EC2 quota. This, ``max_parallel_ingest``, ``num_actors`` and
             ``overlap_years`` are ONE decision and move together
             (``context_docs/campaign/campaign-plan.md`` §3). A wrong width does not fail: the
