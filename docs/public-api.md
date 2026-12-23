@@ -13,7 +13,7 @@ CI checks that every name in `tessera_embeddings.__all__` resolves; keeping this
 - `InferenceConfig` — frozen-ish dataclass with model, sampling, and
   Ray-actor parameters.
 - `AssemblyConfig` — worker-process pool sizing for the
-  embedding-assembly phase (raw-zarr fork/merge writes, no Dask).
+  embedding-assembly phase (raw-zarr fork/merge writes).
 - `TimeWindow` — 12-month rolling window.
 - `parse_time_window(s: str) -> TimeWindow` — parses
   `"Month YYYY"` strings.
@@ -39,9 +39,9 @@ CI checks that every name in `tessera_embeddings.__all__` resolves; keeping this
 ## Ingest (domain)
 
 - `ingest_s2_roi_reflectance(*, roi_zarr_path, start_date, end_date,
-  store_path, client, ...) -> IngestResult` — pure-domain S2 L2A
-  reflectance ingest. Caller supplies a connected
-  `dask.distributed.Client`. `stream_stac_monthly` (default **True**)
+  store_path, pool, ...) -> IngestResult` — pure-domain S2 L2A
+  reflectance ingest. Caller supplies a running
+  `ingest.block_pool.BlockPool`. `stream_stac_monthly` (default **True**)
   queries the catalog one month at a time instead of the whole window up
   front, bounding how many STAC items are retained at once. Loads and
   writes are always restricted to the chunk-aligned windows where the ROI
@@ -50,9 +50,9 @@ CI checks that every name in `tessera_embeddings.__all__` resolves; keeping this
   for why the former `crop_to_live_windows` parameter was removed rather
   than defaulted).
 - `ingest_s1_roi_sar(*, roi_zarr_path, start_date, end_date,
-  store_path, client, orbit, ...) -> SarIngestResult` — pure-domain
-  S1 OPERA RTC ingest with batched windows + per-batch credential
-  refresh callback.
+  store_path, pool, orbit, ...) -> SarIngestResult` — pure-domain
+  S1 OPERA RTC ingest with batched windows and a credential callback it
+  calls as the credential nears expiry.
 - `IngestResult` — dataclass returned from S2 ingest.
 - `SarIngestResult` — dataclass returned from S1 ingest.
 - `S1Orbit` — `Literal["ascending", "descending"]`.
@@ -87,25 +87,27 @@ CI checks that every name in `tessera_embeddings.__all__` resolves; keeping this
 The following subpackages expose APIs that are documented per-module
 rather than re-exported from the top-level package:
 
-- `tessera_embeddings.providers.aws` — AWS Ray + Dask provisioning.
+- `tessera_embeddings.ingest.block_pool` — `BlockPool`, the worker processes an
+  ingest runs on. Used as a context manager; `processes` is required.
+- `tessera_embeddings.providers.aws` — AWS Ray provisioning, credentials for worker
+  processes (`credentials`), and the sweep of leftover ECS tasks (`ecs`).
   See `providers/aws/gotchas.md`.
-- `tessera_embeddings.providers.local` — single-machine Ray + Dask.
+- `tessera_embeddings.providers.local` — single-machine Ray.
 - `tessera_embeddings.orchestration.prefect.flows` — `@flow`
   definitions for the reference Prefect deployment.
 - `tessera_embeddings.orchestration.prefect.tasks` — thin task shells.
 - `tessera_embeddings.orchestration.runners.plain` — orchestrator-free
   YAML-driven pipeline runner.
 - `tessera_embeddings.profiling` — operator profiling harnesses for the
-  ingest (Dask scheduler) and inference (Ray GPU) stages. Installed as
-  console scripts: `te-watch-scheduler`, `te-ingest-log-queries`,
+  ingest and inference (Ray GPU) stages. Installed as
+  console scripts: `te-ingest-log-queries`,
   `te-ingest-report`, `te-observe-cluster`, `te-compare-outputs`,
   `te-compare-stores`; each also runs as
   `python -m tessera_embeddings.profiling.<stage>.<tool>`. The AWS-facing
   ones need the `aws` extra. See `profiling/README.md`.
 - `tessera_embeddings.storage` — Icechunk/Zarr store management:
-  `zarr_store` (open / create / append / batched region-write / windowed
-  per-date batch — `write_day_windows`, the cropped-ingest write path / the same
-  batch written block by block from a process pool — `write_days_blocks`, with
+  `zarr_store` (open / create / append / batched region-write / a batch of dates
+  written block by block from a process pool — `write_days_blocks`, with
   `MosaicTarget`, `DayBlocks` and `BlockWrite`) and
   `empty_store` (all-fill store seeding — `create_empty_store`,
   `create_empty_store_from_coords`, `VarSpec`) and `time_axis` (how a store
@@ -131,7 +133,7 @@ rather than re-exported from the top-level package:
 ## Privacy conventions
 
 - `_`-prefixed module names → fully private (e.g.
-  `orchestration.prefect.flows._dask_lifecycle`).
+  `orchestration.prefect.flows._ray_lifecycle`).
 - `_`-prefixed function / attribute names → private to that module.
 - `@typing.final` on public dataclasses / pydantic models → no
   subclassing. ty enforces statically.

@@ -21,40 +21,31 @@ that's the operational companion to this provisioning doc.
                                      │
                                      ▼
                 ┌──────────────────────────────────────────┐
-                │     Flow runner (ECS Fargate task)       │
+                │     Flow runner (an ECS task)            │
                 │                                          │
-                │     reads VPC_ID, PRIVATE_SUBNETS, ...   │
-                │     from work-pool job-template env vars │
+                │     sized and given its role by the      │
+                │     work pool's job template             │
                 └────────────────────┬─────────────────────┘
                                      │
                 ┌────────────────────┴─────────────────────┐
                 │                                          │
                 ▼                                          ▼
    ┌──────────────────────────┐              ┌──────────────────────────┐
-   │  Ray cluster on EC2      │              │  Dask cluster on Fargate │
-   │                          │              │                          │
-   │  reads SSM /tessera/ray/ │              │  reads env vars from     │
-   │  for SG, subnets, IAM,   │              │  the flow runner's job   │
-   │  AMI, SSH key            │              │  template                │
-   │                          │              │                          │
-   │  GPU inference           │              │  Ingest fan-out,         │
-   │                          │              │  embedding assembly      │
+   │  Ray cluster on EC2      │              │  Worker processes in the │
+   │                          │              │  runner's own container  │
+   │  reads SSM /tessera/ray/ │              │                          │
+   │  for SG, subnets, IAM,   │              │  Ingest: a process pool  │
+   │  AMI, SSH key            │              │  per leg                 │
+   │                          │              │  Assembly: a process     │
+   │  GPU inference           │              │  pool per fill           │
    └──────────────────────────┘              └──────────────────────────┘
 ```
 
-Two distinct config surfaces:
-
-* **SSM Parameter Store** for the **Ray cluster** — runtime YAML
-  injection. Account-bound IDs (security group, subnets, IAM, key
-  pair, AMI) live in SSM because they're not known until your IaC
-  has run, and the SSH key in particular cannot be in source
-  control.
-
-* **Env vars on the flow runner's ECS task definition** for the
-  **Dask cluster** — read at flow start by `get_fargate_config()`.
-
-The two surfaces don't overlap; the AWS Ray provider doesn't read
-env vars, the AWS Dask provider doesn't read SSM.
+The Ray cluster is the only thing this package provisions. Its account-bound IDs (security group, subnets,
+IAM, key pair, AMI) live in **SSM Parameter Store** because they're not known until your IaC
+has run, and the SSH key in particular cannot be in source
+control. Everything else runs in the container the flow was started in, so its size and its role are the
+job template's.
 
 ## Required SSM keys (Ray)
 
@@ -129,36 +120,24 @@ ssm.Parameter("ray-instance-profile-arn",
 # ... and so on for the other keys
 ```
 
-## Required env vars (Dask)
+## Running an ingest leg
 
-Set these on your flow runner's ECS task definition (typically via
-your work-pool job template):
+An ingest flow starts `processes` worker processes in its own container and nothing else. Give the
+container:
 
-| Env var | Purpose |
-|---|---|
-| `ECS_CLUSTER_ARN` | Target ECS cluster ARN for Fargate workers |
-| `DASK_ECR_IMAGE_URI` (or `ECR_IMAGE_URI`) | Container image (must have `dask`, `xarray`, `tessera_embeddings` installed) |
-| `VPC_ID` | VPC for Fargate networking |
-| `PRIVATE_SUBNETS` | Comma-separated private subnet IDs |
-| `SECURITY_GROUP_ID` | Security group for Fargate tasks |
-| `ECS_EXECUTION_ROLE_ARN` | ECS execution role (pulls image, writes logs) |
-| `DASK_TASK_ROLE_ARN` | Task role used by Dask worker tasks (S3 access, etc.) |
-| `CLOUDWATCH_LOG_GROUP` | CloudWatch log group for Dask agent logs (default `/ecs/tessera/dask`) |
+- **CPU:** about one vCPU for every 1.5 processes. On ECS over EC2, make it a reservation and not a hard
+  limit, so that a leg can use what its neighbours on the machine leave idle.
+- **Memory:** about 1 GB per process, and a few for the flow's own.
+- **An ARM image and a Graviton machine**, if you can. Phase 0 measured one leg on a `c9g.48xlarge` (192
+  vCPUs) with 288 processes at under half of what a Fargate fleet cost per date
+  ([measurements §17](../../context_docs/ingest/campaign-ingest-measurements.md)).
+- **A task role** that can read and write your buckets. The workers use the same role; one process asks the
+  credential endpoint for all of them.
+- **`EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`** for radar.
 
-For the optional EC2-scheduler mode (`ec2_scheduler=True` on
-`ecs_cluster`), also set:
-
-| Env var | Purpose |
-|---|---|
-| `EC2_SCHEDULER_CAPACITY_PROVIDER` | ECS capacity provider name backed by an EC2 ASG |
-| `EC2_SCHEDULER_SUBNET` | Single subnet for both scheduler and workers (avoids cross-AZ transfer) |
-
-**Worker shape.** Ingest workers are 4 vCPU, 24576 MiB and six task threads
-(`DEFAULT_INGEST_WORKER_CPU`, `_MEM` and `_NTHREADS` in `providers/aws/dask.py`; why each, in
-`context_docs/ingest/campaign-ingest-measurements.md` §8). The thread count and Dask's memory
-limit travel in each run's worker command. When `DASK_WORKER_TASK_DEFINITION_ARN` and
-`DASK_SCHEDULER_TASK_DEFINITION_ARN` pin the task definitions, the container's CPU and memory are
-whatever those definitions registered, so raise the definition whenever the memory constant rises.
+Set `processes` yourself. A container sees every core of the machine it shares, so the ingest never reads the
+core count. How a leg spends its time, and what several legs on one machine share, is in
+[the ingest performance notes](../ingest/performance.md).
 
 ## IAM you'll need
 
@@ -169,9 +148,6 @@ The flow runner's task role needs:
 - ec2:DescribeSubnets, ec2:RunInstances, ec2:TerminateInstances,
   ec2:DescribeInstances, ec2:CreateTags                → for ray up/down
 - iam:PassRole (for the Ray instance profile)         → for ec2:RunInstances
-- ecs:RunTask, ecs:DescribeTasks, ecs:ListTasks,
-  ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition → for dask-cloudprovider
-- iam:PassRole (for the Dask task + execution roles)  → for ECS RunTask
 - s3:* on your input/output buckets                    → for fsspec operations
 - logs:CreateLogStream, logs:PutLogEvents              → for CloudWatch
 - logs:FilterLogEvents                                 → for the diagnostics fetcher
@@ -396,9 +372,9 @@ Order-of-magnitude:
 ```
 Inference, 5 km × 5 km ROI, 1 month of S2 + S1:
 ─────────────────────────────────────────────────
-ROI generation                            $0.001    (Fargate, ~5 s)
-S2 ingest    (Fargate, ~10 min × 4 wkrs)  $0.10
-S1 ingest    (Fargate, ~10 min × 4 wkrs)  $0.10
+ROI generation                            $0.001    (~5 s)
+S2 ingest    (one container, ~10 min)     $0.10
+S1 ingest    (one container, ~10 min)     $0.10
 Inference    (1 g6e.xlarge spot × 30 min) $0.35
 Assembly     (Fargate, ~5 min × 20 wkrs)  $0.30
 ─────────────────────────────────────────────────

@@ -1,9 +1,9 @@
 # Adding your own provider
 
 This package's "provider" is the glue between a concrete cloud (or
-Kubernetes, or on-prem cluster) and the orchestration layer's two
-substrates: **Ray** for GPU inference, and **Dask** for ingest +
-assembly.
+Kubernetes, or on-prem cluster) and the one substrate the orchestration layer
+provisions: **Ray**, for GPU inference. Ingest and assembly run worker processes in the flow's own
+container, so what they need of a cloud is a machine large enough and a role that can reach your buckets.
 
 The AWS reference at
 [`src/tessera_embeddings/providers/aws/`](../../src/tessera_embeddings/providers/aws/)
@@ -54,7 +54,7 @@ for the reasoning.
 src/tessera_embeddings/providers/gcp/
 ├── __init__.py
 ├── ray.py                   ray_cluster(...) context manager
-├── dask.py                  gke_cluster(...) or dataproc_cluster(...) ctx
+├── credentials.py           how a worker process gets its role, if not by default
 ├── diagnostics.py           Stackdriver-backed fetch_events for inference.diagnostics
 ├── cluster.yaml.template    Ray autoscaler template for GCP, INJECT-commented
 └── gotchas.md               operational doc
@@ -119,32 +119,19 @@ ami_ssm_name=...)` makes no sense on GCP. Forcing every provider
 through a shared kwarg list creates dead parameters and
 NotImplementedErrors.
 
-## Step 3: implement Dask
+## Step 3: give the ingest its credentials
 
-Same pattern. The AWS `ecs_cluster` reads env vars; your GCP
-equivalent might read GCE metadata, or take everything as kwargs:
+Ingest needs no cluster, but its worker processes read and write your buckets, hundreds at a time. The AWS
+provider answers three questions for them in `credentials.py`, and yours should too:
 
-```python
-# providers/gcp/dask.py — sketch
-@contextlib.contextmanager
-def gke_cluster(
-    log,
-    *,
-    project: str,
-    namespace: str,
-    image: str,
-    min_workers: int = 1,
-    max_workers: int = 50,
-    ...
-) -> Iterator[GKEClusterHandle]:
-    """Provision a Dask cluster on Google Kubernetes Engine."""
-    ...
-```
+- **How does the store get a credential in a worker?** A picklable, module-level callable, registered with
+  `storage.zarr_store.credentials_provider`.
+- **How does the ROI mask?** The same identity as fsspec `storage_options`, again as a callable.
+- **Can the endpoint serve every process at once?** AWS's cannot, so one process asks for all of them
+  (`shared_role_credentials`) and the pool's workers are started with the environment it yields.
 
-The handle needs to expose `cluster.scheduler_address`, which the
-flow submits its task shell to. That's the only contract — the
-underlying `Cluster` class can be `dask_kubernetes.KubeCluster`,
-`dask_cloudprovider.gcp.GoogleComputeCluster`, or anything else.
+They come together in the task shells (`orchestration/prefect/tasks/ingest.py`), behind a check on the store's
+URI scheme.
 
 ## Step 4: provide the diagnostics shim
 
@@ -194,28 +181,25 @@ provider's quirks.
 
 Two options:
 
-**Option A: parameterise the existing flows.** Extend each flow's
+**Option A: parameterise the existing flows.** Extend the inference flow's
 `use_local: bool` toggle to a tri-state (or use Python pattern-match
 on a `provider: str` parameter):
 
 ```python
-@flow(name="ingest_s2_roi_reflectance")
-def ingest_s2_roi_reflectance(..., provider: str = "aws"):
+@flow(name="tessera_embeddings")
+def tessera_embeddings(..., provider: str = "aws"):
     if provider == "local":
-        from tessera_embeddings.providers.local.dask import local_cluster
-        ctx = local_cluster()
+        from tessera_embeddings.providers.local.ray import ray_cluster
     elif provider == "gcp":
-        from tessera_embeddings.providers.gcp.dask import gke_cluster
-        ctx = gke_cluster(log, ...)
+        from tessera_embeddings.providers.gcp.ray import ray_cluster
     else:
-        from tessera_embeddings.providers.aws.dask import ecs_cluster
-        ctx = ecs_cluster(log, ...)
-    with ctx as cluster:
+        from tessera_embeddings.providers.aws.ray import ray_cluster
+    with ray_cluster(log, ...):
         ...
 ```
 
 **Option B: fork the flow file.** Copy
-`orchestration/prefect/flows/ingest_s2_roi_reflectance.py` to a
+`orchestration/prefect/flows/tessera_embeddings.py` to a
 sibling, change the import, ship it. This is the "rewrite 200 lines
 for your stack" promise from the README.
 
@@ -235,7 +219,7 @@ tests/parity/gcp/
 
 Pattern is identical to
 [`tests/parity/test_ingest_s2_roi_parity.py`](../../tests/parity/test_ingest_s2_roi_parity.py)
-— call your GCP-routed Prefect flow and the plain-runner domain
+— call your GCP-routed Prefect flow and the domain
 function on the same inputs, then `assert_zarr_equivalent` the
 outputs.
 

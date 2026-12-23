@@ -26,11 +26,11 @@ infrastructure.
                            │     tessera_embeddings   the worker can run
                            │   - calls providers/ │
                            └──────────┬───────────┘
-                                      │ (3) provisions cluster
+                                      │ (3) provisions Ray, for inference only
                                       │
                                       ▼
                            ┌──────────────────────┐
-                           │   Ray / Dask         │
+                           │   Ray                │
                            │   on AWS (or your    │
                            │   provider of choice)│
                            └──────────────────────┘
@@ -62,32 +62,17 @@ with a job template that sets:
 ```yaml
 # Conceptual — the real template is your CDK/Terraform.
 env:
-  - name: VPC_ID
-    value: vpc-...
-  - name: PRIVATE_SUBNETS
-    value: subnet-aaa,subnet-bbb
-  - name: SECURITY_GROUP_ID
-    value: sg-...
-  - name: ECS_CLUSTER_ARN
-    value: arn:aws:ecs:...
-  - name: ECS_EXECUTION_ROLE_ARN
-    value: arn:aws:iam::...
-  - name: DASK_TASK_ROLE_ARN
-    value: arn:aws:iam::...
-  - name: DASK_ECR_IMAGE_URI
-    value: <account>.dkr.ecr.us-west-2.amazonaws.com/tessera-embeddings:inference-latest
-  - name: CLOUDWATCH_LOG_GROUP
-    value: /ecs/tessera/dask
   - name: EARTHDATA_USERNAME
     valueFrom: <secret-arn>
   - name: EARTHDATA_PASSWORD
     valueFrom: <secret-arn>
 ```
 
-These env vars are the **AWS Dask provider's contract** — they're
-read by `providers/aws/dask.py::get_fargate_config` at flow start to
-build the Fargate cluster. Document them in your IaC; they don't
-appear anywhere in this package's code.
+The Earthdata credentials are for the radar ingest. Everything else the template decides is the container: its
+image, its task role, its log group, and its size. Ingest and assembly run worker processes in it, so they
+need a much larger one than a flow that only dispatches others
+([Running an ingest leg](providers/aws.md#running-an-ingest-leg)). A separate work pool for them keeps the
+two apart.
 
 ## Deployments
 
@@ -175,45 +160,26 @@ in-memory SQLite-backed Prefect runtime scoped to the test session.
 Any future test that runs a real `@flow` should be inside parity, or
 must explicitly use the harness.
 
-### Dask scheduler timeout during graph build
+### A container is killed partway through
 
-Symptom: flow logs hundreds of warnings about heartbeat timeouts
-while "Building Dask graph"; eventually fails.
+Ingest and assembly run worker processes in the flow's container, so they are what runs it out of memory.
 
-Cause: chunk size too small → graph too big. See
-[`single-vs-global.md`](single-vs-global.md#why-chunk-size-dominates-everything)
-on why chunk size dominates everything.
-Only *ingest* uses Dask (`INGEST_CHUNK_SIZE = 4096` storage chunks);
-assembly runs as local worker processes on the flow runner — size that
-container for the **full 64 GiB** (`AssemblyConfig` caps **16** workers, and a
-16-worker pool was measured peaking near 40 GiB) plus the coordinator and the
-commit. Anything smaller risks an OOM in the shard-write
-tail rather than a clean failure. Don't reach for
-`INFERENCE_CHUNK_SIZE` here: it drives GPU read-tiling, not Dask, and
-must stay equal to the 2048-px shard pitch for the global store (D3).
+- **Ingest:** about 1 GB for each of the flow's `processes`.
+- **Assembly:** size the container for the **full 64 GiB** (`AssemblyConfig` caps **16** workers, and a
+  16-worker pool was measured peaking near 40 GiB) plus the coordinator and the
+  commit. Anything smaller risks an OOM in the shard-write tail rather than a clean failure.
 
-### How an ingest flow reaches its Dask cluster
+### Where an ingest leg's logs are
 
-```
-@flow ingest_s2_roi_reflectance(...)          ← one flow: the deployment's
-  with ecs_cluster(...) as cluster:           ← provisions the fleet
-    run_on_cluster(cluster.scheduler_address, ← PrefectDaskClient on that scheduler
-                   process_roi_reflectance, ...)
-      └── @task process_roi_reflectance       ← runs on a Dask worker, as a task
-                                                run of the same flow run
-```
-
-The cluster's address exists only once the flow body has provisioned it,
-so a `DaskTaskRunner` set on `@flow(task_runner=...)` has nothing to point
-at. The flow instead submits its task shell through a `PrefectDaskClient`
-(`flows/_dask_lifecycle.run_on_cluster`). The task's logs land on the
-deployment's own flow run. See
-[ADR 029](../context_docs/decisions/029-one-flow-per-ingest.md).
+One flow run per leg. Its task shell runs in the flow's own process, so the per-date and per-batch progress
+lines land on the deployment's own run. The container's log stream also has the worker processes' lines and
+the pool's health. See [ADR 046](../context_docs/decisions/046-ingest-runs-on-a-process-pool.md).
 
 ## Cancellation
 
-Each long-running flow registers `on_cancellation` (and `on_crashed`)
-hooks. For `tessera_embeddings.py`, the hook terminates the Ray
+Each flow that starts something outside its own container registers `on_cancellation` (and `on_crashed`)
+hooks. An ingest leg does not, and its worker processes exit when the flow's process dies. For
+`tessera_embeddings.py`, the hook terminates the Ray
 cluster's EC2 instances by tag: the cluster name is derived
 deterministically from the Prefect flow-run id, so the hook can
 recompute it even though Prefect runs hooks in a freshly imported copy

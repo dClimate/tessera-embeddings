@@ -363,17 +363,13 @@ Both paths use the same grid, so none of this is specific to the global store �
 global store is where getting it wrong is most expensive, and it is the reason the shard
 sizes above are the numbers they are.
 
-A subtle reality of distributed array workloads: **the task graph your scheduler has to
-plan grows quadratically with how finely you chunk the data.** Chunk too small and the
-scheduler spends more time managing tasks than the tasks spend doing work — on a
-20 km × 20 km area of interest, 200-pixel chunks build a graph of ten thousand nodes,
-which costs tens of seconds and about a gigabyte of scheduler memory before any data is
-read, and leaves overhead as most of the wall clock. Chunk too large and a worker cannot
+A chunk is the unit of work as well as of storage: one process ingests one, and one GPU actor infers one
+tile. Chunk too small and the same source files are opened again for every chunk they touch, and the
+bookkeeping per chunk becomes most of the wall clock. Chunk too large and a worker cannot
 fit one chunk in memory at all.
 
 Storage and read granularity are tuned separately. Ingest writes `INGEST_CHUNK_SIZE =
-4096` storage chunks to keep the satellite-ingest Dask graph small (a quarter of the
-spatial tasks), while inference reads a smaller sub-tile out of them — small enough to
+4096` storage chunks, each the work of one process and one stored object per band, while inference reads a smaller sub-tile out of them — small enough to
 keep peak GPU-node RAM in check. Zarr's `oindex` reads a sub-tile out of a 4096 chunk with
 no alignment requirement, so the two sizes are independent.
 
@@ -381,9 +377,9 @@ The read tile divides the output chunking, and both paths use the same one:
 `INFERENCE_CHUNK_SIZE = 2048`, so one inference tile is exactly one 2048-pixel shard
 ([ADR-008](../context_docs/decisions/008-global-store-architecture.md) D3). The global
 campaign also passes it explicitly, since that path requires the identity rather than
-merely matching it. Go smaller on the ingest chunk and the
-satellite-ingest scheduler drowns in tasks; go larger on the read tile and you exhaust the
-memory of a single-GPU worker. If you change either, profile.
+merely matching it. Go smaller on the ingest chunk and every
+source file is opened by more processes; go larger and each process holds more; go larger on the read tile
+and you exhaust the memory of a single-GPU worker. If you change either, profile.
 
 The powers of two are not cosmetic — they align every stage of the pipeline on one grid,
 so no stage rechunks its input:

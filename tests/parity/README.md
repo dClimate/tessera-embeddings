@@ -57,8 +57,8 @@ fix-forward — no flow may choose the mode until the stores match.
 
 ## Adding a parity test
 
-1. Bring up a `LocalCluster` Dask + a local Ray runtime via the
-   shared `conftest.py` fixtures.
+1. Take the shared `pool` fixture (`conftest.py`) for an ingest, or bring up a local Ray runtime for
+   inference.
 2. Run the Prefect flow against a temp output path. Use
    `flow.fn(**kwargs)` to bypass the Prefect runtime when the flow's
    shape allows; otherwise call the flow normally and let Prefect

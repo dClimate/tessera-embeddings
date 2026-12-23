@@ -98,8 +98,6 @@ cross-AZ transfer exposure is cents per run. This rests on an INVARIANT:
 **Ray actors must never exchange bulk data node-to-node; all bulk I/O goes
 to S3.** Any future feature that ships tensors/arrays between nodes (e.g.
 peer-to-peer prefetch) breaks the cost model and must revisit AZ pinning.
-The Dask provider (`providers/aws/dask.py`) is different — Dask genuinely
-shuffles between workers — and keeps its single-AZ pin.
 
 **In-region S3 is only free via the S3 gateway endpoint.** A subnet whose
 route table lacks the endpoint route sends S3 traffic through the NAT
@@ -263,47 +261,35 @@ fresh process after killing the flow's child process, so the hook must
 not rely on state the flow body stored — only on what it can recompute
 from the hook's `flow_run` argument.
 
-### The Dask/ECS analogue
+### Ingest containers need no hook
 
-The ingest clusters have the same failure mode with a simpler fix.
-`ecs_cluster` tears down at context-manager exit, which a hard cancel
-skips (the flow process is killed first) — a cancelled ingest once left
-23 workers plus a scheduler running in ECS. (NOT the `skip_cleanup`
-flag: that only disables dask-cloudprovider's startup sweep for debris
-from *prior* runs, and turning it off breaks cluster construction under
-AWS SSO.) So the ingest flows tag every cluster resource with their
-flow-run id (`ecs_cluster(resource_tags=...)`) and register
-`_dask_lifecycle.dask_cleanup_on_cancellation` for both cancellation
-and crash, which calls `stop_ecs_tasks_by_tag` — purely tag-based, so
-it needs no module state to survive the fresh-import hook process.
+An ingest leg runs in one container: the flow's process, and the worker processes it starts. A hard cancel
+kills only the flow's process, and Prefect's runner then waits for the container's output pipe to close,
+which surviving workers would hold open for ever. So each worker watches the process that started it and exits
+when it dies (`ingest.block_pool._exit_with_parent`). Nothing is lost: what a worker stored joins the
+store only when the flow's process commits it.
 
-```text
-normal exit    ── ecs_cluster finally ──► cluster.close()
-hard cancel ┐
-crash       ┴─ on_cancellation/on_crashed ──► stop_ecs_tasks_by_tag(
-                                                 "tessera-flow-run-id" = flow_run.id)
-```
+To check for containers left behind, look at the ECS tasks. Prefect shows only the run's state.
+`providers/aws/ecs.py` has what a sweep needs: a client that paces itself through ECS's tightest rate limit,
+and a stop-by-tag call.
 
 ### Cancel ONE run — terminal-state hooks are not deduplicated
 
 Cancelling a parent run and its child together delivers the transition twice,
 and the teardown hook runs twice. Diagnosed 2026-07-25 after a doubled
-`dask_cleanup_on_cancellation` was traced to the cancellation *method*, not to
+hook was traced to the cancellation *method*, not to
 Prefect: a single `set_flow_run_state(Cancelling)` on one run runs the hook
 exactly once. Registering the same callable on both `on_cancellation` and
 `on_crashed` is fine and is deliberate — a crashed run leaks exactly like a
 cancelled one.
 
-Survivable because both teardown hooks are idempotent by construction, and they
-must stay that way — the Ray hook especially, since two concurrent `ray down`
-invocations against one cluster is worse than two ECS sweeps. So: **cancel from
+Survivable because the Ray teardown hook is idempotent by construction, and it must stay that way: two
+concurrent `ray down` invocations against one cluster is worse than one. So: **cancel from
 the UI, or set `Cancelling` on one run**, and never add non-idempotent work to
-either hook.
+the hook.
 
-**Validating a change to these hooks needs a killed process, not a polite
-cancel.** In the observed run `ecs_cluster`'s `finally` had already removed 9 of
-10 tasks before the hook fired — a graceful cancel tests the hook against an
-already-empty cluster.
+**Validating a change to it needs a killed process, not a polite cancel**, which runs the context manager's
+own `finally` first and tests the hook against an already-empty cluster.
 
 ### Logging: do not add a handler when the root logger is configured
 
@@ -317,14 +303,6 @@ root logger being unconfigured; the package logger's LEVEL is still set
 unconditionally, which is the part that actually matters. Prefect UI logs are
 unaffected either way — they come from the `APILogHandler` on `prefect.flow_runs`,
 never from our package logger.
-
-Scope, measured rather than assumed: **only the flow-runner streams doubled.**
-The Dask scheduler and worker containers are launched by dask-cloudprovider and
-use `distributed`'s own logging, verified single-delivery (consecutive
-`scheduler health:` heartbeats carry unique timestamps). So the profiling tools
-read single-delivery streams and **their counts need no correction** —
-`ingest_log_queries.py` counts worker-stream lines and `watch_scheduler` parses
-the scheduler stream. Do not "fix" those numbers.
 
 ---
 

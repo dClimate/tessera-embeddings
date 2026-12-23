@@ -30,8 +30,7 @@ orchestration/prefect/
 │   │  shared private helpers (underscore = not a public import surface)
 │   ├── _cell_validation.py          # hand a tagged cell to its validator, don't wait
 │   ├── _child_runs.py               # child deployment runs: cancel sweeps, terminal-state check
-│   ├── _dask_lifecycle.py           # Dask/ECS teardown hook + run_on_cluster (task shell -> cluster)
-│   ├── _ray_lifecycle.py            # Ray teardown hook (the Ray analogue of the above)
+│   ├── _ray_lifecycle.py            # Ray teardown hook, for cancelled and crashed runs
 │   ├── _fleet_gate.py               # ingest gate (zero = pause) + inference pause flag
 │   └── _overrides.py                # per-run flow option overrides
 └── tasks/                  Layer 2: thin @task wrappers (~20 LOC each, ADR-002)
@@ -335,8 +334,8 @@ current mask through the campaign's own partitioner.
 
 > **Size the fleets to match.** These caps count *clusters* and *zones*, not
 > machines. Eight inference clusters at the default `num_actors` plus forty
-> concurrent ingests at the default `IngestSettings.max_workers` is a large amount
-> of EC2; lower `num_actors` and `max_workers` alongside, since running many narrow
+> concurrent ingests at the default `IngestSettings.max_processes` is a large amount
+> of EC2; lower `num_actors` and `max_processes` alongside, since running many narrow
 > fleets rather than few wide ones is the point of these defaults.
 
 Zone-parallelism is safe because inference is independent across zones, and fills
@@ -404,7 +403,7 @@ ROI's chunk count; pass `ingest_processes` / `num_actors` to override.
 | `generate_roi.py` | Rasterise a GeoJSON or S2-tile-footprint AOI into a chunked Zarr ROI mask. No cluster — runs entirely on the flow runner. Idempotent. |
 | `ingest_s2_roi_reflectance.py` | Two-phase S2 L2A ingest: load only SCL for cloud screening, then load reflectance bands for days that pass coverage. Writes mosaicked `reflectance.zarr`. |
 | `ingest_s1_roi_sar.py` | OPERA RTC-S1 ingest with EDL auth, batched windows, power-to-dB conversion, orbit filtering. Writes `sar_<orbit>.zarr`. |
-| `tessera_embeddings.py` | Distributed GPU inference: spin up Ray cluster, work-stealing dispatch across actors, Dask-based assembly. On-cancellation hook tears down EC2 instances. |
+| `tessera_embeddings.py` | Distributed GPU inference: spin up Ray cluster, work-stealing dispatch across actors, and assembly on worker processes. On-cancellation hook tears down EC2 instances. |
 | `tessera_full_pipeline.py` | Async master flow chaining the four above via `arun_deployment`. |
 | `build_land_mask.py` | Global campaign: build per-zone coverage bitmaps from the partner delivery registry (ADR-010). Optional pre-build delivery verification + post-build validation. No cluster. |
 | `seed_global_store.py` | Global campaign: create the global-store repo and seed every unseeded UTM-zone group (metadata-only, ADR-008 D1). Idempotent. No cluster. |
@@ -451,8 +450,8 @@ year has no run file for a tile it last wrote; refilling those tiles clears it. 
 ### Cancelling reaches every level
 
 `arun_deployment` creates an **independent** run: killing the flow that started
-one does not touch it. A cancelled campaign would otherwise leave Dask and Ray
-fleets billing, still writing into prefixes a retry is about to clear and
+one does not touch it. A cancelled campaign would otherwise leave ingest
+containers and Ray fleets billing, still writing into prefixes a retry is about to clear and
 rebuild — the one race the clear-and-rebuild recovery cannot survive.
 
 Each dispatching flow therefore stamps a tag derived from its own flow-run id on
@@ -472,11 +471,9 @@ Each flow keeps its own teardown hook as well; the sweep stops the runs those
 hooks then clean up after.
 
 > **Why so many flow files?** One per deployment, and each ingest is a single flow
-> (see [One flow per ingest](#one-flow-per-ingest)). The flows are kept thin — task-graph discipline
-> (per-date iteration for S2, batched windows for S1, ChunkSpec-granularity
-> assembly) lives in the domain modules. See
-> [`docs/ingest/performance.md`](../../../../docs/ingest/performance.md#background-how-dask-task-graphs-consume-scheduler-ram)
-> for the scheduler-RAM cost model that drives those choices, and
+> (see [One flow per ingest](#one-flow-per-ingest)). The flows are kept thin: how the work is cut up
+> lives in the domain modules. See
+> [`docs/ingest/performance.md`](../../../../docs/ingest/performance.md#how-a-leg-runs) for an ingest, and
 > [`inference/README.md`](../../inference/README.md#1-deciding-which-tiles-to-run)
 > for the assembly-side equivalent.
 
@@ -513,35 +510,29 @@ one of those functions should be able to see that it can be asked to fail.
 
 ## One flow per ingest
 
-Each ingest deployment is one `@flow`. It provisions its Dask cluster, then runs its task shell
-on that cluster with `run_on_cluster` (`flows/_dask_lifecycle.py`):
+Each ingest deployment is one `@flow`, in one container:
 
 ```
 ingest_s2_roi_reflectance(...)                  ← the deployment's @flow
-  with ecs_cluster(...) as cluster:             ← Fargate fleet (local_cluster() when use_local)
-    with maybe_performance_report(...):         ← no-op unless perf_report_uri is set
-      run_on_cluster(cluster.scheduler_address, ← PrefectDaskClient on that scheduler
-                     process_roi_reflectance, ...)
-        └── process_roi_reflectance             ← @task: a task run of the SAME flow run,
-                                                  executing on a Dask worker
+  └── process_roi_reflectance(...)              ← @task, in the flow's own process
+        └── with BlockPool(processes) as pool:  ← the leg's worker processes, in the same container
+              ingest_s2_roi_reflectance(pool=pool, ...)   ← the domain function
 ```
 
-- **Why not `@flow(task_runner=DaskTaskRunner(...))`.** A task runner binds when the flow is
-  defined, and the scheduler address exists only once the flow body has provisioned the
-  cluster. Submitting through a `PrefectDaskClient` needs no task runner, so one flow can do both.
-- **The driver runs on a worker.** The task shell is the ingest's driver loop, and it executes
-  on one Dask worker: `get_client()` there returns that worker's client, and the worker sizing
-  in `providers/aws/dask.py` is set for it.
-- **Logs.** Prefect's task engine on that worker sends the shell's `get_run_logger()` lines to
-  the API under the flow run, so the per-date and per-batch progress lines sit on the
-  deployment's own run, beside the flow's lines.
-- **Failure and teardown.** A failing task fails the flow with the task's exception.
-  `ecs_cluster` tears the fleet down on exit, and the `on_cancellation` / `on_crashed` hook
-  sweeps it by the flow-run tag when a kill skips that exit.
+- **Nothing is provisioned**, so there is nothing to tear down. If the flow is killed its workers exit by
+  themselves, which is why these flows register no terminal hook.
+- **`processes` is the leg's width**, and the caller states it: a container sees every core of the machine it
+  shares. `ingest_zone_year` derives it from the zone's land.
+- **Logs.** The task shell passes Prefect's run logger to the domain function, so the per-date and per-batch
+  progress lines sit on the deployment's own run. What the workers and the pool log goes to the container's
+  stream.
+- **Failure.** A failing task fails the flow with the task's exception. The leg resumes from its last commit
+  when it is dispatched again.
 
 `export_zone_rois` is the one flow that calls an inner flow, because it sizes its
-`ThreadPoolTaskRunner` per run. The decision record is
-[ADR 029](../../../../context_docs/decisions/029-one-flow-per-ingest.md).
+`ThreadPoolTaskRunner` per run. The decision records are
+[ADR 029](../../../../context_docs/decisions/029-one-flow-per-ingest.md) (one flow) and
+[ADR 046](../../../../context_docs/decisions/046-ingest-runs-on-a-process-pool.md) (one container).
 
 ## Task shells
 
@@ -550,31 +541,31 @@ Each `@task` shell is ~20 LOC. The pattern:
 ```python
 @task(name="...")
 def some_task(*, ...):
-    """Pull client + log from context, delegate to a domain function,
-    convert the dataclass result to a dict at the boundary."""
-    result = some_domain_function(
-        client=get_client(),
-        log=get_run_logger(),
-        ...
-    )
+    """Pull the logger from context, start the workers, delegate to a domain
+    function, convert the dataclass result to a dict at the boundary."""
+    with BlockPool(processes) as pool:
+        result = some_domain_function(
+            pool=pool,
+            log=get_run_logger(),
+            ...
+        )
     return asdict(result)
 ```
 
-Domain functions never reach for context — they take `client` and
+Domain functions never reach for context — they take their workers and
 `log` as explicit parameters. That keeps them testable without a
 running orchestrator (see `tests/parity/`).
 
 ## Provider selection
 
-Each flow accepts `use_local: bool = False`. When True, the flow
-imports `providers.local.dask` / `providers.local.ray` instead of
-`providers.aws.*` and runs against single-machine clusters. This is
-how `runners.plain` and the parity tests exercise the same code path
-without AWS.
+The inference flow accepts `use_local: bool = False`. When True, it
+imports `providers.local.ray` instead of `providers.aws.ray` and runs
+against a single-machine cluster. The ingest flows need no such switch: they
+run the same way on a laptop as in production, on as many `processes` as you
+give them.
 
-To run on a non-AWS cloud, fork the relevant flow file and replace
-the `from tessera_embeddings.providers.aws.dask import ecs_cluster`
-import with your provider. The domain functions don't change. See
+To run on a non-AWS cloud, fork the inference flow file and replace
+its `ray_cluster` import with your provider. The domain functions don't change. See
 [`docs/providers/adding-your-own.md`](../../../../docs/providers/adding-your-own.md).
 
 ## Running
@@ -583,7 +574,7 @@ import with your provider. The domain functions don't change. See
 # Unit-test parity (no Prefect server needed — uses prefect_test_harness):
 uv run pytest tests/parity -m parity
 
-# Local end-to-end (Local Dask + Local Ray):
+# Local end-to-end (worker processes + local Ray):
 uv run python -m tessera_embeddings.orchestration.runners.plain \
     examples/quickstart/config.yaml
 

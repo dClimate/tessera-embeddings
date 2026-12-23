@@ -28,7 +28,7 @@ same code runs against a test bucket or the real one without a flag.
 what type each holds, how they are compressed. The code that creates stores and the code
 that writes to them both read it, so the two cannot disagree.
 
-`ingest.py`, `inference.py`, `assembly.py` and `dask.py` hold the tunable numbers for each
+`ingest.py`, `inference.py` and `assembly.py` hold the tunable numbers for each
 pipeline stage: batch sizes, worker counts, retry limits, quality thresholds.
 
 `environment.py` sets options for the image-reading library, and must run before that

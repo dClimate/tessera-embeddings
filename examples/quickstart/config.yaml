@@ -39,7 +39,7 @@ time_window_end: "August 2024"
 # Single-orbit ingest is enough for the quickstart.
 s1_orbit: both
 
-# Local Dask cluster size on the runner host.
+# Worker processes for the ingest on this machine. Each holds about 1 GB.
 n_workers: 2
 
 # Model checkpoint. The quickstart pulls the v1.1 AWS encoder straight from
