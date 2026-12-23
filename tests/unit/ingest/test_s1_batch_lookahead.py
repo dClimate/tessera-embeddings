@@ -18,44 +18,23 @@ because the rule they pin lives in that loop rather than in the pipeline.
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
-import xarray as xr
 
 from tessera_embeddings.config.ingest import DROPPED, MISSING_BANDS
 from tessera_embeddings.ingest import live_windows as live_windows_mod
 from tessera_embeddings.ingest import s1_roi
-from tessera_embeddings.ingest.live_windows import WINDOW_COST_IN_CHUNKS, WINDOW_COST_IN_CHUNKS_OVERLAPPED
+from tessera_embeddings.ingest.live_windows import WINDOW_COST_IN_CHUNKS_OVERLAPPED
 from tessera_embeddings.ingest.opera_query import BURST_CENSUS_ATTR, BURST_ID
-from tessera_embeddings.ingest.provenance import stamp_fusion_positions
 from tessera_embeddings.ingest.solar_days import normalize_to_solar_day
+from tests.unit.in_process_pool import InProcessPool
 
 # Every S1 leg these tests run is kept off disk and network the same way.
 pytestmark = pytest.mark.usefixtures("s1_leg_offline")
-
-
-def _fake_client():
-    """A stand-in cluster that answers the read-failure rescue check.
-
-    The leg now refuses to start unless every worker confirms the rescues are installed, so a
-    client that ignored ``run`` would assert a fleet state nothing had established. ``run`` really
-    calls the function here, which reports the in-process install.
-    """
-    return type(
-        "C",
-        (),
-        {
-            "persist": staticmethod(lambda x: x),
-            "register_plugin": staticmethod(lambda _plugin: None),
-            "run": staticmethod(lambda fn, *a, **k: {"inproc://fake": fn(*a, **k)}),
-        },
-    )()
 
 
 def _burst(day: str, *, missing_bands: bool = False) -> SimpleNamespace:
@@ -81,6 +60,7 @@ def _run_ingest(
     existing: set[str],
     providers: list | None = None,
     writes: list | None = None,
+    leak_pad_days: bool = False,
     recorded_census: dict | None = None,
     **kwargs,
 ) -> list[str]:
@@ -94,41 +74,27 @@ def _run_ingest(
 
     That range is deliberately WIDER than the batch owns — ``fixed_day_ranges`` pads it a
     day either side so a solar day straddling a boundary is complete for whichever batch
-    owns it. A boundary day therefore comes back from two consecutive queries, and this
-    fake reproduces that faithfully: it stands in for ``ingest_tile``, which is upstream
-    of the ownership filter, so what these tests exercise is the write loop's in-process
-    dedup — the backstop behind ownership. Ownership itself is covered in
+    owns it — and the leg drops the days it does not own as the query returns them.
+    ``leak_pad_days`` hands those days over too, which is what exercises the write loop's
+    in-process dedup, the backstop behind ownership. Ownership itself is covered in
     test_solar_days.
-
-    Writes go a date at a time through ``write_day_windows`` — the only writer this
-    module has now that cropping is unconditional and the whole-batch ``write_dataset``
-    branch is gone.
     """
     written: list[str] = []
 
-    def fake_ingest_tile(
-        *, start_date: str, end_date: str, existing_dates=None, item_provider_fn=None, source_index=False, **_
-    ):
-        if source_index:
-            # What the real loader does with the record on: fuse the provider's items, stamped.
-            fused = item_provider_fn()
-            stamp_fusion_positions(fused, fused)
-        dates = [d for d in catalogue if start_date <= d <= end_date]
-        if not dates:
-            return None, {}
-        ds = xr.Dataset(
-            {"VV": (("time", "y", "x"), np.zeros((len(dates), 1, 1), dtype="float32"))},
-            coords={"time": np.array(dates, dtype="datetime64[ns]")},
-        )
-        return ds, {}
+    def fake_query(*, start_date: str, end_date: str, item_provider_fn, **_):
+        items = item_provider_fn()
+        if leak_pad_days:
+            items = [_burst(d) for d in catalogue if start_date <= d <= end_date]
+        return items, {}
 
-    def fake_write_day_windows(_store, data, *_args, **kwargs):
-        written.append(str(data["time"].values[0])[:10])
+    def fake_write_days_blocks(_target, days, _pool, _read, **kwargs):
+        (day,) = days
+        written.append(day.date)
         if writes is not None:
-            writes.append(kwargs)
+            writes.append({**kwargs, "granules": day.granules})
 
-    monkeypatch.setattr(s1_roi, "ingest_tile", fake_ingest_tile)
-    monkeypatch.setattr(s1_roi, "write_day_windows", fake_write_day_windows)
+    monkeypatch.setattr(s1_roi, "query_stac_items", fake_query)
+    monkeypatch.setattr(s1_roi, "write_days_blocks", fake_write_days_blocks)
     monkeypatch.setattr(s1_roi, "get_existing_dates", lambda _store, **_kw: set(existing))
     monkeypatch.setattr(s1_roi, "get_root_attr", lambda _store, _key, **_kw: recorded_census)
 
@@ -155,7 +121,7 @@ def _run_ingest(
         start_date=kwargs.pop("start_date", "2024-01-01"),
         end_date=kwargs.pop("end_date", "2024-01-04"),
         store_path="s3://bucket/mosaics",
-        client=_fake_client(),
+        pool=InProcessPool(),
         orbit="ascending",
         batch_days=kwargs.pop("batch_days", 2),
         **kwargs,
@@ -188,6 +154,7 @@ def test_a_solar_day_in_two_batches_is_written_once(monkeypatch, pipe: bool) -> 
         catalogue=["2024-01-01", "2024-01-02", "2024-01-04"],
         existing=set(),
         pipeline_batches=pipe,
+        leak_pad_days=True,
     )
     assert written.count("2024-01-02") == 1, f"the shared solar day was written twice: {written}"
     assert written == ["2024-01-01", "2024-01-02", "2024-01-04"]
@@ -206,13 +173,12 @@ def test_dates_already_in_the_store_are_skipped_on_resume(monkeypatch, pipe: boo
 
 
 def _run_with_footprints(
-    monkeypatch, dates, bboxes_by_date, *, narrow: bool, windows: int = 4, costs: dict | None = None, **ingest_kwargs
-):
-    """Drive the ingest with a controllable per-date footprint.
+    monkeypatch, bboxes_by_date: dict[str, list], *, narrow: bool = True, windows: int = 4, costs: dict | None = None
+) -> list[tuple[str, int]]:
+    """Drive the ingest with a controllable per-date footprint; return each written date's window count.
 
     ``bboxes_by_date`` maps a date to the item bboxes reported for it, which is what decides
-    the footprint. A date whose items all carry ``None`` has imagery reaching NO window; a
-    date with no items at all is UNKNOWN, which is a different case and must fall back.
+    the footprint: a date reaches one window for each bbox that is not ``None``.
 
     Pass ``costs`` to collect the window price each of the two merges was given, under
     the keys ``"run"`` and ``"date"``. Recorded here rather than by re-patching from the
@@ -221,142 +187,68 @@ def _run_with_footprints(
     written: list[tuple[str, int]] = []
     all_windows = [type("W", (), {"y0": i, "y1": i + 1, "x0": 0, "x1": 1})() for i in range(windows)]
 
-    def fake_ingest_tile(*, start_date: str, item_provider_fn=None, **_):
-        if item_provider_fn is not None:
-            item_provider_fn()  # let the capture wrapper see the items
-        # Coordinates at NOON of each solar day, which is what odc returns once items have
-        # passed normalize_to_solar_day. Building them from the raw strings instead would
-        # model a state production cannot reach — the footprint join keys on the exact
-        # timestamp, so the two sides have to agree.
-        coords = np.array([f"{d[:10]}T12:00:00" for d in dates], dtype="datetime64[ns]")
-        ds = xr.Dataset(
-            {"VV": (("time", "y", "x"), np.zeros((len(dates), 1, 1), dtype="float32"))},
-            coords={"time": coords},
-        )
-        return ds, {}
-
-    def fake_items():
-
-        out = []
-        for d, boxes in bboxes_by_date.items():
-            for b in boxes:
-                out.append(
-                    type("I", (), {"datetime": dt.datetime.fromisoformat(d).replace(tzinfo=dt.UTC), "bbox": b})()
-                )
-        return out
+    def fake_items() -> list:
+        items = []
+        for day, boxes in bboxes_by_date.items():
+            for bbox in boxes:
+                items.append(_burst(day))
+                items[-1].bbox = bbox
+        return items
 
     # windows_for_date is real geometry; stub it to express "reaches these many windows"
     # so the test pins the SKIP and NARROW rules rather than re-testing that function.
     def fake_windows_for_date(run_windows, bboxes, _geobox, *, window_cost_in_chunks=None, **_kw):
         if costs is not None:
             costs["date"] = window_cost_in_chunks
-        reach = len([b for b in bboxes if b is not None])
-        return run_windows[:reach]
+        return run_windows[: len([b for b in bboxes if b is not None])]
 
     def fake_live_windows_for_mask(*_a, window_cost_in_chunks=None, **_k):
         if costs is not None:
             costs["run"] = window_cost_in_chunks
         return all_windows
 
-    monkeypatch.setattr(s1_roi, "ingest_tile", fake_ingest_tile)
+    monkeypatch.setattr(s1_roi, "query_stac_items", lambda *, item_provider_fn, **_k: (item_provider_fn(), {}))
     monkeypatch.setattr(s1_roi, "windows_for_date", fake_windows_for_date)
     monkeypatch.setattr(s1_roi, "make_s1_item_provider", lambda *a, **k: fake_items)
     monkeypatch.setattr(
-        s1_roi,
-        "write_day_windows",
-        lambda _s, data, w, **_k: written.append((str(data["time"].values[0])[:10], len(w))),
+        s1_roi, "write_days_blocks", lambda _t, days, *_a, **_k: written.extend((d.date, len(d.blocks)) for d in days)
     )
     monkeypatch.setattr(s1_roi, "get_existing_dates", lambda _s, **_kw: set())
     monkeypatch.setattr(live_windows_mod, "live_windows_for_mask", fake_live_windows_for_mask)
-    monkeypatch.setattr(s1_roi, "solar_grouping_longitude", lambda _roi: 0.0)
 
     s1_roi.ingest_s1_roi_sar(
         roi_zarr_path="s3://bucket/roi.zarr",
         start_date="2024-01-01",
         end_date="2024-01-02",
         store_path="s3://bucket/mosaics",
-        client=_fake_client(),
+        pool=InProcessPool(),
         orbit="ascending",
         batch_days=5,
         narrow_windows_per_date=narrow,
-        **ingest_kwargs,
     )
     return written
 
 
-def test_a_date_reaching_no_live_window_is_skipped(monkeypatch) -> None:
-    """Writing it would build a full graph to store nothing — all-fill chunks never persist.
+_BOX = (0, 0, 1, 1)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+def test_a_date_reaching_no_live_window_is_skipped(monkeypatch, narrow: bool) -> None:
+    """Writing it would commit a slot that holds nothing — all-fill chunks never persist.
 
     Skipped regardless of the narrowing flag, since it costs nothing either way.
     """
-    for narrow in (False, True):
-        written = _run_with_footprints(
-            monkeypatch,
-            dates=["2024-01-01T00:00:00", "2024-01-02T00:00:00"],
-            # The second date HAS imagery (so its group exists and keys to the slice) but
-            # none of it reaches a live window.
-            bboxes_by_date={"2024-01-01T00:00:00": [(0, 0, 1, 1)], "2024-01-02T00:00:00": [None]},
-            narrow=narrow,
-        )
-        assert [d for d, _ in written] == ["2024-01-01"], f"narrow={narrow}: {written}"
+    written = _run_with_footprints(monkeypatch, {"2024-01-01": [_BOX], "2024-01-02": [None]}, narrow=narrow)
+    assert [d for d, _ in written] == ["2024-01-01"]
 
 
-def test_a_date_with_no_items_at_all_is_written_in_full_not_skipped(monkeypatch) -> None:
-    """Reaches-nothing and we-do-not-know must not collapse into the same branch.
-
-    No items for a slice means the footprint is unknown, and the conservative answer is to
-    write every window. Treating it as "reaches nothing" would silently drop the date.
-    """
-    written = _run_with_footprints(
-        monkeypatch,
-        dates=["2024-01-01T00:00:00", "2024-01-02T00:00:00"],
-        bboxes_by_date={"2024-01-01T00:00:00": [(0, 0, 1, 1)]},  # nothing for the 2nd date
-        narrow=True,
-    )
-    assert ("2024-01-02", 4) in written, f"unknown footprint must write everything: {written}"
-
-
-def test_narrowing_writes_only_the_windows_a_date_reaches(monkeypatch) -> None:
-    """With the flag on, a date writes its own footprint rather than the run's full set."""
-    written = _run_with_footprints(
-        monkeypatch,
-        dates=["2024-01-01T00:00:00"],
-        bboxes_by_date={"2024-01-01T00:00:00": [(0, 0, 1, 1), (0, 0, 1, 1)]},  # reaches 2 of 4
-        narrow=True,
-    )
-    assert written == [("2024-01-01", 2)]
-
-
-def test_narrowing_off_writes_every_window(monkeypatch) -> None:
+@pytest.mark.parametrize(("narrow", "expected"), [(True, 2), (False, 4)], ids=["narrowed", "every-window"])
+def test_narrowing_writes_only_the_windows_a_date_reaches(monkeypatch, narrow: bool, expected: int) -> None:
     """The flag is the only thing that changes what is written; the skip rule is separate."""
-    written = _run_with_footprints(
-        monkeypatch,
-        dates=["2024-01-01T00:00:00"],
-        bboxes_by_date={"2024-01-01T00:00:00": [(0, 0, 1, 1), (0, 0, 1, 1)]},
-        narrow=False,
-    )
-    assert written == [("2024-01-01", 4)], "narrowing off must write the full window set"
+    assert _run_with_footprints(monkeypatch, {"2024-01-01": [_BOX, _BOX]}, narrow=narrow) == [("2024-01-01", expected)]
 
 
-def test_an_unmatched_timestamp_falls_back_to_every_window(monkeypatch) -> None:
-    """THE safety property. A slice whose timestamp matches no captured group must write
-    EVERYTHING, never nothing — narrowing to a footprint we cannot verify would silently
-    drop imagery, which is the one failure nothing downstream would catch.
-    """
-    written = _run_with_footprints(
-        monkeypatch,
-        dates=["2024-01-01T00:00:00"],
-        # Items sit at a different instant, so no group keys to the loaded slice.
-        bboxes_by_date={"2024-01-03T09:15:00": [(0, 0, 1, 1)]},
-        narrow=True,
-    )
-    assert written == [("2024-01-01", 4)], f"unmatched slice must not be narrowed or skipped: {written}"
-
-
-@pytest.mark.parametrize(
-    ("overlap", "price"), [(True, WINDOW_COST_IN_CHUNKS_OVERLAPPED), (False, WINDOW_COST_IN_CHUNKS)]
-)
-def test_per_date_narrowing_is_priced_like_the_run(monkeypatch, overlap, price) -> None:
+def test_per_date_narrowing_is_priced_like_the_run(monkeypatch) -> None:
     """The run's window price must reach the per-date re-merge, not stop at the run.
 
     Both merges answer the same question — is a window boundary worth the dead area it
@@ -365,15 +257,8 @@ def test_per_date_narrowing_is_priced_like_the_run(monkeypatch, overlap, price) 
     ``windows_for_date`` itself in test_live_windows.
     """
     costs: dict = {}
-    _run_with_footprints(
-        monkeypatch,
-        dates=["2024-01-01T00:00:00"],
-        bboxes_by_date={"2024-01-01T00:00:00": [(0, 0, 1, 1)]},
-        narrow=True,
-        costs=costs,
-        overlap_window_writes=overlap,
-    )
-    assert costs == {"run": price, "date": price}
+    _run_with_footprints(monkeypatch, {"2024-01-01": [_BOX]}, costs=costs)
+    assert costs == {"run": WINDOW_COST_IN_CHUNKS_OVERLAPPED, "date": WINDOW_COST_IN_CHUNKS_OVERLAPPED}
 
 
 def test_the_assessed_window_is_recorded_when_a_resume_writes_no_new_date(monkeypatch) -> None:
@@ -418,19 +303,18 @@ def test_an_all_ocean_roi_banks_no_empty_dates(monkeypatch) -> None:
 
     With no window there is nowhere to put a pixel, and each date would still be
     COMMITTED — a time slot holding nothing, which `get_existing_dates` then reports as
-    ingested, so no later run revisits it. The per-date footprint fallback cannot help:
-    the set it falls back to is the empty one. The campaign screens these cells out
+    ingested, so no later run revisits it. The campaign screens these cells out
     up front; the public ROI path has no such preflight.
     """
     written: list[str] = []
     queried: list[str] = []
 
-    def fake_ingest_tile(**_kwargs):
+    def fake_query(**_kwargs):
         queried.append("query")
-        return None, {}
+        return [], {}
 
-    monkeypatch.setattr(s1_roi, "ingest_tile", fake_ingest_tile)
-    monkeypatch.setattr(s1_roi, "write_day_windows", lambda *a, **k: written.append("write"))
+    monkeypatch.setattr(s1_roi, "query_stac_items", fake_query)
+    monkeypatch.setattr(s1_roi, "write_days_blocks", lambda *a, **k: written.append("write"))
     monkeypatch.setattr(s1_roi, "get_existing_dates", lambda _store, **_kw: set())
     monkeypatch.setattr(
         s1_roi,
@@ -445,7 +329,7 @@ def test_an_all_ocean_roi_banks_no_empty_dates(monkeypatch) -> None:
         start_date="2024-01-01",
         end_date="2024-01-04",
         store_path="s3://bucket/mosaics",
-        client=_fake_client(),
+        pool=InProcessPool(),
         orbit="ascending",
     )
 
@@ -661,15 +545,15 @@ def test_s1_batch_windows_tile_inclusive_range_without_overlap(monkeypatch) -> N
     queried: list[tuple[str, str]] = []
     provided: list[tuple[str, str]] = []
 
-    def fake_ingest_tile(**kwargs):
+    def fake_query(**kwargs):
         queried.append((kwargs["start_date"], kwargs["end_date"]))
-        return None, None
+        return [], {}
 
     def fake_provider(*args, **_kwargs):
         provided.append((args[2], args[3]))
         return lambda: []
 
-    monkeypatch.setattr(s1_roi, "ingest_tile", fake_ingest_tile)
+    monkeypatch.setattr(s1_roi, "query_stac_items", fake_query)
     monkeypatch.setattr(s1_roi, "make_s1_item_provider", fake_provider)
     monkeypatch.setattr(s1_roi, "get_existing_dates", lambda *_a, **_k: set())
 
@@ -678,7 +562,7 @@ def test_s1_batch_windows_tile_inclusive_range_without_overlap(monkeypatch) -> N
         start_date="2024-01-01",
         end_date="2024-03-01",
         store_path="/tmp/store",
-        client=_fake_client(),
+        pool=InProcessPool(),
         orbit="ascending",
         batch_days=30,
     )
@@ -703,7 +587,7 @@ def test_s1_batch_windows_tile_inclusive_range_without_overlap(monkeypatch) -> N
 
 @pytest.mark.parametrize("pipe", _WRITE_PATHS)
 def test_each_written_date_carries_its_own_burst_list(monkeypatch, pipe: bool) -> None:
-    """With the record on, a date's write lists the bursts its load fused, then those set aside."""
+    """With the record on, a date's write lists the bursts its plan fuses, then those set aside."""
     writes: list = []
     written = _run_ingest(
         monkeypatch,

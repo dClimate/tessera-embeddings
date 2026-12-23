@@ -302,7 +302,7 @@ def _write_ingest_marker(store_path: str, fingerprint: dict, *, get_credentials:
 _WORKERS_PER_LIVE_CHUNK = 0.5
 _WORKERS_FLOOR = 10
 
-# S2's worker processes under ``use_local``, where the machine is a laptop and not sized to the cell.
+# A leg's worker processes under ``use_local``, where the machine is a laptop and not sized to the cell.
 _LOCAL_PROCESSES = 4
 
 
@@ -605,7 +605,7 @@ async def ingest_zone_year(
             write the mosaic go through the ROI engine's own storage path, which is
             us-west-2-only today — a pre-existing limitation independent of this flow, and
             all campaign data lives in us-west-2 by the RTC-archive constraint.
-        use_local: Run ingestion on a local Dask cluster (dev).
+        use_local: Give each ingest leg a laptop's few worker processes, whatever the cell's size (dev).
         update: Name of a targeted update (:mod:`tessera_embeddings.storage.update`) to ingest
             for. Its plan supplies the mask, the shards (the ROI covers only their 4096-px
             blocks), ``min_valid_coverage`` and ``allow_partial_window``, and the ROI and
@@ -809,18 +809,14 @@ async def ingest_zone_year(
         "s3_region": s3_region,
     }
     orbits = _active_orbits(s1_orbit)
-    # Optional perf-report capture: the setting is a base URI, scoped by CELL then by child.
-    # run-global-campaign hands the SAME IngestSettings to every (zone, year), so a base-only
-    # path would have concurrent cells racing on one s2.html with later cells overwriting
-    # earlier ones; the per-child suffix separates the S1 orbits from S2 within a cell.
-    perf_cell = ingest_settings.perf_report_uri
-    perf_base = f"{perf_cell.rstrip('/')}/{zone}-{year}" if perf_cell else None
     # S1 runs NARROWER than S2. Its work is a fixed
     # fraction of S2's, so an equal fleet finishes early then holds quota it cannot use — and
     # quota is what limits concurrent cells, hence the campaign's schedule.
     s1_workers = _s1_max_workers(max_workers, ingest_settings)
-    s2_processes = _LOCAL_PROCESSES if use_local else pool_processes(max_workers)
-    log.info("Zone %s: S2 processes=%d, each S1 orbit max_workers=%d", zone, s2_processes, s1_workers)
+    s2_processes, s1_processes = (
+        _LOCAL_PROCESSES if use_local else pool_processes(workers) for workers in (max_workers, s1_workers)
+    )
+    log.info("Zone %s: S2 processes=%d, each S1 orbit processes=%d", zone, s2_processes, s1_processes)
     # Stamped on every child so the terminal hooks can find them from this flow-run id alone
     # (see _CHILD_TAG_PREFIX). None outside a Prefect run — a direct .fn() call in tests
     # dispatches nothing worth sweeping.
@@ -836,10 +832,7 @@ async def ingest_zone_year(
                 **common,
                 "orbit": orbit,
                 "batch_days": ingest_settings.batch_days,
-                "min_workers": ingest_settings.floor_for(s1_workers),
-                "max_workers": s1_workers,
-                "use_local": use_local,
-                "perf_report_uri": f"{perf_base}/s1-{orbit}.html" if perf_base else None,
+                "processes": s1_processes,
             },
             _leg_store(mosaic_base, orbit),
         )

@@ -30,7 +30,7 @@ from tessera_embeddings.orchestration.prefect.tasks.ingest import process_roi_re
 #: Knobs that must be plumbed end to end, per sensor. Not every domain parameter belongs
 #: here — credential callbacks and loggers are constructed per layer by design — so this
 #: lists the ones a flow forwards.
-S1_KNOBS = ("batch_days", "overlap_window_writes", "pipeline_batches", "provenance")
+S1_KNOBS = ("batch_days", "pipeline_batches", "narrow_windows_per_date", "provenance")
 S2_KNOBS = ("pipeline_dates", "batch_dates", "batch_blocks_per_process", "provenance")
 
 

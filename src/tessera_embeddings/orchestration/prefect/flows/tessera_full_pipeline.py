@@ -97,8 +97,7 @@ async def tessera_full_pipeline(
         force_crs: Optional CRS override for ROI generation.
         ingest_min_workers: Override for ingest Dask min_workers (None auto-sizes from
             the chunk count).
-        ingest_max_workers: Override for ingest Dask max_workers. S2 runs on processes instead, three
-            for each worker.
+        ingest_max_workers: Override for the ingest's width. Each leg gets three processes for every one.
         num_actors: Override for Ray GPU actor count.
         s1_orbit: SAR orbit direction — ``"ascending"``, ``"descending"`` or ``"both"``;
             ``"both"`` ingests both orbits concurrently.
@@ -206,24 +205,17 @@ async def tessera_full_pipeline(
         "start_date": start_date,
         "end_date": end_date,
         "store_path": store_path,
+        "processes": pool_processes(ingest_max_workers),
     }
     s1_orbits_to_ingest = _active_orbits(s1_orbit)
     s1_coros = [
         arun_deployment(
             deployments.ingest_s1_roi_sar,
-            parameters={
-                **ingest_params_common,
-                "orbit": orbit,
-                "min_workers": ingest_min_workers,
-                "max_workers": ingest_max_workers,
-            },
+            parameters={**ingest_params_common, "orbit": orbit},
         )
         for orbit in s1_orbits_to_ingest
     ]
-    s2_coro = arun_deployment(
-        deployments.ingest_s2_roi_reflectance,
-        parameters={**ingest_params_common, "processes": pool_processes(ingest_max_workers)},
-    )
+    s2_coro = arun_deployment(deployments.ingest_s2_roi_reflectance, parameters=ingest_params_common)
     results = await asyncio.gather(*s1_coros, s2_coro)
     *s1_runs, s2_run = results
     for orbit, s1_run in zip(s1_orbits_to_ingest, s1_runs, strict=True):

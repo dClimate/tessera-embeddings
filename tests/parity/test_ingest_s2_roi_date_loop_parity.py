@@ -16,21 +16,19 @@ this is a ``parity`` test but not an ``integration`` one.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 import pystac
 import pytest
-import zarr
 
 from tessera_embeddings.config.ingest import SKIPPED_DAYS_ARRAY, SKIPPED_GRANULES_ARRAY, SOURCE_INDEX_VAR
 from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.config.satellites import S2_SCL_INVALID_CLASSES
 from tessera_embeddings.ingest import s2_roi
 from tessera_embeddings.ingest.block_pool import BlockPool
-from tessera_embeddings.storage.zarr_store import get_existing_dates, open_repo, open_store
-from tests.parity.helpers import assert_zarr_equivalent
+from tessera_embeddings.storage.zarr_store import get_existing_dates, open_store
+from tests.parity.helpers import assert_zarr_equivalent, snapshots
 from tests.unit.source_rasters import EAST, HARMONISED, NORTH, S2, SIZE, stac_item, write_raster
 
 PROVIDER, COLLECTION = S2["provider"], S2["collection"]
@@ -41,28 +39,6 @@ INVALID_CLASS = sorted(S2_SCL_INVALID_CLASSES)[0]
 # At batch_dates=3 the dates batch as [01, 02, 03] and [04, 05], so the first batch holds a skip.
 DATES = ("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05")
 GATE_FAILS_ON = "2024-01-03"
-#: The ROI, on a 10 m grid the 20 m sources overlap in part.
-PIXELS = 96
-
-
-@pytest.fixture(scope="module")
-def pool() -> Iterator[BlockPool]:
-    with BlockPool(2) as running:
-        yield running
-
-
-@pytest.fixture
-def roi_zarr(tmp_path: Path) -> Path:
-    """An ROI mask with a corner of sea and the attrs ``read_roi_metadata`` requires."""
-    path = tmp_path / "roi.zarr"
-    array = zarr.open(str(path), mode="w", shape=(PIXELS, PIXELS), chunks=(PIXELS, PIXELS), dtype="bool")
-    mask = np.ones((PIXELS, PIXELS), dtype=bool)
-    mask[:20, :30] = False
-    array[:] = mask
-    array.attrs["crs"] = "EPSG:32633"
-    array.attrs["transform"] = [10.0, 0.0, EAST, 0.0, -10.0, NORTH]
-    array.attrs["bbox_wgs84"] = [15.0, 45.1, 15.02, 45.16]
-    return path
 
 
 @pytest.fixture
@@ -110,10 +86,6 @@ def _ingest(roi_zarr: Path, store_path: Path, pool: BlockPool, **mode):
     )
 
 
-def _snapshots(store: Path) -> int:
-    return len(list(open_repo(str(store / "reflectance.zarr")).ancestry(branch="main")))
-
-
 @pytest.mark.parity
 @pytest.mark.parametrize(
     ("mode", "commits"),
@@ -156,4 +128,7 @@ def test_a_write_mode_produces_the_per_date_store(
 
     # The commit-granularity contract: per-date writing commits each date alone; batches of
     # three commit [01, 02] and [04, 05].
-    assert _snapshots(plain_store) - _snapshots(mode_store) == (len(DATES) - 1) - commits
+    assert (
+        snapshots(plain_store / "reflectance.zarr") - snapshots(mode_store / "reflectance.zarr")
+        == (len(DATES) - 1) - commits
+    )

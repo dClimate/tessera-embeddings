@@ -1,5 +1,7 @@
 """Fixtures shared by the ingest subject's tests."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pystac
 import pytest
@@ -7,6 +9,7 @@ import zarr
 
 from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.ingest import live_windows, opera_query, provenance, s1_roi
+from tessera_embeddings.ingest.block_load import DayPlan
 from tests.unit.source_rasters import EAST, GRID, HARMONISED, NORTH, RAW, S1, S2, SIZE, stac_item, write_raster
 
 
@@ -14,12 +17,18 @@ from tests.unit.source_rasters import EAST, GRID, HARMONISED, NORTH, RAW, S1, S2
 def s1_leg_offline(monkeypatch):
     """Stub every read the S1 leg makes that a domain test does not assert on.
 
-    The ROI mask and its metadata, the run's live windows (one 1x1 window), the item provider
-    and the ROI store's provenance. What a test is about (the catalogue, the writes, the
+    The ROI's metadata, the run's live windows (one 1x1 window), the item provider, each day's plan
+    (one block a window) and the ROI store's provenance. What a test is about (the catalogue, the writes, the
     store's existing dates) it patches itself.
     """
-    monkeypatch.setattr(s1_roi, "apply_roi_mask", lambda data, *a, **k: data)
-    monkeypatch.setattr(s1_roi, "read_roi_mask", lambda *a, **k: object())
+
+    def plan_day(items, spec, _geobox, windows):
+        if spec.source_index:
+            provenance.stamp_fusion_positions(items, items)
+        blocks = tuple(SimpleNamespace(window=window, cost=1) for window in windows)
+        return DayPlan(items[0].datetime.date(), blocks, {"0_VV": np.dtype("uint16")})
+
+    monkeypatch.setattr(s1_roi, "plan_day", plan_day)
     monkeypatch.setattr(
         s1_roi,
         "read_roi_metadata",

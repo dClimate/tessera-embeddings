@@ -199,20 +199,6 @@ class TestTheContextCompletesTheReason:
         assert is_provider_refusal(arrived) is False, "the stale line was inherited"
         assert is_unreadable_source(arrived) is True, "so the failure is still read as bad bytes"
 
-    def test_the_radar_path_hands_the_context_its_cluster(self) -> None:
-        """Radar's evidence is on the READING workers, so a context with no client decides from the
-        chain alone, silently. The optical path has no cluster: its pool brings the evidence back
-        with each failed block.
-        """
-        src = (_SRC / "ingest" / "s1_roi.py").read_text()
-        contexts = re.findall(r"read_failure_context\(([^)]*)\)", src)
-        assert contexts, "no read_failure_context call found — has it been renamed?"
-        for call in contexts:
-            assert "client=client" in call, (
-                f"`read_failure_context({call})` cannot collect what GDAL logged "
-                "without the cluster, so a refusal there reads as unreadable data"
-            )
-
 
 class TestEveryComputeThatReadsSourceIsAttributed:
     """A read failure must name its granules wherever the read happens, not only at the gate.

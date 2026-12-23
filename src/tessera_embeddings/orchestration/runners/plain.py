@@ -1,7 +1,7 @@
 """Orchestrator-free pipeline runner.
 
-Runs ROI generation → S2 + S1 ingestion → inference → assembly end-to-end using local Dask for
-ingest, local Ray for inference, and worker processes for assembly. Proves layer separation is
+Runs ROI generation → S2 + S1 ingestion → inference → assembly end-to-end using local Ray for
+inference, and worker processes for ingest and assembly. Proves layer separation is
 real — every step calls the same domain function the Prefect flows do.
 
 Device comes from the ``device`` key in the YAML config (``"auto"`` | ``"cpu"`` | ``"cuda"``;
@@ -21,8 +21,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast, get_args
@@ -30,7 +29,6 @@ from typing import Any, Literal, NamedTuple, cast, get_args
 import numpy as np
 import yaml
 import zarr
-from dask.distributed import Client
 
 from tessera_embeddings.config.assembly import AssemblyConfig
 from tessera_embeddings.config.inference import (
@@ -56,13 +54,12 @@ from tessera_embeddings.inference.orchestration_helpers import (
     read_upstream_manifests,
 )
 from tessera_embeddings.inference.runner import run_inference
-from tessera_embeddings.ingest.auth import get_s3_credentials, set_s3_credentials
+from tessera_embeddings.ingest.auth import get_s3_credentials
 from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.roi import rasterize_roi_zarr
 from tessera_embeddings.ingest.roi_processing import DEFAULT_MIN_VALID_COVERAGE
 from tessera_embeddings.ingest.s1_roi import ingest_s1_roi_sar
 from tessera_embeddings.ingest.s2_roi import ingest_s2_roi_reflectance
-from tessera_embeddings.providers.local.dask import local_cluster
 from tessera_embeddings.providers.local.ray import ray_cluster
 from tessera_embeddings.storage.campaign import pin_tag
 from tessera_embeddings.storage.global_store import open_global_repo
@@ -103,13 +100,6 @@ def _resolve_num_gpus(device: str) -> int:
     if device == "cuda" and not available:
         raise RuntimeError("device='cuda' requested but no CUDA device is visible on this host")
     return 1 if available else 0
-
-
-@contextmanager
-def _dask_client(n_workers: int) -> Generator[Client]:
-    """Create a local Dask cluster + connected client."""
-    with local_cluster(n_workers=n_workers) as cluster, Client(cluster) as client:
-        yield client
 
 
 #: Upstream-manifest fields that describe what a mosaic CONTAINS, and so belong in the staging
@@ -218,7 +208,7 @@ def _run_ingest(
     s1_use_s3_direct: bool,
     min_valid_coverage: float = DEFAULT_MIN_VALID_COVERAGE,
 ) -> None:
-    """Run S2 then S1 ingestion: S2 on ``n_workers`` processes, S1 on a local Dask cluster that wide.
+    """Run S2 then S1 ingestion, each on ``n_workers`` processes.
 
     One after the other, because a laptop has no cores to spare for both at once.
     """
@@ -238,27 +228,23 @@ def _run_ingest(
         )
     log.info("S2 ingestion: %s", s2_result)
 
-    with _dask_client(n_workers) as client:
-        log.info("Local Dask cluster ready: scheduler=%s", client.scheduler_info()["address"])
-        for orbit in _active_orbits(s1_orbit):
-            log.info("Ingesting S1 SAR (orbit=%s, use_s3_direct=%s)", orbit, s1_use_s3_direct)
-            # When S3 direct is on, the domain function expects callables that fetch ASF STS
-            # credentials and broadcast them to the cluster (the Prefect flow wires these the same
-            # way); without them GDAL hits /vsis3/ with no AWS env vars and ASF rejects it.
+    # A pool of its own: its workers read on ASF's credentials, which would follow them to the next leg.
+    for orbit in _active_orbits(s1_orbit):
+        log.info("Ingesting S1 SAR (orbit=%s, use_s3_direct=%s)", orbit, s1_use_s3_direct)
+        with BlockPool(n_workers) as pool:
             s1_result = ingest_s1_roi_sar(
                 roi_zarr_path=roi_path,
                 start_date=start_date,
                 end_date=end_date,
                 store_path=mosaic_base,
-                client=client,
+                pool=pool,
                 orbit=orbit,  # ty: ignore[invalid-argument-type]
                 use_s3_direct=s1_use_s3_direct,
                 edl_credentials_fn=get_s3_credentials if s1_use_s3_direct else None,
-                apply_credentials_fn=set_s3_credentials if s1_use_s3_direct else None,
                 log=log,
                 storage_options=storage_options,
             )
-            log.info("S1 ingestion (%s): %s", orbit, s1_result)
+        log.info("S1 ingestion (%s): %s", orbit, s1_result)
 
 
 class _Update(NamedTuple):

@@ -1,24 +1,24 @@
 """Sentinel-1 OPERA RTC SAR ingestion for ROI-based regions.
 
-Orchestrator-unaware: no Prefect imports, no ``get_run_logger``, no ``get_client``, no direct
-env-var reads for secrets. Callers supply a connected :class:`dask.distributed.Client`, a logger,
-and (where required) a credential callback.
+Orchestrator-unaware: no Prefect imports, no ``get_run_logger``, no direct
+env-var reads for secrets. Callers supply a running
+:class:`~tessera_embeddings.ingest.block_pool.BlockPool`, a logger, and (where required) a credential
+callback. This process queries, plans and commits; the pool's workers read every pixel and store it.
 
-1. Read ROI metadata + lazy mask once per batch, so Dask graphs reference fresh keys whenever
-   credentials are refreshed.
-2. Walk the date range in batches of ``batch_days`` to keep each ``compute()`` graph manageable.
-3. Each batch:
+1. Walk the date range in batches of ``batch_days``, so catalogue items are held a batch at a time.
+2. Each batch:
 
    * Renew the OPERA read credentials whenever they are close to expiring. A background ticker
      owns this, so renewal does not wait for a unit of work to finish: the credential's roughly
      one-hour life is unrelated to the shape of the loop, and any unit that outlives the
      remaining margin cannot renew from inside itself. The loop also checks at a batch boundary
-     and before every date's write, which costs nothing while the ticker keeps it fresh.
+     and before every date's write, which costs nothing while the ticker keeps it fresh. Every
+     block takes the current credential along to its worker.
    * Build an OPERA RTC item filter for the orbit / bounding box / batch window, ranking its
      items by one census of the window's bursts (ADR 033).
-   * Call :func:`ingest_tile` to produce a per-batch ``xarray.Dataset``.
-   * Apply the ROI mask, then write each date's live windows via
-     :func:`tessera_embeddings.storage.zarr_store.write_day_windows` with a narrow tenacity retry
+   * Plan each solar day: which bursts reach which blocks (``block_load.plan_day``).
+   * Write each date's blocks via :func:`tessera_embeddings.storage.zarr_store.write_days_blocks`,
+     one commit a date, with a narrow tenacity retry
      on transient GDAL errors. Past that retry the date is GIVEN UP rather than allowed to fail
      the leg — but ONLY when the cause recomputes, so a provider refusing reads re-raises and the
      leg retries in order instead. Up to :data:`MAX_GIVEN_UP_DATES`; past that the leg stops
@@ -32,28 +32,24 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Literal, cast, final
-
-import dask.distributed
-import numpy as np
-import xarray as xr
 
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE, INGEST_CHUNKS
 from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.errors import ProviderRefusedReadsError
 from tessera_embeddings.ingest._pipeline import pipelined
+from tessera_embeddings.ingest.auth import adopt_s3_credentials
+from tessera_embeddings.ingest.block_load import BlockSpec, blocks_to_write, plan_day, read_in_roi
+from tessera_embeddings.ingest.block_pool import BlockPool
 from tessera_embeddings.ingest.duplicates import is_provider_refusal, is_unreadable_source
 from tessera_embeddings.ingest.live_windows import run_live_windows, windows_for_date
-from tessera_embeddings.ingest.loader_failures import install_capture_everywhere, refusal_wait_out
+from tessera_embeddings.ingest.loader_failures import refusal_wait_out
 from tessera_embeddings.ingest.opera_query import BURST_CENSUS_ATTR, BurstCensus, make_s1_item_provider
 from tessera_embeddings.ingest.provenance import SkippedDays, day_granules
-from tessera_embeddings.ingest.roi import (
-    read_roi_mask,
-    read_roi_metadata,
-)
-from tessera_embeddings.ingest.roi_processing import apply_roi_mask, read_failure_context
+from tessera_embeddings.ingest.roi import RoiMask, read_roi_metadata
+from tessera_embeddings.ingest.roi_processing import read_failure_context
 from tessera_embeddings.ingest.solar_days import (
     SolarDayRange,
     fixed_day_ranges,
@@ -65,17 +61,18 @@ from tessera_embeddings.ingest.solar_days import (
     validated_batch_days,
     validated_window,
 )
-from tessera_embeddings.ingest.stac import ingest_tile
-from tessera_embeddings.ingest.transforms import amplitude_to_db
+from tessera_embeddings.ingest.stac import group_items_by_date, query_stac_items
 from tessera_embeddings.storage.manifest import IngestManifest
 from tessera_embeddings.storage.zarr_store import (
+    DayBlocks,
+    MosaicTarget,
     StorageOptions,
     get_existing_dates,
     get_root_attr,
     record_assessed_window,
     resolve_storage_options,
     store_write_retrying,
-    write_day_windows,
+    write_days_blocks,
 )
 
 logger = logging.getLogger(__name__)
@@ -129,8 +126,8 @@ class TooManyGivenUpDatesError(RuntimeError):
 
     **NOT retryable**, and listed in ``ingest_zone_year._NON_RETRYABLE_LEG_MARKERS``: every date
     counted toward the ceiling failed for a cause that recomputes, so a re-dispatch re-reads the
-    same unreadable objects, spends the per-read retry ladder on each again, and holds a Dask
-    fleet to reach the identical answer.
+    same unreadable objects, spends the per-read retry ladder on each again, and holds its
+    machine to reach the identical answer.
     """
 
 
@@ -216,48 +213,47 @@ class SarIngestResult:
     dates_processed: dict[str, int] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class _PreparedDay:
+    """One solar day planned: the windows its imagery reaches, and its blocks over them."""
+
+    date: str
+    windows: list[tuple[int, int, int, int]]
+    """Empty when the imagery reaches no live window, so there is nothing to write."""
+    day: DayBlocks
+
+
 @final
 @dataclass(frozen=True)
 class _PreparedBatch:
     """One batch carried from the catalogue query to the write loop.
 
-    The split is the one the phase logging measures: everything up to a write-ready dataset on
-    one side (catalogue query plus lazy graph build, no cluster reads), the per-date writes on
+    The split is the one the phase logging measures: everything up to planned blocks on
+    one side (catalogue query plus planning, no pixel read), the per-date writes on
     the other. That boundary is what makes the query hideable — it touches no store and holds no
     credential, so it can run on a background thread while the previous batch writes.
-
-    ``data`` is ``None`` when the batch has no new dates, which is normal rather than an error:
-    a sparse region or an already-ingested range yields nothing to write.
     """
 
     start: str
     end: str
-    data: xr.Dataset | None
-    baselines: dict[str, int]
+    days: list[_PreparedDay]
+    """In date order. Empty when the batch has no new dates, which is normal rather than an error:
+    a sparse region or an already-ingested range yields nothing to write."""
     query_s: float
-    #: Owned catalogue items this batch's query returned. Totalled by the consume loop so a
-    #: leg that writes nothing can say whether the source had anything to write. No default:
-    #: ``date_windows`` below has none either, and a defaulted field cannot precede it.
     items_seen: int
-    #: Loaded-slice timestamp -> (that slice's SOLAR DAY, the live windows its imagery reaches).
-    #: The solar day is carried because odc labels a slice with its first item's timestamp, whose
-    #: calendar date can differ from the solar day the slice represents wherever the offset
-    #: crosses UTC midnight. Empty window list = reaches nothing, so skip; missing key = unknown,
-    #: so write everything; empty dict = the whole batch falls back.
-    date_windows: dict[str, tuple[str, list[tuple[int, int, int, int]]]]
-    #: Solar day -> the provenance granule list for that day's slot. Empty with provenance off.
-    granules: dict[str, str] = field(default_factory=dict)
-    #: Every granule the query returned, the set-aside ones included, for a day given up whole.
+    """Owned catalogue items this batch's query returned. Totalled by the consume loop so a
+    leg that writes nothing can say whether the source had anything to write."""
     items: list = field(default_factory=list)
-    #: Owned solar days whose every burst was set aside for a missing VV or VH: the loader never
-    #: sees them, so they get no slot and are recorded as skipped instead.
+    """Every granule the query returned, the set-aside ones included, for a day given up whole."""
     bandless_days: list[str] = field(default_factory=list)
+    """Owned solar days whose every burst was set aside for a missing VV or VH: they are never
+    planned, so they get no slot and are recorded as skipped instead."""
 
 
 def _baselines_for(baselines: dict[str, int], dates: Iterable[str]) -> dict[str, int]:
     """The baseline entries belonging to ``dates`` only.
 
-    Each cropped per-date write is its own atomic commit, and ``write_day_windows`` merges the map
+    Each per-date write is its own atomic commit, and merges the map
     it is handed into the store's ``baselines_applied``. Handing it the whole query's map makes
     the very first commit claim provenance for every date in the month, including dates a later
     rejection or crash means the store never receives — provenance describing data that is not
@@ -273,16 +269,14 @@ def ingest_s1_roi_sar(
     start_date: str,
     end_date: str,
     store_path: str,
-    client: dask.distributed.Client,
+    pool: BlockPool,
     orbit: S1Orbit,
     batch_days: int = 30,
     edl_credentials_fn: Callable[[], dict[str, str]] | None = None,
-    apply_credentials_fn: Callable[[dict[str, str]], None] | None = None,
     use_s3_direct: bool = True,
     cred_refresh_interval_sec: float = DEFAULT_CRED_REFRESH_INTERVAL_SEC,
     log: logging.Logger | logging.LoggerAdapter[logging.Logger] | None = None,
     storage_options: StorageOptions = None,
-    overlap_window_writes: bool = True,
     pipeline_batches: bool = True,
     narrow_windows_per_date: bool = True,
     allow_ingest_code_mismatch: bool = False,
@@ -300,45 +294,35 @@ def ingest_s1_roi_sar(
         end_date: Inclusive end date (``YYYY-MM-DD``).
         store_path: Base path for satellite mosaics; the function
             creates ``sar_<orbit>.zarr`` underneath.
-        client: Connected :class:`dask.distributed.Client`; callers create it, we do not call
-            ``get_client``. Every compute here goes through the AMBIENT client, so this is used
-            for one thing only: registering the worker plugin that keeps a failed read's
-            evidence, which must name the cluster explicitly because it has to reach workers no
-            compute has touched yet. The S2 ingest takes it for the same reason.
+        pool: Running worker pool, supplied by the flow shell or plain runner. Its process count is
+            the ingest's whole width.
         orbit: ``"ascending"`` or ``"descending"`` — one orbit per call. Multi-orbit ingestion is
             a flow-level concern (call twice).
-        batch_days: Days per time batch. Smaller values keep each Dask graph small at the cost of
-            more STAC queries.
+        batch_days: Days per time batch. Smaller values hold fewer catalogue items and plans at the
+            cost of more STAC queries.
         edl_credentials_fn: Callable returning STS credentials (e.g. from
             ``get_s3_credentials()``), called when the cached credentials have aged past
             ``cred_refresh_interval_sec``. Required for OPERA's S3 direct endpoints; the plain
             runner passes a closure over env vars, the Prefect flow one over a credentials block.
-            ``None`` means no per-batch refresh — safe only when credentials are already injected
-            by the substrate (e.g. a Dask worker plugin set up at cluster start).
-        apply_credentials_fn: Callable that applies the dict ``edl_credentials_fn`` returned,
-            typically by setting env vars on the orchestrator and registering a Dask
-            ``WorkerPlugin``. ``None`` still fetches on schedule but applies nothing — useful for
-            tests, otherwise pair it with ``edl_credentials_fn``.
+            What it returns goes to the workers with every block, and is never set in this process.
+            ``None`` means no credential is sent: safe only when the reads need none, or the
+            workers were started with one.
         use_s3_direct: ``True`` uses ASF's in-region S3 direct endpoints (requires us-west-2
             reachability and STS creds); ``False`` falls back to CloudFront-signed HTTPS URLs,
             useful for local development.
         cred_refresh_interval_sec: Refresh interval for the credential callback.
         log: Optional logger; defaults to ``logging.getLogger(__name__)``.
         storage_options: fsspec storage options for the ROI mask reads.
-        overlap_window_writes: Defaults ON. Submit a date's windows as ONE dask compute rather
-            than one blocking compute per window, so their critical paths overlap across the
-            fleet instead of summing. Identical store either way. Also selects the window merge
-            exchange rate, which prices a boundary by how it is written — the two must not drift.
         pipeline_batches: Defaults ON. Prepare the NEXT batch's catalogue query while the current
             batch writes, so only the first batch pays its query on the critical path. Shares
             ``ingest._pipeline.pipelined`` with the S2 date loop. Look-ahead is fixed at one
-            batch: a batch's write is one long consume, so depth 1 already covers it, and deeper
-            retention once deadlocked the S2 driver. False restores the strictly serial loop.
+            batch: a batch's write is one long consume, so depth 1 already covers it. False restores
+            the strictly serial loop.
         narrow_windows_per_date: Write only the live windows a date's own imagery can reach, as
             the S2 path does. **Defaults ON, measured:** a Sentinel-1 pass reaches a minority of
             a zone's windows — six times fewer in both zones tested — which converts to 7-20% of
             per-date wall clock. Dates reaching NO live window are skipped unconditionally,
-            independent of this flag: writing one builds a full graph to store nothing, since
+            independent of this flag: writing one would commit a slot holding nothing, since
             all-fill chunks never persist.
         allow_ingest_code_mismatch: Off by default. See the field of the same name on
             :class:`~tessera_embeddings.storage.manifest.IngestManifest`.
@@ -361,12 +345,6 @@ def ingest_s1_roi_sar(
     #: caller gets it without threading one more argument through the flows.
     roi_label = roi_zarr_path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".zarr")
 
-    # Before the first read, because what it keeps is only kept AS the read fails, on whichever
-    # worker fails it. This path needs it more than the optical one: with no alternate-copy
-    # ladder, an undecidable failure leaves only "fail the leg" or "give up the date", so a cause
-    # that survives is the whole difference between a retry and a hole.
-    install_capture_everywhere(client)
-
     roi = read_roi_metadata(roi_zarr_path, storage_options=storage_options)
 
     ingest_manifest = IngestManifest.from_roi_store(
@@ -376,13 +354,12 @@ def ingest_s1_roi_sar(
         provenance=provenance,
     )
 
-    # Load blocks match the store's chunks: one read task per (chunk, band), and the
-    # write needs no rechunk. See config.ingest for why a coarser load block was removed.
-    spatial_chunks = {"northing": INGEST_CHUNKS["northing"], "easting": INGEST_CHUNKS["easting"]}
-
     last_cred_refresh: float = float("-inf")
     cred_expires_at: float | None = None
     cred_lock = threading.Lock()
+    #: What every block takes to its worker. Replaced whole, never changed in place, so a reader
+    #: needs no lock.
+    current_creds: dict[str, str] | None = None
 
     def refresh_credentials_if_stale() -> None:
         """Re-fetch the OPERA read credentials when they are close to expiring.
@@ -392,10 +369,10 @@ def ingest_s1_roi_sar(
         valid at its end, the reads happening throughout it.
 
         Callable from the work loop and from the background ticker, so it takes a lock — two
-        concurrent renewals would each broadcast, and the later broadcast could carry the earlier
+        concurrent renewals would each fetch, and the later to finish could put back the earlier
         credential.
         """
-        nonlocal last_cred_refresh, cred_expires_at
+        nonlocal last_cred_refresh, cred_expires_at, current_creds
         if edl_credentials_fn is None:
             return
         with cred_lock:
@@ -407,14 +384,12 @@ def ingest_s1_roi_sar(
                 fresh_enough = now_mono - last_cred_refresh <= cred_refresh_interval_sec
             if fresh_enough:
                 return
-            creds = edl_credentials_fn()
-            if apply_credentials_fn is not None:
-                apply_credentials_fn(creds)
+            current_creds = edl_credentials_fn()
             last_cred_refresh = now_mono
-            cred_expires_at = _parse_credential_expiry(creds)
+            cred_expires_at = _parse_credential_expiry(current_creds)
 
     def ticked(batches: Iterator[tuple[_PreparedBatch, float]]) -> Iterator[tuple[_PreparedBatch, float]]:
-        """Run the credential ticker for exactly as long as the batches are being consumed.
+        """Keep the credential current, and with the blocks, for exactly as long as the batches are consumed.
 
         Wrapping the iterator rather than the loop body ties the ticker's lifetime to the
         work it protects — it starts before the first batch is consumed and stops however
@@ -423,7 +398,10 @@ def ingest_s1_roi_sar(
         if edl_credentials_fn is None:
             yield from batches
             return
-        with credential_ticker(refresh_credentials_if_stale, log, orbit, roi_label):
+        with (
+            credential_ticker(refresh_credentials_if_stale, log, orbit, roi_label),
+            pool.lending(lambda: current_creds, adopt_s3_credentials),
+        ):
             yield from batches
 
     orbit_store = f"{store_path}/sar_{orbit}.zarr"
@@ -433,84 +411,72 @@ def ingest_s1_roi_sar(
     # OBJECTS because per-date narrowing needs them; `live_windows` is the plain-tuple form the
     # storage layer takes.
     #
-    # The merge exchange rate follows how this run WRITES, exactly as on the S2 path: overlapped
-    # windows share one graph, so a boundary is cheap and the DP should stop trading ocean area
-    # for fewer windows, while a sequential writer still pays the serial cost per boundary and
-    # keeps the high rate. Bound once because per-date narrowing re-merges on the same terms.
+    # The merge exchange rate follows how this run WRITES, exactly as on the S2 path: a date's
+    # windows are written together, so a boundary is cheap and the DP should not trade ocean area
+    # for fewer windows. Bound once because per-date narrowing re-merges on the same terms.
     window_cost, run_windows, live_windows = run_live_windows(
-        roi_zarr_path, overlapped=overlap_window_writes, storage_options=storage_options
+        roi_zarr_path, overlapped=True, storage_options=storage_options
     )
     # roi= and orbit both present: this is the first line a leg emits, and at fleet width a bare
-    # count ties to neither a cell nor an orbit — the log stream is the Dask worker's task id,
+    # count ties to neither a cell nor an orbit — the log stream is a container's task id,
     # and the two orbits of one zone are separate runs.
     log.info("[%s] Live windows roi=%s: %d", orbit, roi_label, len(live_windows))
 
     # An ROI with no live window at all — an all-ocean mask — has nowhere to put a pixel, and
     # every date would otherwise be COMMITTED with zero windows written: a time slot holding
     # nothing, which `get_existing_dates` then reports as ingested, so no later run revisits it.
-    # Stop before the query rather than bank empty dates. The per-date `{}` fallback cannot cover
-    # this, the set it falls back TO being the empty one. The campaign screens these cells out
+    # Stop before the query rather than bank empty dates. The campaign screens these cells out
     # with `zone_has_live_tiles`; the public ROI path has no such preflight, which is why the S2
     # path guards its own coverage denominator the same way.
     if not live_windows:
         log.warning("ROI %s has no live window — no SAR date can store a pixel; skipping ingest", roi_zarr_path)
         return SarIngestResult(roi_path=roi_zarr_path, status="skipped", dates_processed={orbit: 0})
 
-    # A date's own footprint, keyed so it can be matched back to the loaded time slice.
-    #
-    # THE JOIN IS ON AN EXACT TIMESTAMP, not a date string, and that is what makes it safe. odc
-    # groups by solar day but sets each slice's time coordinate to `group[0].nominal_datetime` —
-    # the EARLIEST item's real timestamp, items being time-sorted within a group — so the minimum
-    # item datetime in a group reproduces odc's coordinate exactly. Keying by a derived solar-day
-    # string would disagree with the coordinate wherever the solar offset crosses UTC midnight,
-    # narrowing a date to the wrong footprint and dropping real imagery silently.
-    def _footprint_key(when: datetime) -> str:
-        """Join key: naive-UTC timestamp to the second, matching odc's coordinate."""
-        return when.replace(tzinfo=None).isoformat(timespec="seconds")
-
     mid_longitude = solar_grouping_longitude(roi)
+    mask = RoiMask(roi_zarr_path, storage_options)
+    spec = BlockSpec(
+        provider=_RADAR_PROVIDER,
+        collection=_RADAR_COLLECTION,
+        resampling="bilinear",
+        source_index=provenance,
+        to_db=True,
+    )
+    target = MosaicTarget(
+        path=orbit_store,
+        roi=roi,
+        manifest=ingest_manifest,
+        tile_id=roi_zarr_path,
+        crs=roi.native_crs,
+        chunks=INGEST_CHUNKS,
+        s3_region=s3_region,
+    )
 
-    def _date_footprints(items: list) -> dict[str, tuple[str, list[tuple[int, int, int, int]]]]:
-        """Per solar day, the live windows that day's imagery can actually reach.
+    def _plan_solar_day(date: str, day_items: list, baselines: dict[str, int]) -> _PreparedDay:
+        """One solar day's blocks, over the live windows its own imagery can reach.
 
-        Empty list for a day whose imagery reaches NO live window — those days are skipped rather
-        than committed, since writing one stores nothing and pays a full graph.
-
-        Returns ``{}`` when anything is unusable (no windows, no longitude, no items), making the
-        caller fall back to the full window set. That asymmetry is the safety argument: a
-        footprint that is too LARGE only costs computed area that would have been discarded,
-        while one that is too SMALL drops imagery and nothing downstream would notice.
+        A footprint that is too LARGE only costs blocks that hold nothing, while one that is too SMALL
+        drops imagery and nothing downstream would notice, so ``windows_for_date`` answers with every
+        window for an item that states no bbox. A day reaching NO live window keeps none, and
+        plans no block.
         """
-        if not run_windows or mid_longitude is None or not items:
-            return {}
-        # Items arrive solar-day-normalised from the provider, so their own date IS the
-        # solar day — no offset here. Applying one would shift the key a second time.
-        by_day: dict[date, list] = {}
-        for item in items:
-            when = getattr(item, "datetime", None)
-            if when is None:
-                return {}  # cannot group reliably; fall back for the whole batch
-            by_day.setdefault(when.date(), []).append(item)
-
-        out: dict[str, tuple[str, list[tuple[int, int, int, int]]]] = {}
-        for solar_day, day_items in by_day.items():
-            # odc's coordinate for this group is its EARLIEST item's timestamp.
-            key = _footprint_key(min(i.datetime for i in day_items))
-            narrowed = windows_for_date(
-                run_windows,
-                # An item may carry no bbox; windows_for_date reads that as an unusable
-                # footprint and falls back to every window, which is the conservative
-                # answer. cast because the list is Optional only in that fallback sense.
-                cast("list[tuple[float, float, float, float]]", [getattr(i, "bbox", None) for i in day_items]),
-                roi.geobox,
-                chunk_px=INGEST_CHUNK_SIZE,
-                window_cost_in_chunks=window_cost,
-            )
-            # windows_for_date returns its INPUT unchanged when the footprint cannot be
-            # determined, so an unchanged length is not evidence of narrowing — that is
-            # fine here, since writing the full set is the conservative outcome anyway.
-            out[key] = (solar_day.isoformat(), [(w.y0, w.y1, w.x0, w.x1) for w in narrowed])
-        return out
+        narrowed = windows_for_date(
+            run_windows,
+            cast("list[tuple[float, float, float, float]]", [getattr(i, "bbox", None) for i in day_items]),
+            roi.geobox,
+            chunk_px=INGEST_CHUNK_SIZE,
+            window_cost_in_chunks=window_cost,
+        )
+        windows = [(w.y0, w.y1, w.x0, w.x1) for w in narrowed]
+        if windows and not narrow_windows_per_date:
+            windows = live_windows
+        plan = plan_day(day_items, spec, roi.geobox, windows)
+        day = DayBlocks(
+            date=date,
+            dtypes=plan.dtypes,
+            blocks=blocks_to_write(plan, mask),
+            baselines=_baselines_for(baselines, [date]),
+        )
+        return _PreparedDay(date, windows, day)
 
     total_processed = 0
 
@@ -693,10 +659,10 @@ def ingest_s1_roi_sar(
         return True
 
     def _prepare_batch(rng: SolarDayRange) -> _PreparedBatch:
-        """Catalogue query plus lazy graph build for one batch. No cluster reads.
+        """Catalogue query plus each day's plan for one batch. Reads no pixel.
 
         Runs on the pipeline's background thread when ``pipeline_batches`` is on, so it
-        must touch nothing the write loop owns: no credential application, no store
+        must touch nothing the write loop owns: no credential renewal, no store
         writes, and only the immutable snapshot of ``written_dates`` taken when the
         pipeline started.
         """
@@ -711,19 +677,10 @@ def ingest_s1_roi_sar(
             rng.query_end,
         )
 
-        # Rebuild the lazy ROI mask per batch so frozen IAM creds inside any embedded boto chain
-        # are fresh. Graph construction only; the S3 reads happen during the write's compute(),
-        # by which point the credential refresh has applied any new session token.
-        batch_mask = read_roi_mask(roi_zarr_path, spatial_chunks, storage_options=storage_options)
-        # Left LAZY on purpose: persist() materialises every chunk of the full zone grid — for 03S
-        # that is 3,706 chunks / ~60 GiB of mostly ocean, pinned for the run — while the only
-        # consumer, apply_roi_mask, is written out to the live windows and touches a handful.
-        # Dask culls the reads to those, making a per-batch re-read far cheaper than the pin.
-
-        # Wrap the provider to keep the items odc was given. Wrapping rather than querying twice
-        # matters: these must be the SAME objects odc grouped, after any timestamp normalisation,
-        # or the footprints would describe a different set of acquisitions. The granules it sets
-        # aside, missing a polarisation, are kept apart for the granule list.
+        # Wrap the provider to keep every owned item it returned, including those of dates the query
+        # then filters out as already held. They are the SAME objects the plans are made from, so the
+        # positions a plan stamps on them reach the granule list. The granules it sets
+        # aside, missing a polarisation, are kept apart for that list.
         dropped_items: list = []
         base_provider = make_s1_item_provider(
             orbit,
@@ -738,11 +695,11 @@ def ingest_s1_roi_sar(
         seen_items: list = []
 
         def _capturing_provider() -> list:
-            # OWNERSHIP, applied here rather than after the load. The query deliberately reaches
+            # OWNERSHIP, applied before anything is planned. The query deliberately reaches
             # a day past this batch on both sides so a solar day straddling a boundary is complete
-            # for whichever batch owns it; handing those pad-day items to the loader too would
-            # have it build a partial group for the NEIGHBOUR's day, which the write loop would
-            # commit. Filtering first means the loader only sees whole days that are ours.
+            # for whichever batch owns it; planning those pad-day items too would
+            # make a partial group of the NEIGHBOUR's day, which the write loop would
+            # commit. Filtering first means only whole days that are ours are planned.
             # Normalise defensively: the provider already does it, but it is injectable and this
             # is the last point before ownership reads a date. Idempotent.
             items = owned_items(normalize_to_solar_day(base_provider(), mid_longitude=mid_longitude), rng)
@@ -750,7 +707,7 @@ def ingest_s1_roi_sar(
             return items
 
         query_started = time.monotonic()
-        data, baselines = ingest_tile(
+        items, baselines = query_stac_items(
             provider=_RADAR_PROVIDER,
             collection=_RADAR_COLLECTION,
             tile_id=None,
@@ -760,19 +717,15 @@ def ingest_s1_roi_sar(
             # write loop is mutating. Anything it misses is caught when consuming.
             existing_dates=set(already_present),
             bbox=roi.bbox_wgs84,
-            chunks=INGEST_CHUNKS,
-            resampling="bilinear",
-            groupby="solar_day",
             item_provider_fn=_capturing_provider,
-            post_load_fn=amplitude_to_db,
-            geobox=roi.geobox,
-            # Key the existing-date filter on solar days, matching groupby above and the
-            # days the store actually holds. The consume loop re-checks anyway, so this
-            # only saves loading a group that is already committed — but filtering on UTC
-            # dates would let half of one through, which is the case that costs a write.
+            # Key the existing-date filter on solar days, which is what the store holds. The consume
+            # loop re-checks anyway, so this only saves planning a day that is already committed —
+            # but filtering on UTC dates would let half of one through, which is the case that
+            # costs a write.
             mid_longitude=mid_longitude,
-            source_index=provenance,
         )
+        # Whole solar days, in date order: the order they commit in, and so the time axis's.
+        days = [_plan_solar_day(d, day_items, baselines) for d, day_items in sorted(group_items_by_date(items).items())]
         query_s = time.monotonic() - query_started
         # THE most diagnostic line in this flow: without the item count there is no telling a
         # zone the source does not cover from a zone whose items we found and then dropped — the
@@ -786,21 +739,20 @@ def ingest_s1_roi_sar(
             batch_end_str,
             roi_label,
             len(seen_items),
-            data is not None,
+            bool(days),
             query_s,
         )
-        if data is not None:
-            data = apply_roi_mask(data, batch_mask)
+        if provenance and days:
+            # The items the plans stamped are the ones they fuse, in each day's burst order. KeyError
+            # for a planned date that is not listed: no slot may commit without its list.
+            granules = day_granules([*seen_items, *dropped_items], **_RADAR_SOURCE)
+            days = [replace(d, day=replace(d.day, granules=granules[d.date])) for d in days]
         return _PreparedBatch(
             batch_start_str,
             batch_end_str,
-            data,
-            baselines,
+            days,
             query_s,
             len(seen_items),
-            _date_footprints(seen_items),
-            # The items the load stamped are the ones it fused, in each day's burst order.
-            day_granules([*seen_items, *dropped_items], **_RADAR_SOURCE) if provenance and data is not None else {},
             [*seen_items, *dropped_items],
             sorted(
                 {
@@ -837,38 +789,27 @@ def ingest_s1_roi_sar(
     for prepared, stall_s in prepared_batches:
         total_items_seen += prepared.items_seen
         batch_start_str, batch_end_str = prepared.start, prepared.end
-        data, baselines, query_s = prepared.data, prepared.baselines, prepared.query_s
+        query_s = prepared.query_s
 
         refresh_credentials_if_stale()
         skipped.record_days(prepared.bandless_days, prepared.items, "missing-bands")
 
-        if data is not None:
-            # The ROI mask was applied in _prepare_batch, on the same side of the phase
-            # boundary as the graph build it belongs to.
+        if prepared.days:
             write_total_s = 0.0
             written_this_batch = 0
 
             # A batch holds many NON-contiguous dates, each its own atomic commit, so the retry
             # scope is PER DATE: one retry around the whole loop would restart at a date an
             # earlier attempt already committed and trip the duplicate-date guard.
-            for i in range(data.sizes["time"]):
-                # Match this slice on its EXACT timestamp — the value odc took from the group's
-                # first item — and take BOTH the solar day and the footprint from what was
-                # grouped. The slice's own label cannot be trusted as the day: odc stamps it with
-                # an item timestamp whose calendar date can be the day BEFORE the solar day
-                # wherever the offset crosses UTC midnight, so two solar days can normalise onto
-                # one date and collide on the time axis. Unmatched means the footprint is unknown,
-                # so fall back to the label, which is the conservative branch.
-                entry = prepared.date_windows.get(str(data["time"].values[i])[:19])
-                solar_day, footprint = entry if entry else (None, None)
-                date_str = solar_day or str(data["time"].values[i])[:10]
+            for planned in prepared.days:
+                date_str = planned.date
                 # THE authority on what has been written, checked here rather than trusting the
                 # query filter: under a look-ahead this batch's query may have been built before
                 # an earlier batch committed, so a solar day shared across a UTC batch boundary
                 # can arrive twice and writing it twice trips the duplicate-date guard mid-run.
                 if date_str in written_dates:
                     # DEBUG: on a resume this fires for EVERY date the store already holds, and
-                    # Prefect ships each line from the Dask worker to the orchestrator. The batch
+                    # Prefect ships each line to the orchestrator. The batch
                     # summary reports what was written, which is the number that matters.
                     log.debug("[%s] Skipping date %s: already written", orbit, date_str)
                     continue
@@ -898,28 +839,20 @@ def ingest_s1_roi_sar(
                     given_up.add(date_str)
                     continue
 
-                if footprint is not None and not footprint:
-                    # Reaches no live window at all. Writing it would build a full graph
-                    # to store nothing, since all-fill chunks are never persisted.
+                if not planned.windows:
+                    # Reaches no live window at all. Writing it would commit a slot that holds
+                    # nothing, since all-fill chunks are never persisted.
                     # DEBUG: per skipped date; the count is summarised per batch and in
                     # the assessed-window record.
                     log.debug("[%s] Skipping date %s: imagery reaches no live window", orbit, date_str)
                     empty_dates += 1
                     continue
-                date_windows = footprint if (narrow_windows_per_date and footprint) else live_windows
-
-                # Stamp the slice with its solar day. The store's axis is day-granular either
-                # way; taking the value from the grouping is what makes it unique per slice and
-                # monotonic across them.
-                day_slice = data.isel(time=slice(i, i + 1))
-                if solar_day:
-                    day_slice = day_slice.assign_coords(time=[np.datetime64(solar_day, "ns")])
 
                 # Inside the per-date loop deliberately: a batch can outlive the
                 # credential, so renewing only at batch boundaries is what failed.
                 refresh_credentials_if_stale()
                 date_started = time.monotonic()
-                # S1's source read happens INSIDE this write's compute, so the write retry
+                # S1's source read happens INSIDE this write, so the write retry
                 # already covers a transient read here; the context is what supplies attribution,
                 # since once the retry is exhausted the exception names neither zone nor date.
                 #
@@ -941,26 +874,16 @@ def ingest_s1_roi_sar(
                 # back as an error document and the codec raises the decode failure, so the words
                 # naming the refusal are one log line away.
                 try:
-                    with read_failure_context(log, roi=roi_label, date=date_str, client=client):
-                        wait_out = refusal_wait_out(client) if read_at_least_once else None
+                    with read_failure_context(log, roi=roi_label, date=date_str):
+                        wait_out = refusal_wait_out() if read_at_least_once else None
                         for attempt in store_write_retrying(log, wait_out=wait_out):
                             with attempt:
-                                write_day_windows(
-                                    orbit_store,
-                                    day_slice,
-                                    date_windows,
-                                    roi=roi,
-                                    manifest=ingest_manifest,
-                                    baselines=_baselines_for(baselines, [date_str]),
-                                    tile_id=roi_zarr_path,
-                                    crs=roi.native_crs,
-                                    chunks=INGEST_CHUNKS,
-                                    parallel_windows=overlap_window_writes,
-                                    s3_region=s3_region,
+                                write_days_blocks(
+                                    target,
+                                    [planned.day],
+                                    pool,
+                                    read_in_roi,
                                     store_attrs={BURST_CENSUS_ATTR: burst_census.record()},
-                                    # KeyError for a written date the load did not list: with
-                                    # the record on, no slot may commit without its list.
-                                    granules=prepared.granules[date_str] if provenance else None,
                                 )
                 except Exception as exc:
                     # The retry is exhausted. Only a failure the source is answerable for is
@@ -986,26 +909,23 @@ def ingest_s1_roi_sar(
                 date_s = time.monotonic() - date_started
                 write_total_s += date_s
                 written_dates.add(date_str)
-                # Set on the WRITE, which is where radar's source read happens — the read and the
-                # commit are one compute here, so a committed date is proof the source served us.
+                # Set on the WRITE, which is where radar's source read happens, so a committed date
+                # is proof the source served us.
                 read_at_least_once = True
                 written_this_batch += 1
-                # ``mode`` is load-bearing: sequential means this date cost the SUM of its
-                # windows' critical paths rather than their maximum, the single largest difference
-                # between how S1 and S2 write today. ``roi=`` is what makes the line attributable
-                # at fleet width — the log stream is the Dask worker's ECS task id, and resolving
+                # ``roi=`` is what makes the line attributable
+                # at fleet width — the log stream is an ECS task id, and resolving
                 # that to a zone needs a throttled ECS call, so without it the only answerable
                 # question is "is the fleet moving", not "which cell has stopped". See
                 # yield-embeddings docs/runbooks/campaign-monitoring.md.
                 log.info(
-                    "[%s] S1 stage timings roi=%s date=%s: write=%.1fs windows=%d of %d mode=%s",
+                    "[%s] S1 stage timings roi=%s date=%s: write=%.1fs windows=%d of %d mode=blocks",
                     orbit,
                     roi_label,
                     date_str,
                     date_s,
-                    len(date_windows),
+                    len(planned.windows),
                     len(live_windows),
-                    "parallel" if overlap_window_writes else "sequential",
                 )
             # Count what was WRITTEN, not what the batch held: under a look-ahead a date
             # can arrive already committed by an earlier batch and be skipped above, and

@@ -219,8 +219,9 @@ def in_fresh_thread(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[], N
 
     Importing ``ingest.auth`` (done at the top of this module) installs the env-drift patch.
     """
-    for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
-        monkeypatch.setenv(k, os.environ.get(k, ""))
+    for k in auth._build_aws_env({"accessKeyId": "", "secretAccessKey": "", "sessionToken": ""}):
+        monkeypatch.setenv(k, "")  # recorded, so whatever the body leaves is undone
+        monkeypatch.delenv(k)
 
     def run(body: Callable[[], None]) -> None:
         t = threading.Thread(target=body)
@@ -249,6 +250,24 @@ def test_odc_thread_session_tracks_env_after_drift(in_fresh_thread) -> None:
     assert out["initial"] == "INITIAL_KEY"
     # Without the patch this would still be the cached INITIAL key.
     assert out["after_env_update"] == "REFRESHED_KEY"
+
+
+def test_a_worker_adopts_the_credential_its_block_came_with(in_fresh_thread) -> None:
+    """The next read signs with it, and a block bringing the same one again leaves the session cached."""
+    seen: list[str] = []
+
+    def body() -> None:
+        for key in ("FIRST", "FIRST", "RENEWED"):
+            auth.adopt_s3_credentials({"accessKeyId": key, "secretAccessKey": "s", "sessionToken": "t"})
+            sessions.append(_local.session())
+            seen.append(_frozen_access_key(sessions[-1]))
+        auth.adopt_s3_credentials(None)  # a leg that reads without ASF's credentials
+        seen.append(_frozen_access_key(_local.session()))
+
+    sessions: list[object] = []
+    in_fresh_thread(body)
+    assert seen == ["FIRST", "FIRST", "RENEWED", "RENEWED"]
+    assert sessions[0] is sessions[1]
 
 
 def test_credential_drift_keeps_the_tasks_gdal_options(in_fresh_thread) -> None:

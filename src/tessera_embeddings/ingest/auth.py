@@ -622,6 +622,19 @@ class _S3CredentialPlugin(WorkerPlugin):
         _odc_thread_session.reset()
 
 
+def adopt_s3_credentials(creds: dict[str, str] | None) -> None:
+    """Read OPERA on ``creds`` in this worker process from now on; ``None``, or the same ones, change nothing.
+
+    The worker's half of :meth:`~tessera_embeddings.ingest.block_pool.BlockPool.lending`, called before
+    every block. Only the imagery reads use them: the store and the ROI mask resolve the machine's own role,
+    which skips these variables.
+    """
+    if creds is None or os.environ.get("AWS_ACCESS_KEY_ID") == creds["accessKeyId"]:
+        return
+    os.environ.update(_build_aws_env(creds))
+    _odc_thread_session.reset()
+
+
 def set_s3_credentials(creds: dict[str, str]) -> None:
     """Inject ASF STS credentials for GDAL/rasterio S3 reads.
 
