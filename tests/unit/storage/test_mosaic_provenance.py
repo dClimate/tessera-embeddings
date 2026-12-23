@@ -31,8 +31,9 @@ from tessera_embeddings.errors import ConfigMismatchError
 from tessera_embeddings.ingest.provenance import SkippedDays
 from tessera_embeddings.ingest.solar_days import normalize_to_solar_day
 from tessera_embeddings.storage.manifest import IngestManifest
-from tessera_embeddings.storage.zarr_store import open_store, open_store_as_zarr_group, write_days_windows
+from tessera_embeddings.storage.zarr_store import MosaicTarget, open_store, open_store_as_zarr_group
 from tests.stac_items import fake_stac_item
+from tests.unit.mosaic_writes import day_blocks, write_days
 
 CHUNKS = {"time": 1, "northing": 4, "easting": 4}
 WINDOWS = [(0, 4, 0, 8), (4, 8, 0, 4)]
@@ -70,27 +71,21 @@ def _granules(date: str) -> str:
     return json.dumps([{"granule_id": f"G-{date}"}])
 
 
-def _write(store: str, dates: list[str], manifest: IngestManifest, *, parallel: bool = False) -> None:
+def _write(store: str, dates: list[str], manifest: IngestManifest) -> None:
     on = manifest.provenance_version is not None
-    write_days_windows(
-        store,
-        [(_day(d, 1 if on else None), list(WINDOWS)) for d in dates],
-        roi=_Roi(),
-        manifest=manifest,
-        baselines={},
-        tile_id="roi.zarr",
-        crs="EPSG:32601",
-        chunks=CHUNKS,
-        parallel_windows=parallel,
-        granules=[_granules(d) for d in dates] if on else None,
+    target = MosaicTarget(
+        path=store, roi=_Roi(), manifest=manifest, tile_id="roi.zarr", crs="EPSG:32601", chunks=CHUNKS
+    )
+    write_days(
+        target,
+        [day_blocks(_day(d, 1 if on else None), WINDOWS, target, None, _granules(d) if on else None) for d in dates],
     )
 
 
-@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "overlapped"])
-def test_each_slot_holds_its_own_granule_list(tmp_path, parallel) -> None:
+def test_each_slot_holds_its_own_granule_list(tmp_path) -> None:
     store = str(tmp_path / "s.zarr")
-    _write(store, ["2024-06-01"], ON, parallel=parallel)
-    _write(store, ["2024-06-02", "2024-06-03"], ON, parallel=parallel)
+    _write(store, ["2024-06-01"], ON)
+    _write(store, ["2024-06-02", "2024-06-03"], ON)
 
     root = open_store_as_zarr_group(store)
     lists = root[GRANULES_ARRAY][:].tolist()
@@ -106,10 +101,10 @@ def test_a_failed_batch_leaves_no_granule_list(tmp_path, monkeypatch) -> None:
     _write(store, ["2024-06-01"], ON)
 
     def boom(*_args, **_kwargs):
-        raise RuntimeError("window write failed")
+        raise RuntimeError("block write failed")
 
-    monkeypatch.setattr(zs, "to_icechunk", boom)
-    with pytest.raises(RuntimeError, match="window write failed"):
+    monkeypatch.setattr(zs.RegionWriteBatch, "write_window", boom)
+    with pytest.raises(RuntimeError, match="block write failed"):
         _write(store, ["2024-06-02"], ON)
     root = open_store_as_zarr_group(store)
     assert root[GRANULES_ARRAY].shape == root["time"].shape == (1,)
@@ -137,21 +132,6 @@ def test_a_store_from_before_the_switch_resumes_with_it_off(tmp_path) -> None:
     _write(store, ["2024-06-01"], OFF)
     assert "provenance_version" not in open_store(store).attrs["_manifest"]
     _write(store, ["2024-06-02"], OFF)
-
-
-def test_the_granule_lists_must_match_the_dates(tmp_path) -> None:
-    with pytest.raises(ValueError, match="one granule list per date"):
-        write_days_windows(
-            str(tmp_path / "s.zarr"),
-            [(_day("2024-06-01", 1), list(WINDOWS))],
-            roi=_Roi(),
-            manifest=ON,
-            baselines={},
-            tile_id="roi.zarr",
-            crs="EPSG:32601",
-            chunks=CHUNKS,
-            granules=[],
-        )
 
 
 def test_a_skipped_day_waits_for_the_mosaic_and_a_retry_replaces_its_list(tmp_path) -> None:

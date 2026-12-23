@@ -216,12 +216,8 @@ class TestEveryComputeThatReadsSourceIsAttributed:
         earlier in the file, so "a context exists above the write" is satisfied by a write
         that is not wrapped at all.
 
-        The writers are matched by SHAPE rather than named one by one, because naming them was
-        the defect. This check said ``write_day_windows`` and did not say ``write_days_windows``
-        — one letter apart, and the batched writer is the DEFAULT path for a compact ROI. It went
-        unwrapped, so a batch failure was classified from the codec exception alone: the refusal
-        was invisible until the batch had burned its retry ladder and every date in it had been
-        recomputed singly.
+        The writers are matched by SHAPE rather than named one by one, so that a second one, a letter
+        apart from the first, cannot go unwrapped.
         """
         for module in ("s1_roi.py", "s2_roi.py"):
             tree = ast.parse((_SRC / "ingest" / module).read_text())

@@ -1,16 +1,20 @@
 """write_days_blocks: what it refuses, what a failure leaves, and the order blocks start in.
 
-That it leaves the store the dask write leaves is ``ingest/test_block_write_parity.py``.
+That it leaves the store a dask write would is ``ingest/test_block_write_parity.py``.
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import numpy as np
 import pytest
 from affine import Affine
 from odc.geo.geobox import GeoBox
 
-from tessera_embeddings.storage.manifest import IngestManifest
+from tessera_embeddings.errors import ConfigMismatchError
+from tessera_embeddings.storage.empty_store import create_empty_store
+from tessera_embeddings.storage.manifest import MIXED_CODE_IDENTITIES_ATTR, IngestManifest
 from tessera_embeddings.storage.zarr_store import (
     BlockWrite,
     DayBlocks,
@@ -129,3 +133,43 @@ def test_a_date_in_another_dtype_is_refused_rather_than_cast(target) -> None:
 def test_an_empty_batch_writes_nothing(target) -> None:
     _write(target)
     assert get_existing_dates(target.path) == set()
+
+
+def test_a_crash_between_the_seed_and_the_first_date_is_retryable(target) -> None:
+    """The seed commits an EMPTY axis, so no date exists before its pixels do.
+
+    Seeded with its first date, a store that crashed there would hold an all-fill date that reads as
+    ingested, and every retry would filter it out.
+    """
+    create_empty_store(
+        target.path,
+        roi=target.roi,
+        times=np.array([], dtype="datetime64[ns]"),
+        var_dtypes=DTYPES,
+        tile_id=target.tile_id,
+        crs=target.crs,
+        chunks=target.chunks,
+        manifest=target.manifest,
+    )
+    assert get_existing_dates(target.path) == set()
+    _write(target, _day("2024-06-01", 7))
+    assert get_existing_dates(target.path) == {"2024-06-01"}
+    assert dict(open_store_as_zarr_group(target.path).attrs)["doy"] == [153]
+
+
+def test_an_override_append_records_both_code_identities_on_the_store(target) -> None:
+    """The safety argument for permitting the append: the store says, durably, that it happened."""
+
+    def under(identity: str, **override) -> MosaicTarget:
+        manifest = IngestManifest(roi_manifest_hash="abc", ingest_code_identity=identity, **override)
+        return dataclasses.replace(target, manifest=manifest)
+
+    _write(under("ing-A"), _day("2024-06-01", 7))
+    with pytest.raises(ConfigMismatchError):
+        _write(under("ing-B"), _day("2024-06-11", 9))  # off by default, refused before any write
+    assert get_existing_dates(target.path) == {"2024-06-01"}, "a refused append must commit nothing"
+    assert MIXED_CODE_IDENTITIES_ATTR not in dict(open_store_as_zarr_group(target.path).attrs)
+
+    _write(under("ing-B", allow_ingest_code_mismatch=True), _day("2024-06-11", 9))
+    assert get_existing_dates(target.path) == {"2024-06-01", "2024-06-11"}
+    assert dict(open_store_as_zarr_group(target.path).attrs)[MIXED_CODE_IDENTITIES_ATTR] == ["ing-A", "ing-B"]

@@ -143,7 +143,7 @@ def test_a_non_absence_failure_is_reraised_and_nothing_is_created(
 def test_a_rootless_repo_opens_rather_than_creates(tmp_path: Path) -> None:
     """A repo created but never given a root group must OPEN.
 
-    This is the case ``write_days_windows``' seeding probe depends on: the probe fires for a
+    This is the case ``write_days_blocks``' seeding probe depends on: the probe fires for a
     missing repo and for a rootless one alike, and it relies on this function's open leg
     winning for the rootless one. Creating there would hit the clean-prefix rule and wedge
     the very crash window the recovery exists for.

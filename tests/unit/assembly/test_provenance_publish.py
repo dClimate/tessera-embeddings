@@ -15,7 +15,6 @@ import logging
 import shutil
 from pathlib import Path
 
-import dask.array as da
 import icechunk
 import numpy as np
 import pyarrow as pa
@@ -53,12 +52,13 @@ from tessera_embeddings.storage.published_store import committed_runs, lineage_s
 from tessera_embeddings.storage.registry_master import STORE_RUNS_KEY
 from tessera_embeddings.storage.shard_writer import SHARD_WRITE
 from tessera_embeddings.storage.zarr_store import (
+    MosaicTarget,
     open_repo,
     open_store_as_zarr_group,
     record_skipped_days,
-    write_days_windows,
 )
 from tests.unit.inference_stack import STACK
+from tests.unit.mosaic_writes import day_blocks, write_days
 
 SIZE, SHARD = 8, 4
 DATES = ["2024-06-01", "2024-06-13"]
@@ -106,26 +106,26 @@ def _mosaics(base: Path, *, on: bool = True, seed: int = 0) -> dict[str, str]:
         path = str(base / f"{store}.zarr")
         days = []
         for date in DATES:
-            data = {"band": da.full((1, SIZE, SIZE), 7, dtype=np.uint16, chunks=(1, SHARD, SHARD))}
+            data = {"band": np.full((1, SIZE, SIZE), 7, dtype=np.uint16)}
             if on:
                 index = rng.integers(0, 3, size=(1, SIZE, SIZE)).astype(np.uint16)
-                data[SOURCE_INDEX_VAR] = da.from_array(index, chunks=(1, SHARD, SHARD))
+                data[SOURCE_INDEX_VAR] = index
             ds = xr.Dataset(
                 {k: (("time", "northing", "easting"), v) for k, v in data.items()},
                 coords={"time": [np.datetime64(date, "ns")]},
             )
             days.append(ds)
-        write_days_windows(
-            path,
-            [(d, [(0, SIZE, 0, SIZE)]) for d in days],
+        target = MosaicTarget(
+            path=path,
             roi=_Roi(),
             manifest=IngestManifest(roi_manifest_hash="abc", provenance_version=PROVENANCE_VERSION if on else None),
-            baselines={},
             tile_id="roi.zarr",
             crs="EPSG:32633",
             chunks={"time": 1, "northing": SHARD, "easting": SHARD},
-            granules=[json.dumps(_granule_list(sensor, d)) for d in DATES] if on else None,
         )
+        lists = [json.dumps(_granule_list(sensor, d)) if on else None for d in DATES]
+        whole = [(0, SIZE, 0, SIZE)]
+        write_days(target, [day_blocks(d, whole, target, None, g) for d, g in zip(days, lists, strict=True)])
         if on and sensor == "s2":
             # A skipped day, and one an earlier attempt skipped and a later one wrote, whose slot wins.
             skipped = {
