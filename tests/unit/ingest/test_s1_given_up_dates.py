@@ -18,15 +18,14 @@ import collections
 import json
 import logging
 
-import numpy as np
 import pytest
-import xarray as xr
 
 from tessera_embeddings.config.ingest import DROPPED, MISSING_BANDS
 from tessera_embeddings.errors import ProviderRefusedReadsError
 from tessera_embeddings.ingest import provenance, s1_roi
 from tessera_embeddings.storage.zarr_store import STORE_WRITE_ATTEMPTS, store_write_retrying
 from tests.stac_items import fake_stac_item
+from tests.unit.in_process_pool import InProcessPool
 
 # Every S1 leg these tests run is kept off disk and network the same way.
 pytestmark = pytest.mark.usefixtures("s1_leg_offline")
@@ -37,8 +36,8 @@ _CATALOGUE = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
 def _raise(message: str, cause: str | None = None) -> Exception:
     """A failure shaped the way the driver receives one.
 
-    tblib cannot rebuild rasterio's GDAL-backed classes across the worker boundary, so what
-    reaches the loop is a plain exception carrying the original's text.
+    A plain exception carrying the original's text, chain and all, which is the least a worker's
+    failure is ever reduced to.
     """
     exc = RuntimeError(message)
     if cause is not None:
@@ -70,19 +69,12 @@ def _run(
     recorded: list[dict] = []
     attempts: collections.Counter[str] = collections.Counter()
 
-    def fake_ingest_tile(*, start_date: str, end_date: str, item_provider_fn=None, **_):
-        item_provider_fn()  # the catalogue query, whose items a given-up date is listed from
-        dates = [d for d in catalogue if start_date <= d <= end_date]
-        if not dates:
-            return None, {}
-        ds = xr.Dataset(
-            {"VV": (("time", "y", "x"), np.zeros((len(dates), 1, 1), dtype="float32"))},
-            coords={"time": np.array(dates, dtype="datetime64[ns]")},
-        )
-        return ds, {}
+    def fake_query(*, start_date: str, end_date: str, item_provider_fn, **_):
+        # The catalogue query's own items, which a given-up date is listed from, where a test has some.
+        return item_provider_fn() or [fake_stac_item(d) for d in catalogue if start_date <= d <= end_date], {}
 
-    def fake_write_day_windows(_store, data, *_a, **_k):
-        date = str(data["time"].values[0])[:10]
+    def fake_write_days_blocks(_target, days, *_a, **_k):
+        date = days[0].date
         attempts[date] += 1
         if date in failures and attempts[date] <= clears_after.get(date, 10**9):
             raise failures[date]
@@ -99,8 +91,8 @@ def _run(
         retrying.sleep = lambda _seconds: None  # type: ignore[method-assign]
         return retrying
 
-    monkeypatch.setattr(s1_roi, "ingest_tile", fake_ingest_tile)
-    monkeypatch.setattr(s1_roi, "write_day_windows", fake_write_day_windows)
+    monkeypatch.setattr(s1_roi, "query_stac_items", fake_query)
+    monkeypatch.setattr(s1_roi, "write_days_blocks", fake_write_days_blocks)
     monkeypatch.setattr(s1_roi, "store_write_retrying", no_wait_retrying)
     monkeypatch.setattr(s1_roi, "record_assessed_window", lambda *a, **kw: recorded.append(kw))
     monkeypatch.setattr(s1_roi, "get_existing_dates", lambda _s, **_k: set())
@@ -110,17 +102,7 @@ def _run(
         start_date="2024-01-01",
         end_date="2024-01-04",
         store_path="s3://bucket/mosaics",
-        client=type(
-            "C",
-            (),
-            {
-                "persist": staticmethod(lambda x: x),
-                # The leg refuses to start unless every worker confirms the read-failure
-                # rescues are installed, so this answers for one worker by really calling it.
-                "register_plugin": staticmethod(lambda _plugin: None),
-                "run": staticmethod(lambda fn, *a, **k: {"inproc://fake": fn(*a, **k)}),
-            },
-        )(),
+        pool=InProcessPool(),
         orbit="ascending",
         batch_days=2,
         **kwargs,

@@ -23,7 +23,7 @@ import zarr
 
 from tessera_embeddings.config.ingest import INGEST_CHUNK_SIZE
 from tessera_embeddings.ingest.roi import rasterize_roi_zarr
-from tessera_embeddings.storage.zarr_store import open_store
+from tessera_embeddings.storage.zarr_store import open_repo, open_store
 
 # Attribute keys that are *expected* to differ between runs and are
 # excluded from the strict-equality check.
@@ -167,6 +167,11 @@ def _compare_arrays(arr_a: np.ndarray, arr_b: np.ndarray, *, name: str, rtol: fl
 def _iter_array_names(group: zarr.Group) -> list[str]:
     """List array names in a Zarr group (one level deep)."""
     return [name for name, _ in group.arrays()]
+
+
+def snapshots(store: Path) -> int:
+    """How many commits an icechunk store's main branch holds."""
+    return len(list(open_repo(str(store)).ancestry(branch="main")))
 
 
 #: UTM zone 13N, which covers the Denver quickstart AOI. Both ROI-parity tests rasterise

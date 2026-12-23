@@ -321,64 +321,6 @@ def test_the_closure_survives_a_process_based_scheduler(process_client, roi_on_s
     assert np.array_equal(computed, truth), "the mask read on a worker process differs from what was written"
 
 
-# ---------------------------------------------------------------------------
-# 4. The radar leg reads through the lazy reader. The optical leg reads block by block, with RoiMask.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("module", ["s1_roi.py"])
-def test_each_sensor_reads_through_the_one_fixed_reader(module: str) -> None:
-    """Neither sensor may build a mask any other way.
-
-    The fix lives in one function precisely so both sensors inherit it. A sensor that
-    grew its own ``da.from_zarr`` would be back to a credential frozen at graph build,
-    and every other test here would still pass.
-    """
-    tree = ast.parse((_SRC / "ingest" / module).read_text())
-    direct = [
-        node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "from_zarr"
-    ]
-    assert not direct, f"{module} builds a zarr-backed array directly at line(s) {direct}"
-
-    reads = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "read_roi_mask"
-    ]
-    assert reads, f"{module} no longer reads the ROI mask; this test is checking nothing"
-
-
-@pytest.mark.parametrize("module", ["s1_roi.py"])
-def test_no_sensor_freezes_its_mask_by_persisting_it(module: str) -> None:
-    """``persist()`` on the mask would resolve every block's credential at persist time.
-
-    That is the same defect one layer out: the reads would happen once, early, and the
-    materialised result would then be reused for the rest of the leg. Both sensors
-    currently document the choice to stay lazy for a memory reason; this pins it for the
-    credential reason as well.
-    """
-    tree = ast.parse((_SRC / "ingest" / module).read_text())
-    masks = {
-        node.targets[0].id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Name)
-        and isinstance(node.value, ast.Call)
-        and getattr(node.value.func, "id", None) == "read_roi_mask"
-    }
-    assert masks, f"{module} has no mask assignment to check"
-    frozen = [
-        node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "attr", None) == "persist"
-        and getattr(node.func.value, "id", None) in masks
-    ]
-    assert not frozen, f"{module} persists the ROI mask at line(s) {frozen}, refreezing the credential"
-
-
 # ===========================================================================
 # C. Expiry: a credential that died after graph build
 # ===========================================================================

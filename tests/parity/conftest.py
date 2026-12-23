@@ -10,8 +10,13 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
 import pytest
+import zarr
 from prefect.testing.utilities import prefect_test_harness
+
+from tessera_embeddings.ingest.block_pool import BlockPool
+from tests.unit.source_rasters import EAST, NORTH
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASSETTE_DIR = REPO_ROOT / "tests" / "fixtures" / "stac_cassettes"
@@ -39,6 +44,30 @@ def fixture_quickstart_roi() -> Path:
     """Denver, CO GeoJSON used by the parity-test cassettes."""
     path = REPO_ROOT / "examples" / "quickstart" / "roi.geojson"
     assert path.exists(), f"Missing quickstart fixture at {path}"
+    return path
+
+
+#: The raster ROI, on a 10 m grid the 20 m sources of ``tests/unit/source_rasters.py`` overlap in part.
+PIXELS = 96
+
+
+@pytest.fixture(scope="module")
+def pool() -> Iterator[BlockPool]:
+    with BlockPool(2) as running:
+        yield running
+
+
+@pytest.fixture
+def roi_zarr(tmp_path: Path) -> Path:
+    """An ROI mask with a corner of sea and the attrs ``read_roi_metadata`` requires."""
+    path = tmp_path / "roi.zarr"
+    array = zarr.open(str(path), mode="w", shape=(PIXELS, PIXELS), chunks=(PIXELS, PIXELS), dtype="bool")
+    mask = np.ones((PIXELS, PIXELS), dtype=bool)
+    mask[:20, :30] = False
+    array[:] = mask
+    array.attrs["crs"] = "EPSG:32633"
+    array.attrs["transform"] = [10.0, 0.0, EAST, 0.0, -10.0, NORTH]
+    array.attrs["bbox_wgs84"] = [15.0, 45.1, 15.02, 45.16]
     return path
 
 

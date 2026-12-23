@@ -299,11 +299,6 @@ class IngestSettings(BaseModel):
     # window mid-run, and is paid as latency on every first dispatch, not only on a cold start:
     # context_docs/ingest/source-read-failures.md.
     leg_stagger_window_s: int = Field(default=600, ge=0)
-    # Optional base URI (an fsspec target, e.g. s3://.../perf/) for capturing a Dask
-    # ``distributed.performance_report`` per child ingest. None = off, so normal runs pay nothing;
-    # set it only on a probe rung. ingest-zone-year composes a unique per-child filename
-    # (``s2.html``, ``s1-<orbit>.html``) under it.
-    perf_report_uri: str | None = None
     # Write the provenance record into every mosaic: each date's granule list and a per-pixel
     # source index, from which assembly publishes `provenance/` beside the registry. On by
     # default: these settings drive only the global store's flows, whose store is published, and a

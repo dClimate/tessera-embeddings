@@ -10,8 +10,8 @@ Two contracts, both load-bearing under fleet width:
   how long a unit takes, slow work silently loses its credentials.
 
 The ticker tests assert LIVENESS — that a refresh arrives while the caller is blocked.
-Counting calls after the block would pass for a ticker that never ticked. The call-site
-contract is pinned by the parity cover that drives the real loop.
+Counting calls after the block would pass for a ticker that never ticked. The last tests
+drive the real loop, for what reaches a worker.
 """
 
 from __future__ import annotations
@@ -21,14 +21,14 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tessera_embeddings.ingest.s1_roi import (
-    _parse_credential_expiry,
-    credential_ticker,
-)
+from tessera_embeddings.ingest import s1_roi
+from tessera_embeddings.ingest.s1_roi import _parse_credential_expiry, credential_ticker
+from tests.stac_items import fake_stac_item
+from tests.unit.in_process_pool import InProcessPool
 
 
 @pytest.mark.parametrize(
@@ -105,6 +105,47 @@ def test_ticker_survives_a_failing_refresh() -> None:
         assert _wait_until(lambda: len(attempts) >= 4, timeout=5.0), (
             f"ticker stopped after a failure; attempts={len(attempts)}"
         )
+
+
+_adopted: list[str | None] = []
+
+
+def _adopt(creds: dict[str, str] | None) -> None:
+    _adopted.append(creds and creds["accessKeyId"])
+
+
+@pytest.mark.parametrize(
+    ("life", "keys"),
+    [(timedelta(hours=1), ["KEY-1", "KEY-1", "KEY-1"]), (timedelta(minutes=1), ["KEY-2", "KEY-3", "KEY-4"])],
+    ids=["fresh", "always-inside-the-margin"],
+)
+@pytest.mark.usefixtures("s1_leg_offline")
+def test_every_block_reads_on_the_credential_current_when_it_was_sent(monkeypatch, life: timedelta, keys: list) -> None:
+    """A credential renewed between two dates reaches the second one's blocks, with no broadcast."""
+    dates = ["2024-01-01", "2024-01-02", "2024-01-03"]
+    issued = itertools.count(1)
+
+    def issue() -> dict[str, str]:
+        return {"accessKeyId": f"KEY-{next(issued)}", "expiration": (datetime.now(UTC) + life).isoformat()}
+
+    def write(_target, _days, pool, _read, **_kwargs) -> None:
+        list(pool.run(abs, [1]))
+
+    monkeypatch.setattr(s1_roi, "query_stac_items", lambda **_k: ([fake_stac_item(d) for d in dates], {}))
+    monkeypatch.setattr(s1_roi, "write_days_blocks", write)
+    monkeypatch.setattr(s1_roi, "get_existing_dates", lambda *_a, **_k: set())
+    monkeypatch.setattr(s1_roi, "adopt_s3_credentials", _adopt)
+    _adopted.clear()
+    s1_roi.ingest_s1_roi_sar(
+        roi_zarr_path="s3://bucket/zone_35N.zarr",
+        start_date=dates[0],
+        end_date=dates[-1],
+        store_path="s3://bucket/mosaics",
+        pool=InProcessPool(),
+        orbit="ascending",
+        edl_credentials_fn=issue,
+    )
+    assert _adopted == keys
 
 
 def _wait_until(predicate: Callable[[], bool], timeout: float) -> bool:
