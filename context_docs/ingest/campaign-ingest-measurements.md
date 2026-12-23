@@ -3132,3 +3132,53 @@ round-trip through cloudpickle as the same object, which a closure does not.
 
 Every step changes the ingest code identity, so a zone-year in flight resumes only with
 `allow_ingest_code_mismatch=true`.
+
+## 17. One process per block on one box, without Dask: Phase 0 (2026-12-22)
+
+**Question.** Should each S2 leg run as a process pool on a large EC2 box instead of a Dask fleet on
+Fargate? The bar was at most 60% of a same-day Fargate run's cost per date, equal pixels, and less than
+80% of the box's memory.
+
+**Answer: yes, on all three.** Measured on global-tessera-dev with
+`scripts/diagnostic/ingest_block_bench.py`, on one `c9g.48xlarge` ($8.35/h), against `main`
+(`32ea7063`) on 60 Graviton Fargate workers ($13.33/h with scheduler and runner), provenance on.
+
+| | Pool, 288 processes | Fargate | Pool ÷ Fargate, cost |
+|---|---|---|---|
+| 35N, 1–7 January 2024, 6 dates written | 58.8 s, $0.136 a date | 79.9 s, $0.296 a date | **46%** (50% without the first date) |
+| Iowa, July 2024, 18 dates written | 5.9 s, $0.014 a date | 8.8 s, $0.033 a date | **42%** (47% without Fargate's start-up) |
+
+Seconds are wall clock between commits. They leave out box boot and the catalogue query on one side and
+fleet start on the other. Counting both, the 35N week costs 55–60% of the $2.09 Fargate billed.
+
+- **Pixels.** No pixel differs in any of the 12 arrays, source index included: 40 billion non-empty
+  pixels a band on 35N and 7 billion on Iowa, Graviton5 against Graviton3. Attributes and granule lists
+  were not compared, because the benchmark does not write them. Radar was not run.
+- **Memory.** 227 of 370 GB at 288 processes, still rising by about 1 GB a date after six dates. A long
+  run has not been measured.
+- **Process count.** 288 and 384 take the same time (353 and 357 s for the week). 240 was about 10%
+  slower before tuning. 384 peaks at 295 GB.
+- **CPU.** 65% busy at 288, so waiting on reads and on each date's slowest block (33–56 s against a
+  12 s mean) is what is left.
+
+**What tuning found.** All at 240 processes over 3–5 January:
+
+| Worker setting | s per date | CPU s per block |
+|---|---|---|
+| buffers unmapped on free (`MALLOC_MMAP_THRESHOLD_`) | 77.2 | 8.9 |
+| **buffers kept** (`MALLOC_MMAP_MAX_=0`) | **63.4** | **6.2** |
+| buffers kept, NUMA balancing off | 65.7 | 6.6 |
+
+**What one box makes scarce.** Both of these are spread thin across a Fargate fleet:
+
+- *The credential endpoint.* 192 processes resolving the role together were refused. One process now
+  resolves it for all (`shared_role_credentials`).
+- *DNS.* The VPC resolver drops queries past 1024 packets/s from one interface: 661 in the 288-process
+  week, 1,941 at 384, none of which failed a read once retries asked again
+  ([Cause 15](source-read-failures.md)). Several legs on one box will ask more.
+
+**Icechunk was not a cost.** A pickled fork is 1.2 kB, 1.6 kB with a block written, and merging about
+1,000 of them takes 0.3–1.0 s. Commits take 0.3 s.
+
+**Dask on the same box did not work** as a same-hardware reference: it exhausted DNS, then hung twice
+with a task pending and every worker idle. The cause was not found.

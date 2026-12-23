@@ -570,6 +570,19 @@ def normalize_odc_dims(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
+def bands_and_resampling(
+    config: CollectionConfig, extra_bands: list[str] | None, resampling: str
+) -> tuple[list[str], str | dict[str, str]]:
+    """Every band a load reads, primary bands first, and how each is resampled.
+
+    Extra bands are always read nearest-neighbour, whatever ``resampling`` says: they are categorical.
+    """
+    bands = [*config.bands, *(extra_bands or ())]
+    if not extra_bands or resampling == "nearest":
+        return bands, resampling
+    return bands, {**dict.fromkeys(config.bands, resampling), **dict.fromkeys(extra_bands, "nearest")}
+
+
 def _load_from_stac(
     items: list[Any],
     collection_config: CollectionConfig,
@@ -630,18 +643,7 @@ def _load_from_stac(
 
     load_chunks = chunks_to_odc(chunks if chunks is not None else INGEST_CHUNKS)
 
-    # Merge extra bands with primary bands
-    all_bands = list(collection_config.bands)
-    if extra_bands:
-        all_bands.extend(extra_bands)
-
-    # Build per-band resampling dict if extra bands need different resampling
-    if extra_bands and resampling != "nearest":
-        resampling_dict: dict[str, str] = dict.fromkeys(collection_config.bands, resampling)
-        resampling_dict.update(dict.fromkeys(extra_bands, "nearest"))
-        effective_resampling: str | dict[str, str] = resampling_dict
-    else:
-        effective_resampling = resampling
+    all_bands, effective_resampling = bands_and_resampling(collection_config, extra_bands, resampling)
 
     load_kwargs: dict[str, Any] = {
         "bands": all_bands,
@@ -880,15 +882,17 @@ class BoaOffsetParser(SourceParser):
 _SOURCE_READ_TRIES = 4
 
 
-def _forget_cached_object(uri: str) -> None:
-    """Drop what GDAL cached about the remote object ``uri``, so the next open asks the server again.
+def _forget_remote_state() -> None:
+    """Drop everything GDAL and curl remember about remote objects and hosts, so a retry asks again.
 
-    A failed open can leave the object's size cached as zero, and every later open of it in this
-    process then reports an unrecognised format without a request. Called through the GDAL that
-    rasterio links, as :mod:`tessera_embeddings.ingest.loader_failures` does.
+    Two things they remember turn a passing failure into a lasting one. A failed open can leave the
+    object's size cached as zero, and later opens then report an unrecognised format without a
+    request. And curl caches a failed name lookup, so for some 30 s, longer than this ladder, every
+    open in the process fails on the remembered answer without a new query. Clearing one object
+    leaves the second in place. Called through the GDAL that rasterio links, as
+    :mod:`tessera_embeddings.ingest.loader_failures` does.
     """
-    if uri.startswith(("http://", "https://")):
-        ctypes.CDLL(rasterio._base.__file__).VSICurlPartialClearCache(f"/vsicurl/{uri}".encode())
+    ctypes.CDLL(rasterio._base.__file__).VSICurlClearCache()
 
 
 class _SourceReader(RioReader):
@@ -920,9 +924,9 @@ class _SourceReader(RioReader):
         a connection lost while it reads a file's header is reported as the file being in no
         supported format, and logged nowhere. Retried here, one failure costs this source a few
         seconds; raised, it costs a retry of the whole write, every source of every date in it.
-        Each retry re-signs the URL and clears what GDAL cached about the object. The last failure
-        is raised unchanged, so every verdict on it is the one it had before. See
-        ``context_docs/ingest/source-read-failures.md``, Cause 13.
+        Each retry re-signs the URL and clears what GDAL and curl remember (:func:`_forget_remote_state`).
+        The last failure is raised unchanged, so every verdict on it is the one it had before. See
+        ``context_docs/ingest/source-read-failures.md``, Causes 13 and 15.
         """
         for attempt in range(1, _SOURCE_READ_TRIES + 1):
             self._src = replace(self._src, uri=sign_azure_href(self._src.uri))
@@ -933,7 +937,7 @@ class _SourceReader(RioReader):
             except RasterioError:
                 if last:
                     raise
-                _forget_cached_object(self._src.uri)
+                _forget_remote_state()
                 logger.warning(
                     "Source read failed (try %d of %d), retrying: %s",
                     attempt,
@@ -1011,7 +1015,12 @@ class _SourceDriver(RioDriver):
 
     def open(self, src: Any, ctx: Any) -> RioReader:  # noqa: ANN401 — odc's RasterSource/LocalContext
         """Open ``src`` as a rio reader that corrects or packs its own pixels."""
-        return _SourceReader(src, ctx)
+        return source_reader(src, ctx)
+
+
+def source_reader(src: Any, ctx: Any) -> RioReader:  # noqa: ANN401 — odc's RasterSource/LocalContext
+    """A reader that applies whatever the parser stamped on ``src``; a plain rio read where it stamped nothing."""
+    return _SourceReader(src, ctx)
 
 
 # =============================================================================
@@ -1725,6 +1734,159 @@ def query_stac_items(
     return items, baselines
 
 
+@dataclass(frozen=True, kw_only=True)
+class LoadSpec:
+    """Which imagery a load reads and how, the same for every day of a run."""
+
+    provider: str
+    collection: str
+    extra_bands: list[str] | None = None
+    resampling: str = "bilinear"
+    """For the primary bands; extra bands are always nearest-neighbour."""
+    source_index: bool = False
+    """Also record which granule supplied each pixel."""
+
+
+@dataclass(frozen=True)
+class LoadSelection:
+    """What one load reads, decided before any graph or block exists: see :func:`select_for_load`."""
+
+    collection: str
+    config: CollectionConfig
+    items: list[Any]
+    """The copies to fuse, in the order given, each stamped with its fusion position if indexed."""
+    index_asset: str | None
+    """The source-index band, or ``None`` when the load records no index."""
+    parser: SourceParser | None
+    """Stamps each source with its offset and position as odc parses it; ``None`` when neither applies."""
+
+    @property
+    def driver(self) -> "_SourceDriver | None":
+        """The reader driver that applies what ``parser`` stamped, or ``None`` for odc's own."""
+        return None if self.parser is None else _SourceDriver(self.parser)
+
+    def index_native(self) -> tuple[np.dtype, float] | None:
+        """The index band's published dtype and fill, for splitting it from the index. Known once parsed."""
+        if self.index_asset is None or self.parser is None or (native := self.parser.native) is None:
+            return None
+        return np.dtype(native.data_type or _ODC_FALLBACK_DTYPE), _native_fill(native)
+
+    def report_offsets(self) -> None:
+        """Say how many sources the offset reached. Call once odc has parsed the items."""
+        if isinstance(self.parser, BoaOffsetParser) and not self.parser.stamped:
+            # The no-silent-no-op check: a correction that reaches no source corrects nothing and
+            # produces plausible pixels 1000 too high. A warning rather than an error, because a
+            # caller that replaces the loader also reports zero and must not be failed for it — and
+            # the failure cannot be silent anywhere else, since an unclassifiable source refuses and
+            # an unresolvable band name fails the load.
+            logger.warning(
+                "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
+                "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
+                self.collection,
+                len(self.items),
+                self.config.baseline_threshold,
+                abs(self.config.baseline_offset),
+            )
+        elif isinstance(self.parser, BoaOffsetParser):
+            logger.info(
+                "BOA offset decided per source for %s: %d of %d reflectance source(s) owed the %d offset.",
+                self.collection,
+                self.parser.owed,
+                self.parser.stamped,
+                self.config.baseline_offset,
+            )
+
+
+def select_for_load(
+    items: list[Any],
+    spec: LoadSpec,
+    *,
+    baselines: dict[str, int] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+    selection_label: str | None = None,
+) -> LoadSelection:
+    """Reduce ``items`` to the copies to fuse, stamp their fusion positions, and build their parser.
+
+    The part of a load that is decided over the whole day, shared by the lazy load
+    (:func:`load_stac_items`, whose arguments these are) and the block planner
+    (:func:`~tessera_embeddings.ingest.block_load.plan_day`).
+    """
+    provider, collection, extra_bands = spec.provider, spec.collection, spec.extra_bands
+    collection_config = _get_collection_config(provider, collection)
+
+    # Gated on there BEING an offset decision, not on the producer varying between items: both are
+    # exposed to the same fusion, where `odc.stac.load` blends every copy of one acquisition into
+    # one pixel stack, so redundant copies are read, resampled and painted over one another for a
+    # single observation. Measured on the live Planetary Computer catalogue over six tiles: 1,000
+    # redundant copies of one observation fused. Selection also routes around the one refusal that
+    # remains — a copy whose producer cannot be determined is ranked last and withheld from the
+    # fallback ladder.
+    #
+    # NOT ungated further, though the same fusion argument reaches any collection with duplicates.
+    # Landsat items key perfectly well here (`grid:code` is `WRS2-190028`), so removing the gate
+    # would start reducing them too — a change nothing here has measured.
+    if collection_config.requires_baseline_correction:
+        # Also here, and idempotently. `ingest_tile` prunes before extracting provenance and
+        # `s2_roi` prunes before building its fallback ladder, but the documented
+        # `query_stac_items` -> `load_stac_items` workflow passes through neither, and selecting
+        # again over an already-selected set is a no-op.
+        read_keys = selection_read_keys(collection_config, extra_bands)
+        pruned, alternates = select_preferred_duplicates(items, read_keys, collection_harmonisation(collection_config))
+        # Gated on whether SELECTION CHANGED THE ITEMS, not on whether any usable fallback
+        # survived. `select_preferred_duplicates` drops rejected copies that would refuse their
+        # date, so `alternates` can be empty on a tile-date that was still pruned — and gating on
+        # it left the caller's map describing a copy that is not being loaded.
+        if len(pruned) != len(items):
+            # Labelled with the AREA, not just the collection: this log is the only record of
+            # which copy supplied a pixel, and a fleet runs sixty cells or tiles of one collection
+            # at once, so `load sentinel-2-l2a` names none of them. `selection_label` is what a
+            # caller that queried by TILE passes down; the bbox covers everyone else.
+            where = selection_label or (f"bbox {bbox}" if bbox is not None else f"load {collection}")
+            log_duplicate_selection(logger, where, alternates, kept=pruned, read_keys=read_keys, items=items)
+            # Realign the caller's provenance with what is about to be loaded. `baselines` becomes
+            # the store's `baselines_applied`, and on the split workflow it is built by
+            # `query_stac_items` from the UNPRUNED list, so a rejected copy that sorted last could
+            # describe pixels the selected copy provided. Updated in place: the caller holds this
+            # dict and there is no return value to carry it.
+            if baselines is not None:
+                baselines.update(extract_baselines(pruned))
+        supplied, items = items, pruned
+    else:
+        supplied = items
+
+    index_asset = collection_config.source_index_band if spec.source_index else None
+    if spec.source_index and (index_asset is None or collection_config.fusion_order is None):
+        # Without a fusion order odc re-sorts each day by `(time, id)`, so a stamped position
+        # would not be the granule's place in the fuse.
+        raise ValueError(
+            f"{provider}/{collection} cannot record a source index: it needs a source-index band and a fusion order"
+        )
+    if index_asset is not None:
+        # The order given is the fusion order the loader keeps (`preserve_original_order`), so a
+        # position here is the granule's position in its day's fuse.
+        stamp_fusion_positions(supplied, items)
+
+    # Built BEFORE the load, because the correction happens inside it — per image, as each source
+    # is read and before anything fuses it with another. Different tiles occupy different ground,
+    # so no pixel is both corrected and uncorrected and a day mixing producers need not be
+    # refused.
+    parser: SourceParser | None = None if index_asset is None else SourceParser({}, index_asset)
+    if collection_config.requires_baseline_correction:
+        # Every collection corrected keys its assets by band name (``asset_keys`` re-keys the one
+        # that does not), so the configured bands are the asset keys the offset applies to.
+        parser = BoaOffsetParser(
+            # `{}` and not `None`: odc's own resolver substitutes an empty dict for an absent
+            # config, and `MDParseConfig.from_dict` does a containment test on it.
+            {},
+            frozenset(collection_config.bands),
+            collection_config.baseline_threshold,  # ty: ignore[invalid-argument-type]
+            collection_config.baseline_offset,
+            collection_harmonisation(collection_config),
+            index_asset,
+        )
+    return LoadSelection(collection, collection_config, items, index_asset, parser)
+
+
 # jscpd:ignore-start: explicit keyword signature and Args, mirroring the per-collection loader it wraps
 def load_stac_items(
     items: list[Any],
@@ -1790,82 +1952,17 @@ def load_stac_items(
 
     """
     # jscpd:ignore-end
-    collection_config = _get_collection_config(provider, collection)
-
-    # Gated on there BEING an offset decision, not on the producer varying between items: both are
-    # exposed to the same fusion, where `odc.stac.load` blends every copy of one acquisition into
-    # one pixel stack, so redundant copies are read, resampled and painted over one another for a
-    # single observation. Measured on the live Planetary Computer catalogue over six tiles: 1,000
-    # redundant copies of one observation fused. Selection also routes around the one refusal that
-    # remains — a copy whose producer cannot be determined is ranked last and withheld from the
-    # fallback ladder.
-    #
-    # NOT ungated further, though the same fusion argument reaches any collection with duplicates.
-    # Landsat items key perfectly well here (`grid:code` is `WRS2-190028`), so removing the gate
-    # would start reducing them too — a change nothing here has measured.
-    if collection_config.requires_baseline_correction:
-        # Also here, and idempotently. `ingest_tile` prunes before extracting provenance and
-        # `s2_roi` prunes before building its fallback ladder, but the documented
-        # `query_stac_items` -> `load_stac_items` workflow passes through neither, and selecting
-        # again over an already-selected set is a no-op.
-        read_keys = selection_read_keys(collection_config, extra_bands)
-        pruned, alternates = select_preferred_duplicates(items, read_keys, collection_harmonisation(collection_config))
-        # Gated on whether SELECTION CHANGED THE ITEMS, not on whether any usable fallback
-        # survived. `select_preferred_duplicates` drops rejected copies that would refuse their
-        # date, so `alternates` can be empty on a tile-date that was still pruned — and gating on
-        # it left the caller's map describing a copy that is not being loaded.
-        if len(pruned) != len(items):
-            # Labelled with the AREA, not just the collection: this log is the only record of
-            # which copy supplied a pixel, and a fleet runs sixty cells or tiles of one collection
-            # at once, so `load sentinel-2-l2a` names none of them. `selection_label` is what a
-            # caller that queried by TILE passes down; the bbox covers everyone else.
-            where = selection_label or (f"bbox {bbox}" if bbox is not None else f"load {collection}")
-            log_duplicate_selection(logger, where, alternates, kept=pruned, read_keys=read_keys, items=items)
-            # Realign the caller's provenance with what is about to be loaded. `baselines` becomes
-            # the store's `baselines_applied`, and on the split workflow it is built by
-            # `query_stac_items` from the UNPRUNED list, so a rejected copy that sorted last could
-            # describe pixels the selected copy provided. Updated in place: the caller holds this
-            # dict and there is no return value to carry it.
-            if baselines is not None:
-                baselines.update(extract_baselines(pruned))
-        supplied, items = items, pruned
-    else:
-        supplied = items
-
-    index_asset = collection_config.source_index_band if source_index else None
-    if source_index and (index_asset is None or collection_config.fusion_order is None):
-        # Without a fusion order odc re-sorts each day by `(time, id)`, so a stamped position
-        # would not be the granule's place in the fuse.
-        raise ValueError(
-            f"{provider}/{collection} cannot record a source index: it needs a source-index band and a fusion order"
-        )
-    if index_asset is not None:
-        # The order given is the fusion order the loader keeps (`preserve_original_order`), so a
-        # position here is the granule's position in its day's fuse.
-        stamp_fusion_positions(supplied, items)
-
-    # Built BEFORE the load, because the correction happens inside it — per image, as each source
-    # is read and before anything fuses it with another. Different tiles occupy different ground,
-    # so no pixel is both corrected and uncorrected and a day mixing producers need not be
-    # refused.
-    parser: SourceParser | None = None if index_asset is None else SourceParser({}, index_asset)
-    if collection_config.requires_baseline_correction:
-        # Every collection corrected keys its assets by band name (``asset_keys`` re-keys the one
-        # that does not), so the configured bands are the asset keys the offset applies to.
-        parser = BoaOffsetParser(
-            # `{}` and not `None`: odc's own resolver substitutes an empty dict for an absent
-            # config, and `MDParseConfig.from_dict` does a containment test on it.
-            {},
-            frozenset(collection_config.bands),
-            collection_config.baseline_threshold,  # ty: ignore[invalid-argument-type]
-            collection_config.baseline_offset,
-            collection_harmonisation(collection_config),
-            index_asset,
-        )
-
+    spec = LoadSpec(
+        provider=provider,
+        collection=collection,
+        extra_bands=extra_bands,
+        resampling=resampling,
+        source_index=source_index,
+    )
+    selection = select_for_load(items, spec, baselines=baselines, bbox=bbox, selection_label=selection_label)
     data = _load_from_stac(
-        items,
-        collection_config,
+        selection.items,
+        selection.config,
         bbox=bbox,
         chunks=chunks,
         extra_bands=extra_bands,
@@ -1874,38 +1971,14 @@ def load_stac_items(
         groupby=groupby,
         resolution=resolution,
         geobox=geobox,
-        driver=None if parser is None else _SourceDriver(parser),
+        driver=selection.driver,
     )
 
-    if isinstance(parser, BoaOffsetParser) and not parser.stamped:
-        # The no-silent-no-op check: a correction that reaches no source corrects nothing and
-        # produces plausible pixels 1000 too high. A warning rather than an error, because a
-        # caller that replaces the loader also reports zero and must not be failed for it — and
-        # the failure cannot be silent anywhere else, since an unclassifiable source refuses and
-        # an unresolvable band name fails the load.
-        logger.warning(
-            "BOA offset reached NO source for %s across %d item(s) — nothing was corrected. If any "
-            "of these items are ESA originals at baseline >= %s their pixels are still %d too high.",
-            collection,
-            len(items),
-            collection_config.baseline_threshold,
-            abs(collection_config.baseline_offset),
-        )
-    elif isinstance(parser, BoaOffsetParser):
-        logger.info(
-            "BOA offset decided per source for %s: %d of %d reflectance source(s) owed the %d offset.",
-            collection,
-            parser.owed,
-            parser.stamped,
-            collection_config.baseline_offset,
-        )
+    selection.report_offsets()
 
     index: xr.DataArray | None = None
-    if index_asset is not None and parser is not None and parser.native is not None:
-        native = parser.native
-        data[index_asset], index = unpack(
-            data[index_asset], np.dtype(native.data_type or _ODC_FALLBACK_DTYPE), _native_fill(native)
-        )
+    if (native := selection.index_native()) is not None:
+        data[selection.index_asset], index = unpack(data[selection.index_asset], *native)
 
     if post_load_fn is not None:
         data = post_load_fn(data)
