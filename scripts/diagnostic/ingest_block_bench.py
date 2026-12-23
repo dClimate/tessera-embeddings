@@ -362,23 +362,30 @@ def _differs(job: tuple[str, str, str, int, tuple[int, int, int, int]]) -> tuple
     return name, int(((a != 0) | (b != 0)).sum()), int((gap != 0).sum()), int(gap.max())
 
 
+def _same_contents(a: zarr.Group, b: zarr.Group) -> tuple[int, list[str]]:
+    """How many dates two stores hold, and their data arrays' names. Refuses stores that do not hold the same."""
+    left, right = (
+        (np.asarray(cast("zarr.Array", g["time"])[:]).tolist(), sorted(n for n, arr in g.arrays() if arr.ndim == 3))
+        for g in (a, b)
+    )
+    if left != right or not left[0]:
+        raise SystemExit(f"the stores do not hold the same dates and arrays: {left} against {right}")
+    return len(left[0]), left[1]
+
+
 def _compare(args: argparse.Namespace, emit: Any) -> None:  # noqa: ANN401
     left, right = args.compare
     a, b = _root(left), _root(right)
-    times = [np.asarray(cast("zarr.Array", g["time"])[:]) for g in (a, b)]
-    shared = [(int(i), int(np.flatnonzero(times[1] == t)[0])) for i, t in enumerate(times[0]) if t in times[1]]
-    if any(i != j for i, j in shared) or not shared:
-        raise SystemExit(f"the stores' first dates differ: {times}")
-    names = [n for n, arr in a.arrays() if arr.ndim == 3]
+    dates, names = _same_contents(a, b)
     _, windows, _ = run_live_windows(args.roi, overlapped=True)
     tiles = list(split_windows([(w.y0, w.y1, w.x0, w.x1) for w in windows]))
-    jobs = [(left, right, n, i, w) for i, _ in shared for n in names for w in tiles]
+    jobs = [(left, right, n, i, w) for i in range(dates) for n in names for w in tiles]
     totals = {n: [0, 0, 0] for n in names}
     with ProcessPoolExecutor(os.cpu_count(), mp_context=get_context("spawn")) as pool:
         for name, seen, wrong, largest in pool.map(_differs, jobs, chunksize=16):
             row = totals[name]
             row[0], row[1], row[2] = row[0] + seen, row[1] + wrong, max(row[2], largest)
-    emit({"kind": "compare", "left": left, "right": right, "dates": len(shared), "chunks": len(jobs), "arrays": totals})
+    emit({"kind": "compare", "left": left, "right": right, "dates": dates, "chunks": len(jobs), "arrays": totals})
 
 
 def main() -> None:
@@ -414,7 +421,7 @@ def main() -> None:
     shared = shared_role_credentials() if on_s3 else contextlib.nullcontext({})
     with role, shared as worker_env, manifest_split(INGEST_MANIFEST_SPLIT):
         if args.compare:
-            os.environ.update(worker_env)
+            os.environ.update({**WORKER_ENV, **worker_env})  # for the comparison's own processes
             _compare(args, emit)
         else:
             run = _load_run(args, worker_env)
