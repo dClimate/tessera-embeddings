@@ -27,6 +27,7 @@ from tessera_embeddings.ingest.land_mask import read_registry
 from tessera_embeddings.storage.campaign import campaign_status
 from tessera_embeddings.storage.global_store import (
     _check_layout_matches,
+    append_years,
     check_root_identity,
     create_global_repo,
     missing_seeded_arrays,
@@ -64,7 +65,9 @@ def seed_global_store(
     Args:
         paths: Deployment storage contract; the repo is ``paths.global_store(name)``.
         name: Global-store repo basename (default ``"tessera"``).
-        years: Campaign year axis to pre-allocate on each group (fixed at seeding).
+        years: The whole year axis. A new store is created with it. On a store whose zones all
+            exist, years after its last are added, empty, to every zone (:func:`append_years`):
+            run that with no fill in flight.
         model_version: The model this store holds, stamped on the root as ``geoemb:model``.
             Every later fill and update reads it there and runs that model, so this is the
             one place a global store's model is chosen. Its checkpoint, stamped as
@@ -85,7 +88,7 @@ def seed_global_store(
             the campaign and fill paths, so a non-default-region deployment can seed at all.
 
     Returns:
-        Summary: store path, zones seeded this run, zones already present, total.
+        Summary: store path, zones seeded this run, zones already present, total, and any years added.
     """
     log = get_run_logger()
 
@@ -150,18 +153,24 @@ def seed_global_store(
             seeded = set(status.zones)
             cells_landed = status.zone_years_done
 
+    # A new store takes its model's zone layout; one already seeded keeps its own (ADR 037), the
+    # same rule as its Y/X names, so extending a store never mixes the two grids.
+    all_zones = zones(zone_layout_of(seeded) or model_family(model_version).zone_layout)
+    todo = [spec for zone_name, spec in all_zones.items() if zone_name not in seeded]
+
     # A retry after a partial seed must use the SAME year axis as the groups already
-    # landed — the axis is fixed at seeding (ADR-008 D1), so seeding the remainder
-    # with a different `years` would silently leave the store with mixed axes.
+    # landed (ADR-008 D1): seeding the remainder with a different `years` would silently
+    # leave the store with mixed axes. Later years are added once every zone exists, below.
     if seeded:
         root = zarr.open_group(repo.readonly_session(branch="main").store, mode="r")
         probe_name = sorted(seeded)[0]
         probe = cast("zarr.Group", root[probe_name])
         existing_years = tuple(year_of(t) for t in read_time_values(level0(probe)))
-        if existing_years != tuple(years):
+        if todo and existing_years != tuple(years):
             raise ValueError(
                 f"years {tuple(years)} differ from the store's existing axis {existing_years} "
-                f"({len(seeded)} zone(s) already seeded) — reseeding with a different axis would corrupt the store."
+                f"({len(seeded)} zone(s) already seeded) — finish seeding with the store's own years, "
+                "then add later ones."
             )
         # And the LAYOUT, alongside the axis it belongs with. `seed_zone_groups` runs this
         # check too, but only while it is CREATING something — so a rerun against a store whose
@@ -206,10 +215,6 @@ def seed_global_store(
             f"freshly seeded store."
         )
 
-    # A new store takes its model's zone layout; one already seeded keeps its own (ADR 037), the
-    # same rule as its Y/X names, so extending a store never mixes the two grids.
-    all_zones = zones(zone_layout_of(seeded) or model_family(model_version).zone_layout)
-    todo = [spec for zone_name, spec in all_zones.items() if zone_name not in seeded]
     if not todo:
         # seed_zone_groups is where the write-once root identity is checked, and it is not
         # reached when there is nothing to create — so a rerun asking for a different model
@@ -224,13 +229,15 @@ def seed_global_store(
             model_version=model_version,
             optical_min_obs=optical_min_obs,
         )
+        _refuse_stamping_over_landed_cells(root_attrs, f"all {len(all_zones)} zone groups")
+        # After every check above and before the stamp, so a refused request changes nothing.
+        years_added = append_years(repo, years)
         if "geoemb:model" not in root_attrs:
             # UNSTAMPED, and no group is created here to stamp it as a side effect. Seeding a
             # store predating the root identity would otherwise report success having written
             # neither the model nor the depth rule asked for — and the fill gates pass on
             # an ABSENT attr (`if seeded is not None`, `optical_min_obs` compared to None), so
             # the store would accept anything while the operator was told it was seeded.
-            _refuse_stamping_over_landed_cells(root_attrs, f"all {len(all_zones)} zone groups")
             snapshot = stamp_root_identity(
                 repo,
                 layout=layout_for(model_version, single=False),
@@ -245,8 +252,14 @@ def seed_global_store(
                 optical_min_obs if optical_min_obs is not None else "no rule",
             )
         record_land_mask(repo, mask)
-        log.info("All %d zone groups already seeded in %s", len(all_zones), store_path)
-        return {"store_path": store_path, "seeded_now": 0, "already_seeded": len(seeded), "total": len(all_zones)}
+        log.info("All %d zone groups already seeded in %s; years added: %s", len(all_zones), store_path, years_added)
+        return {
+            "store_path": store_path,
+            "seeded_now": 0,
+            "already_seeded": len(seeded),
+            "total": len(all_zones),
+            "years_added": list(years_added),
+        }
 
     # BEFORE the incremental seed, because that seed stamps the root identity as a side effect
     # of adding groups: a partially seeded store predating the identity and holding cells would

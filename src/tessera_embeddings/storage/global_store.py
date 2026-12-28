@@ -5,7 +5,7 @@ one Zarr group per UTM zone — 60 ``utm`` columns or 120 hemisphere zones (ADR-
 :mod:`~tessera_embeddings.storage.zone_grid`); this module seeds them as pre-allocated,
 metadata-only empty stores — full 2017-2025 time axis, per-zone coordinates and
 CRS, ``GLOBAL`` sharded array schemas — so the campaign can then fill years as
-region/shard writes without ever resizing (D1).
+region/shard writes without ever resizing (D1). :func:`append_years` adds later years.
 
 Lives above the low-level primitives on purpose: it pulls together
 :mod:`~tessera_embeddings.storage.zone_grid` (the grid), the ``GLOBAL`` layout
@@ -23,7 +23,7 @@ A ``utm_zones`` store's root also declares ``geoemb:spatial_layout: "utm_zones"`
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import cast
 
 import icechunk
@@ -60,6 +60,7 @@ from tessera_embeddings.storage.time_axis import (
     calendar_year_times,
     read_time_values,
     year_of,
+    year_timestamp,
 )
 from tessera_embeddings.storage.zarr_store import _create_storage, global_store_config
 from tessera_embeddings.storage.zone_grid import (
@@ -304,8 +305,8 @@ def _zone_attrs(spec: ZoneSpec, north: np.ndarray, east: np.ndarray, layout: Sto
         "years_complete": [],
         "zone_scheme": ZONE_SCHEME,
         # Calendar-year slots are a GUARANTEE: each `time` point is Jan 1 of its year
-        # (the START of the exact Jan-Dec window it holds — fixed and uniform across
-        # zones at seeding), and the zone-fill gate rejects any window that is not
+        # (the START of the exact Jan-Dec window it holds — uniform across
+        # zones), and the zone-fill gate rejects any window that is not
         # exactly that calendar year, so the label always matches the data. The seeded
         # `time_bnds` CF-bounds variable states each slot's true interval, half-open
         # ([Jan 1 of y, Jan 1 of y+1)). Non-calendar 12-month windows belong in a store whose
@@ -583,6 +584,63 @@ def _stamp_identity(
         root.attrs["geoemb:spatial_layout"] = "utm_zones"
 
 
+def extend_time_axis(node: zarr.Group, time_date: np.datetime64) -> int:
+    """Grow every time-dimmed array by one step and write the new timestamp.
+
+    An append IS a resize plus a write at the new index; doing it explicitly keeps raw zarr the
+    only write path. Returns the new timestep's index.
+    """
+    nt = cast(zarr.Array, node["time"]).shape[0]
+    for name, arr in node.arrays():
+        # Zarr v2 metadata has no dimension_names; every engine-written store is v3.
+        dims = getattr(arr.metadata, "dimension_names", None)
+        if name != "time" and dims and dims[0] == "time":
+            arr.resize((nt + 1, *arr.shape[1:]))
+    time_arr = cast(zarr.Array, node["time"])
+    time_arr.resize((nt + 1,))
+    time_arr[nt] = time_date.astype("datetime64[ns]").astype("int64")
+    return nt
+
+
+def _year_bounds(years: Iterable[int]) -> np.ndarray:
+    """CF bounds for each year's slot, half-open: ``[Jan 1 of y, Jan 1 of y+1)`` as int64 ns."""
+    return np.array([[year_timestamp(y), year_timestamp(y + 1)] for y in years]).astype("int64")
+
+
+def append_years(repo: icechunk.Repository, years: Sequence[int]) -> tuple[int, ...]:
+    """Add to every zone the years ``years`` lists after the store's last, in one commit.
+
+    ``years`` is the whole axis wanted: the store's own years, then any later ones, consecutive
+    because a skipped year could never be appended afterwards. An added year is empty until filled.
+    Run it with no fill in flight: resizing an array makes a commit already writing to it fail. The
+    commit does not rebase, so one that lands first makes this raise with nothing changed.
+
+    Returns the years added, empty when the store already has them all.
+    """
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    nodes = [level0(cast("zarr.Group", root[name])) for name in sorted(root.group_keys())]
+    axes = {tuple(year_of(t) for t in read_time_values(node)) for node in nodes}
+    if len(axes) != 1:
+        raise ValueError(f"the store's zones must share one time axis to add years to it, found {sorted(axes)}")
+    existing = axes.pop()
+    added = tuple(years[len(existing) :])
+    following = tuple(range(existing[-1] + 1, existing[-1] + 1 + len(added)))
+    if (*existing, *following) != tuple(years):
+        raise ValueError(
+            f"years {tuple(years)} must be the store's existing axis {existing}, then consecutive later years. "
+            "A skipped year could never be added afterwards: include it, and leave it empty until it is filled."
+        )
+    if not added:
+        return ()
+    for node in nodes:
+        for year, bounds in zip(added, _year_bounds(added), strict=True):
+            index = extend_time_axis(node, year_timestamp(year))
+            cast("zarr.Array", node["time_bnds"])[index] = bounds
+    session.commit(f"append year(s) {', '.join(map(str, added))}")
+    return added
+
+
 def seed_zone_groups(
     repo: icechunk.Repository,
     specs: Collection[ZoneSpec],
@@ -604,7 +662,7 @@ def seed_zone_groups(
     """
     layout = layout or layout_for(model_version, single=False)
     specs = list(specs)
-    # The time axis is created from `years` verbatim and fixed forever after (ADR-008 D1), so a
+    # The time axis is created from `years` verbatim and only ever grows at its end (ADR-008 D1), so a
     # malformed tuple is not recoverable by reseeding. Duplicates are the dangerous shape:
     # years=(2025, 2025) makes two identical coordinates, `time_index_of` always resolves to the
     # first, and `years_complete` then marks the pair done while the second slot is never written
@@ -612,8 +670,8 @@ def seed_zone_groups(
     # non-monotonic tuple additionally produces a CF-invalid time coordinate.
     if not years or list(years) != sorted(set(years)):
         raise ValueError(
-            f"years must be a non-empty, strictly increasing tuple, got {tuple(years)} — the time axis is "
-            "fixed at seeding and a duplicate or unordered year cannot be repaired afterwards."
+            f"years must be a non-empty, strictly increasing tuple, got {tuple(years)} — a duplicate or "
+            "unordered year on the time axis cannot be repaired afterwards."
         )
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="a")
@@ -641,7 +699,7 @@ def seed_zone_groups(
         # consequence to know is that the root's rule never moves. A targeted update may apply a
         # looser line to its own cells (ADR 028), and its update records, not the root, say so.
         _stamp_identity(root, layout, model_version, optical_min_obs, zone_layout)
-    # The time axis is fixed and UNIFORM across all zone groups (ADR-008 D1): campaign status and
+    # The time axis is UNIFORM across all zone groups (ADR-008 D1): campaign status and
     # fill code assume every group shares one axis. An incremental seed passing a different
     # `years` than the groups already present would silently leave a mixed-axis store, so validate
     # against any seeded group HERE — not only in the seed_global_store flow's retry guard, which
@@ -658,8 +716,9 @@ def seed_zone_groups(
         existing_years = tuple(year_of(t) for t in read_time_values(level0(grp)))
         if existing_years != tuple(years):
             raise ValueError(
-                f"years {tuple(years)} differ from the store's existing axis {existing_years} — the time axis "
-                "is fixed at seeding (ADR-008 D1); seeding more groups with a different axis would corrupt it."
+                f"years {tuple(years)} differ from the store's existing axis {existing_years} — every "
+                "zone shares one axis (ADR-008 D1). Seed the remaining zones with the store's own years, then "
+                "add later ones with append_years."
             )
         _check_layout_matches(grp, gname, layout)
         break  # all groups share one axis and one layout (invariant) — one check suffices
@@ -673,13 +732,7 @@ def seed_zone_groups(
     # contiguous, each cell is a full 365/366 days, and the `time` point (Jan 1) lies
     # inside its own cell (CF §7.1 containment). Written once here and never touched
     # by fills — the calendar-year guarantee makes these each slot's true extent.
-    default_bnds = np.stack(
-        [
-            np.array([np.datetime64(f"{y}-01-01", "ns") for y in years], dtype="datetime64[ns]"),
-            np.array([np.datetime64(f"{y + 1}-01-01", "ns") for y in years], dtype="datetime64[ns]"),
-        ],
-        axis=1,
-    ).astype("int64")
+    default_bnds = _year_bounds(years)
     created = 0
     for spec in specs:
         zone = root.require_group(spec.group_name)

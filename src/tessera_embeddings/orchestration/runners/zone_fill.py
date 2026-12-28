@@ -1252,7 +1252,8 @@ def plan_zone_inference(
     # but hitting that check after hours of GPU inference would be brutal.
     if time_index_of(level0(node), year_timestamp(year)) is None:
         raise ValueError(
-            f"Year {year} is not on {zone}'s pre-allocated time axis — the axis is fixed at seeding (ADR-008 D1)."
+            f"Year {year} is not on {zone}'s pre-allocated time axis — "
+            "add a year later than the store's last with seed-global-store (ADR-008 D1)."
         )
     # STRICT calendar-year gate: the window must be EXACTLY Jan-Dec of `year` (see the
     # callee for why the whole month set is compared). The global store's time points are

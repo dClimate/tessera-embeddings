@@ -75,7 +75,11 @@ create/append/region-write paths; storage timeouts+retries; `rollback_commits`.
 Seed every zone group with all nine annual timesteps and fully-written
 coordinate arrays at creation. Fill 2025 first, then backfill older years as
 **region-inserts** at existing time indices. Future years (2026+) are ordinary
-end-appends.
+end-appends: `seed-global-store`, given the store's own years plus the later ones, adds them to
+every zone in one commit (`global_store.append_years`). Added years must be consecutive, because
+a skipped one could only be inserted, never appended; an empty year costs nothing, so include it
+and leave it unfilled. Nothing else may be writing to the store at the time: the append resizes
+arrays, and a fill already writing to them then fails to commit, for the reason given below.
 
 Why: unwritten chunks cost zero storage and zero manifest refs (verified in
 `tests/unit/storage/test_empty_store.py`: `nchunks_initialized == 0`), so
