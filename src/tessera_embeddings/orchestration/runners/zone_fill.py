@@ -1257,7 +1257,7 @@ def plan_zone_inference(
         )
     # STRICT calendar-year gate: the window must be EXACTLY Jan-Dec of `year` (see the
     # callee for why the whole month set is compared). The global store's time points are
-    # window STARTS — each slot's coordinate is Jan 1 of its year, fixed at seeding — so a
+    # window STARTS — each slot's coordinate is Jan 1 of its year — so a
     # window that merely overlaps `year`, a rolling Feb-Jan say, would sit at a coordinate
     # outside its own real interval (violating CF §7.1 bounds containment) and be permanently
     # mislabeled under the write-once zone-year tag; and one slot per year cannot hold two
