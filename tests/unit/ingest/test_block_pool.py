@@ -84,6 +84,10 @@ def _nap(seconds: float) -> float:
     return seconds
 
 
+def _pid_of(_: int) -> int:
+    return os.getpid()
+
+
 def _hold(value: int) -> None:
     _held[:] = [value]
 
@@ -288,3 +292,17 @@ def test_a_pool_that_finishes_nothing_is_killed_for_every_caller(monkeypatch) ->
 def test_a_process_count_is_required_to_be_positive() -> None:
     with pytest.raises(ValueError, match="processes"), BlockPool(0):
         pass
+
+
+def test_grown_workers_are_replaced_between_runs_and_never_under_one() -> None:
+    with BlockPool(1, restart_above_gib=0) as pool:
+        first = pool.run(_pid_of, range(3))
+        workers = {next(first)}
+        workers.update(pool.run(_pid_of, range(3)))  # `first` is still open
+        workers.update(first)
+        assert len(workers) == 1, "a pool in use was restarted"
+        assert workers.isdisjoint(pool.run(_pid_of, [0]))
+        pool.restart_above_gib = 1024
+        with pytest.raises(PoolLostError):
+            list(pool.run(_die, range(8)))
+        assert list(pool.run(_square, [3])) == [9], "a restart was counted as a lost pool"
