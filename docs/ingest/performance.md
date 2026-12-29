@@ -1,6 +1,6 @@
 # Ingest performance: what bounds a run, and the levers against it
 
-An ingest leg is one container running worker processes. Each process takes one block of one date, a
+An ingest leg is one flow running worker processes in its own container. Each process takes one block of one date, a
 4096 px square, from source read to stored object, and no block waits for another. So a leg is as fast as
 its processes are busy, and three things leave them idle:
 

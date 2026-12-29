@@ -58,6 +58,7 @@ def test_a_child_ends_when_its_parent_is_killed():
     ours, theirs = ctx.Pipe()
     parent = ctx.Process(target=_parent, args=(theirs,))
     parent.start()
+    assert ours.poll(30), "the parent never started its child"
     child = psutil.Process(ours.recv())
     parent.kill()
     child.wait(timeout=30)

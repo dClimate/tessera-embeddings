@@ -841,12 +841,11 @@ async def ingest_zone_year(
         the work actually lost, and campaign throughput is bounded by legs landing — a long
         backoff idles a GPU fleet waiting on a mosaic.
 
-        **Long for one class, and the reason is where the fleet is.** A short delay cannot
+        **Long for one class.** A short delay cannot
         distinguish a provider that has stopped serving reads from one that has stopped for
         good, so a short backoff walks re-dispatches straight back into a refusing source and
-        spends a cell's whole attempt budget in two minutes. A failed leg has already released
-        its machine, so waiting HERE costs latency and nothing else, where the same
-        patience inside the leg holds its worker processes idle.
+        spends a cell's whole attempt budget in two minutes. This flow's machine stays up through
+        the wait, which is accepted: the other legs use it, and if none is left it is minutes of one box.
 
         Named separately from the ladder because it is the rung the ladder falls back TO, and
         a base chosen in two places is a base that can be chosen two ways.

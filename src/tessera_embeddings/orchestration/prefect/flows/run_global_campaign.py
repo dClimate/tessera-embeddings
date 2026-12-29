@@ -706,7 +706,7 @@ async def run_global_campaign(
             by ``branch``; an explicit value is used verbatim.
         mask_name: Coverage-store basename, forwarded to ingest.
         max_parallel_ingest: How many UTM zones may ingest simultaneously across the WHOLE
-            campaign, each running its legs as containers of their own. The only limit on ingestion:
+            campaign, each as one container that holds all its legs. The only limit on ingestion:
             clusters submit every zone they own at once and each holds one slot for the
             duration of its ingest, so a cluster starts as many as fit under this cap and
             queues the rest. It is enforced by ``ingest_limit_name``, because the clusters
