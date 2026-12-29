@@ -18,8 +18,8 @@ import zarr
 TIME_ENCODING = {"units": "nanoseconds since 1970-01-01", "calendar": "proleptic_gregorian"}
 
 
-#: The campaign's annual timesteps (2025 filled first, then backwards).
-CAMPAIGN_YEARS: tuple[int, ...] = tuple(range(2017, 2026))
+#: The default years to seed a global store with, and to fill in a campaign.
+CAMPAIGN_YEARS: tuple[int, ...] = tuple(range(2017, 2027))
 
 
 def read_time_values(node: zarr.Group) -> np.ndarray:

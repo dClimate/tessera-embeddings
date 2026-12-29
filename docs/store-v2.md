@@ -83,9 +83,11 @@ print(vector.shape, np.linalg.norm(vector))  # (128,) and about 11.31
 
 - Do not use a UTM library's zone lookup: it applies exceptions for western Norway and Svalbard,
   and this store does not.
-- Select `time` exactly, as above. With `method="nearest"` on `time`, a request for 2026 silently
-  returns 2025. The time axis has nine entries, `2017-01-01` to `2025-01-01`, one per year; 2017
-  and 2018 are empty in v2.
+- Select `time` exactly, as above. With `method="nearest"` on `time`, a request for a year the store
+  lacks silently returns another one. The time axis has one entry per year, dated 1 January, from
+  2017; 2017 and 2018 are empty in v2.
+- Do not take the last entry on `time` to be the latest embeddings. A new year is added to the axis
+  before it is filled, so read `years_complete`, below, to see which years hold data.
 - `y` decreases along its axis. Select a range of it from high to low, `y=slice(north, south)`; a
   low-to-high slice returns nothing.
 - Pass no configuration to `Repository.open`: the store carries settings tuned for readers.

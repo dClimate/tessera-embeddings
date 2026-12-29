@@ -1045,8 +1045,8 @@ async def run_global_campaign(
     status = campaign_status(repo, years=campaign_years)
     existing_tags = set(repo.list_tags())
 
-    # Reject off-axis years up front: the time axis is fixed at seeding (ADR-008 D1), so
-    # e.g. `years=(2026,)` against a 2017-2025 store would otherwise ingest and provision Ray
+    # Reject off-axis years up front: a year the store has not been given yet
+    # (`years=(2026,)` against a 2017-2025 store) would otherwise ingest and provision Ray
     # for every zone only for the fill to reject each one. Validated against a seeded zone.
     seeded_zones = sorted(status.zones)
     if seeded_zones:
@@ -1060,7 +1060,8 @@ async def run_global_campaign(
         if off_axis:
             raise ValueError(
                 f"Year(s) {off_axis} are not on the store's pre-allocated axis "
-                f"(fixed at seeding, ADR-008 D1) — reseed the store or drop them from `years`."
+                f"(ADR-008 D1) — add a year later than the store's last with "
+                "seed-global-store, or drop them from `years`."
             )
 
     # Canonical fill-zone names ("utm33s", "07S"), so a bad id fails loudly here; a whole column

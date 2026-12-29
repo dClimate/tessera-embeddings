@@ -201,7 +201,7 @@ def mark_zone_year_empty(
     if time_index_of(level0(node), year_timestamp(year)) is None:
         raise ValueError(
             f"Year {year} is not on {zone}'s pre-allocated time axis — refusing to mark an "
-            "off-axis year complete (ADR-008 D1: the axis is fixed at seeding)."
+            "off-axis year complete. Add a year later than the store's last with seed-global-store (ADR-008 D1)."
         )
     # Delegated so there is exactly ONE writer of years_complete/runs, with one retry-on-conflict
     # policy — what makes a no-land mark safe to run concurrently with another year of the zone.
@@ -290,7 +290,7 @@ def expire_and_gc(
 class CampaignStatus:
     """A resume-oriented view of the campaign's zone x year fill progress."""
 
-    years: tuple[int, ...]  # the campaign year axis (e.g. 2017..2025)
+    years: tuple[int, ...]  # the campaign year axis (e.g. 2017..2026)
     zones: dict[str, tuple[int, ...]]  # seeded group name -> years landed (sorted)
     halves: dict[str, tuple[int, ...]] = field(default_factory=dict)  # column half -> years landed
 

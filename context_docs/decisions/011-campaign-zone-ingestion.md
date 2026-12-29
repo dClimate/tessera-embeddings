@@ -175,7 +175,7 @@ consistently (the ROI-engine mosaic write remains us-west-2-only, a pre-existing
 limitation moot while all campaign data lives there).
 
 **Time convention — calendar-year slots are a GUARANTEE (decided 2026-07-22).** Each
-zone group's time axis is fixed and uniform at seeding (D1): one `time` point per
+zone group's time axis is uniform across zones (D1): one `time` point per
 campaign year at Jan 1 — i.e. each point is the **start of the exact Jan–Dec window
 its slot holds** — plus a CF `time_bnds` variable (`(time, 2)`,
 `time.attrs["bounds"]="time_bnds"`) stating each slot's true interval
