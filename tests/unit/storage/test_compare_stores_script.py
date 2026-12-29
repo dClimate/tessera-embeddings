@@ -28,6 +28,9 @@ def _store(identity: str, granules: str) -> zarr.Group:
 def test_each_metadata_difference_is_named_and_a_match_is_empty() -> None:
     a = _store("old", '["g1"]')
     assert bench._metadata_differences(a, _store("old", '["g1"]')) == {}
-    found = bench._metadata_differences(a, _store("new", '["g2"]'))
+    long = "g" * 500
+    a = _store("old", long + "1")
+    found = bench._metadata_differences(a, _store("new", long + "2"))
     assert set(found) == {"attrs/_manifest/ingest_code", "granules/values"}
     assert found["attrs/_manifest/ingest_code"] == ['"old"', '"new"']
+    assert [side[-3] for side in found["granules/values"]] == ["1", "2"], "the preview shows where they differ"

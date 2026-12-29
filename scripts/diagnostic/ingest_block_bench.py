@@ -385,13 +385,15 @@ def _described(root: zarr.Group) -> dict[str, str]:
 
 
 def _metadata_differences(a: zarr.Group, b: zarr.Group) -> dict[str, list[str]]:
-    """What :func:`_described` finds different, with the start of each side's value."""
+    """What :func:`_described` finds different, with each side's value from just before the first difference."""
     left, right = _described(a), _described(b)
-    return {
-        k: [side.get(k, "absent")[:200] for side in (left, right)]
-        for k in sorted(left.keys() | right.keys())
-        if left.get(k) != right.get(k)
-    }
+    out: dict[str, list[str]] = {}
+    for key in sorted(left.keys() | right.keys()):
+        sides = [side.get(key, "absent") for side in (left, right)]
+        if sides[0] != sides[1]:
+            start = max(0, len(os.path.commonprefix(sides)) - 60)
+            out[key] = [side[start : start + 200] for side in sides]
+    return out
 
 
 def _same_contents(a: zarr.Group, b: zarr.Group) -> tuple[int, list[str]]:
