@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import threading
@@ -11,8 +12,16 @@ import pytest
 
 from tessera_embeddings.ingest.block_pool import WORKER_ENV, BlockPool, PoolLostError
 from tessera_embeddings.ingest.duplicates import is_provider_refusal, is_unreadable_source
-from tessera_embeddings.ingest.loader_failures import collect_aborted_hrefs, collect_logged_refusals
+from tessera_embeddings.ingest.loader_failures import clear_local_refusals, collect_aborted_hrefs, refusal_wait_out
+from tessera_embeddings.ingest.roi_processing import read_failure_context
 
+#: The verbatim refusal of a radar read in production.
+ASF_DENIED = (
+    "AccessDenied: User: arn:aws:sts::510296831643:assumed-role/"
+    "asf-cumulus-prod-thin-egress-app-2-DownloadRoleInRegion/arbol_global_tessera@ is not "
+    "authorized to perform: s3:GetObject on resource: "
+    '"arn:aws:s3:::asf-cumulus-prod-opera-products/OPERA_L2_RTC-S1/OPERA_L2_RTC-S1_T124.tif"'
+)
 HREF = "https://bucket.s3.us-west-2.amazonaws.com/a/T33TWN/B02.tif"
 
 
@@ -38,32 +47,41 @@ def _hang(n: int) -> int:
 
 def _unreadable(n: int) -> int:
     """What a read of a corrupt object does: odc names the object in its log, rasterio wraps GDAL's cause."""
-    import logging
-
-    from rasterio._err import CPLE_AppDefinedError
-    from rasterio.errors import RasterioIOError
-
     if n != 2:
         return n
     logging.getLogger("odc.loader._rio").error("Aborting load due to failure while reading: %s:1", HREF)
+    _raise_read_failure("ZIPDecode:Decoding error at scanline 0")
+
+
+def _raise_read_failure(reason: str) -> None:
+    """Raise what a failing read raises: a rasterio wrapper over a GDAL cause."""
+    from rasterio._err import CPLE_AppDefinedError
+    from rasterio.errors import RasterioIOError
+
     try:
-        raise CPLE_AppDefinedError(3, 1, "ZIPDecode:Decoding error at scanline 0")
+        raise CPLE_AppDefinedError(3, 1, reason)
     except CPLE_AppDefinedError as exc:
         raise RasterioIOError("Read failed. See previous exception for details.") from exc
 
 
 def _refused(n: int) -> int:
     """As above, but GDAL logged that the service refused, and raised only the codec failure that followed."""
-    import logging
-
     logging.getLogger("rasterio._env").warning("CPLE_AppDefined in HTTP response code: 503 SlowDown")
     return _unreadable(2) if n == 2 else n
 
 
 @pytest.fixture(scope="module")
-def pool():
+def _running():
     with BlockPool(2) as running:
         yield running
+
+
+@pytest.fixture
+def pool(_running):
+    """The module's one pool, with no evidence left here from an earlier test's failure."""
+    clear_local_refusals()
+    collect_aborted_hrefs()
+    return _running
 
 
 def test_every_payload_comes_back_once(pool) -> None:
@@ -88,23 +106,51 @@ def test_every_worker_starts_in_the_pool_settings_and_this_process_keeps_its_own
 
 
 def test_a_failed_read_arrives_with_its_cause_and_its_object(pool) -> None:
-    collect_aborted_hrefs(None)
     with pytest.raises(Exception, match="Read failed") as caught:
         list(pool.run(_unreadable, range(4)))
     assert type(caught.value.__cause__).__name__ == "CPLE_AppDefinedError"
     assert is_unreadable_source(caught.value)
-    assert collect_aborted_hrefs(None) == [f"{HREF}:1"]
+    assert collect_aborted_hrefs() == [f"{HREF}:1"]
 
 
-def test_a_refusal_gdal_only_logged_arrives_with_the_failure(pool) -> None:
-    from tessera_embeddings.ingest.loader_failures import carry_logged_refusal
+@pytest.mark.parametrize(
+    ("reason", "gives_up_the_date", "waits"),
+    [
+        ("ZIPDecode:Decoding error at scanline 0, unknown compression method", True, False),
+        (ASF_DENIED, False, True),
+    ],
+    ids=["corrupt", "refused"],
+)
+def test_the_verdict_on_a_failed_read_is_the_one_its_cause_deserves(pool, reason, gives_up_the_date, waits) -> None:
+    """Corrupt bytes may give a date up and a refusal never may, whichever process the read failed in."""
+    with (
+        pytest.raises(Exception, match="Read failed") as caught,
+        read_failure_context(logging.getLogger(__name__), roi="zone_55N", date="2021-03-14"),
+    ):
+        list(pool.run(_raise_read_failure, [reason]))
+    assert is_unreadable_source(caught.value) is gives_up_the_date
+    assert is_provider_refusal(caught.value) is waits
 
-    since = time.monotonic()
-    with pytest.raises(Exception, match="Read failed") as caught:
+
+def test_a_refusal_gdal_only_logged_is_part_of_the_verdict(pool) -> None:
+    """The exception alone says the bytes are bad. The line GDAL logged in the worker says why they are."""
+    with (
+        pytest.raises(Exception, match="Read failed") as caught,
+        read_failure_context(logging.getLogger(__name__), roi="zone_55N", date="2021-03-14"),
+    ):
         list(pool.run(_refused, [2]))
-    assert collect_logged_refusals(None, since)
-    carry_logged_refusal(caught.value, None, since)
-    assert is_provider_refusal(caught.value)
+    assert is_provider_refusal(caught.value) and not is_unreadable_source(caught.value)
+
+
+def test_a_write_keeps_waiting_once_any_attempt_was_refused(pool) -> None:
+    """An outage says so while it refuses, not on every attempt, so the patience covers the whole write."""
+    waits = refusal_wait_out()
+    verdicts = []
+    for attempt in (_refused, _unreadable):
+        with pytest.raises(Exception, match="Read failed") as caught:
+            list(pool.run(attempt, [2]))
+        verdicts.append(waits(caught.value))
+    assert verdicts == [True, True]
 
 
 def test_a_dead_worker_loses_the_pool_once_and_the_retry_has_a_new_one() -> None:

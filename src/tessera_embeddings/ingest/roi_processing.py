@@ -82,8 +82,9 @@ def read_failure_context(
     ``client`` completes an INCOMPLETE reason: GDAL states some refusals only in its own log and
     raises the codec failure that follows, so the chain can say the bytes are bad while the words
     saying the service refused sit in a log line. Both sensors read through here, so evidence is
-    collected once, on either path. Without a client the chain alone decides, which is what a
-    serial run gets. Emitted only on failure, so the success path pays nothing.
+    collected once, on either path. Without a client, the evidence is what this process holds, which
+    includes what a block pool's failed blocks brought back. Emitted only on failure, so the success
+    path pays nothing.
 
     Args:
         log: Logger the failure is named on.
@@ -91,7 +92,7 @@ def read_failure_context(
         date: The date being read.
         items: The catalogue items this read opened, named in the log line. Optical passes
             them; radar keeps no per-date item list.
-        client: Cluster to collect GDAL's logged refusals from, if there is one.
+        client: Dask cluster to collect GDAL's logged refusals from. ``None`` on the block pool.
     """
     entered = time.monotonic()
     try:
