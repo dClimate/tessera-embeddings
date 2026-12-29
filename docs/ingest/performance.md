@@ -51,7 +51,7 @@ its own share of them.
 - **About 1.5 processes per vCPU.** On a 192-vCPU Graviton5 box, 288 processes and 384 took the same time,
   and 240 were about 10% slower.
 - **About 1 GB of memory per process.** Workers keep freed image buffers for the next block, which saved 18%
-  of the time per date, so each holds its peak, and that peak creeps up over many dates. Past 0.75 GiB a worker on average, the
+  of the time per date, so each holds its peak, and that peak creeps up over many dates. Past 0.78 GiB a worker on average, the
   pool replaces them between two batches, which takes seconds and counts as no failure.
 
 `ingest_zone_year` sizes its legs from the zone's land (`config.ingest.leg_processes`): 2.4 processes for

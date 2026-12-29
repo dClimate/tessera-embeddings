@@ -89,10 +89,10 @@ WORKER_ENV = {
 #: far past the slowest block, whose every read may be retried, because erring long costs little.
 STALL_TIMEOUT_S = 1800.0
 
-#: GiB held per worker, on average, past which the pool restarts them. With a zone-year's 374 workers all at
-#: it, the three legs hold about 300 GiB: under 90% of their 340 GiB container, which leaves room for the few
-#: workers that briefly need several times the average.
-RESTART_ABOVE_GIB = 0.75
+#: GiB held per worker, on average, past which the pool restarts them. With a zone-year's 288 optical
+#: workers at it, and its radar workers where they level off, the three legs hold about 300 GiB: under 90%
+#: of their 340 GiB container, which leaves room for the few workers that briefly need several times that.
+RESTART_ABOVE_GIB = 0.78
 
 #: How long the slowest worker may take to start and import the package.
 _START_TIMEOUT_S = 300.0
