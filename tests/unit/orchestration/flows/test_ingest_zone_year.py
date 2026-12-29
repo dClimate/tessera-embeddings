@@ -304,12 +304,12 @@ class TestChunkScaledProcesses:
     @pytest.mark.parametrize(
         ("tiles_a_side", "settings", "expected"),
         [
-            (2, {}, (9, 30)),  # 03S in miniature: one live chunk, so the floor and not the ceiling
-            (20, {}, (45, 150)),  # 100 live chunks, at one and a half each
-            (40, {}, (54, 180)),  # 400 live chunks: capped
-            (40, {"max_processes": 100}, (30, 100)),
-            (2, {"max_processes": 8}, (2, 8)),  # the cap holds against the floor too
-            (40, {"s1_process_fraction": 1.0}, (180, 180)),  # parity, never more
+            (2, {}, (4, 30)),  # 03S in miniature: one live chunk, so the floor and not the ceiling
+            (20, {}, (36, 240)),  # 100 live chunks, at 2.4 each
+            (40, {}, (43, 288)),  # 400 live chunks: capped
+            (40, {"max_processes": 100}, (15, 100)),
+            (2, {"max_processes": 8}, (1, 8)),  # the cap holds against the floor too
+            (40, {"s1_process_fraction": 1.0}, (288, 288)),  # parity, never more
             (2, {"max_processes": 2, "s1_process_fraction": 0.01}, (1, 2)),  # and never none
             (40, {"use_local": True}, (4, 4)),  # a laptop, whatever the cell
         ],

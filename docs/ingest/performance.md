@@ -53,10 +53,10 @@ its own share of them.
 - **About 1 GB of memory per process.** Workers keep freed image buffers for the next block, which saved 18%
   of the time per date, so each holds its peak. The count is what bounds the leg's memory.
 
-`ingest_zone_year` sizes its legs from the zone's land (`config.ingest.leg_processes`): 1.5 processes for
-each ingest chunk that holds any, from 30 up to `IngestSettings.max_processes` (180), and
-`s1_process_fraction` (0.3) of that for each radar orbit. Those defaults have not been measured on a shared
-box.
+`ingest_zone_year` sizes its legs from the zone's land (`config.ingest.leg_processes`): 2.4 processes for
+each ingest chunk that holds any, from 30 up to `IngestSettings.max_processes` (288), and
+`s1_process_fraction` (0.15) of that for each radar orbit. At full width an S2 leg fills a 192-vCPU box, and
+six radar orbits share one. Several legs on one box have not been measured.
 
 ### Chunk alignment
 
@@ -231,7 +231,7 @@ date on its own; this is S2's.
 
 A batch fills with consecutive dates until it reaches either limit:
 
-- **4 blocks per process** (`BATCH_BLOCKS_PER_PROCESS`): 720 on 180 processes. A dense date fills it alone.
+- **4 blocks per process** (`BATCH_BLOCKS_PER_PROCESS`): 1,152 on 288 processes. A dense date fills it alone.
 - **16 dates** (`AUTO_BATCH_DATES`), which only sparse dates reach.
 
 Both are provisional: Phase 0 ran with them, and neither has been swept. What a larger batch costs is that
