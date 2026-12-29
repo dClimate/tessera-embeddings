@@ -164,7 +164,7 @@ def test_full_pipeline_hands_the_embeddings_stage_its_models_image(monkeypatch, 
 
 @pytest.mark.parametrize(
     ("given", "s2", "s1", "actors"),
-    [({}, 30, 9, 10), ({"ingest_processes": 100, "num_actors": 3}, 100, 30, 3)],
+    [({}, 30, 4, 10), ({"ingest_processes": 100, "num_actors": 3}, 100, 15, 3)],
     ids=["sized-from-ten-chunks", "given"],
 )
 def test_full_pipeline_sizes_every_stage(monkeypatch, given, s2, s1, actors) -> None:
