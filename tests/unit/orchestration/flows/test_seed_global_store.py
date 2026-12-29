@@ -1,6 +1,7 @@
 """seed_global_store flow: which model and minimum-depth rule a seed stamps.
 
-Exercised via ``.fn`` with the repo ops mocked, so no Icechunk store is created.
+Exercised via ``.fn`` with the repo ops mocked, so no Icechunk store is created, except where
+adding years is tested: what matters there is whether the store changed.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ import logging
 
 import icechunk
 import pytest
+import zarr
 import zarr.errors
 
 import tessera_embeddings.orchestration.prefect.flows.seed_global_store as mod
@@ -151,6 +153,7 @@ def _seeded(monkeypatch, root_attrs: dict, *, cells_landed: int, seeded_zones: i
     monkeypatch.setattr(mod, "level0", lambda grp: grp)
     monkeypatch.setattr(mod, "read_time_values", lambda grp: list(mod.CAMPAIGN_YEARS))
     monkeypatch.setattr(mod, "year_of", lambda t: t)
+    monkeypatch.setattr(mod, "append_years", lambda *a, **k: ())
     monkeypatch.setattr(mod, "check_root_identity", lambda *a, **k: None)
 
 
@@ -310,3 +313,63 @@ def test_the_seed_records_the_land_mask_it_is_given(monkeypatch, land_mask):
     monkeypatch.setattr(mod, "record_land_mask", lambda repo, mask: recorded.append(mask))
     mod.seed_global_store.fn(paths=_PATHS, model_version="v2-large", land_mask=land_mask)
     assert recorded == [{"registry": land_mask, "sha256": "ab" * 32, "cells": 2} if land_mask else None]
+
+
+@pytest.fixture
+def two_zone_store(tmp_path, monkeypatch):
+    """Run the flow on a real local store whose layout has two zones; ``(seed, repo)``."""
+    layout = {name: mod.zones("utm_zones")[name] for name in ("utm01", "utm02")}
+    monkeypatch.setattr(mod, "get_run_logger", lambda: logging.getLogger("test-seed"))
+    monkeypatch.setattr(mod, "zones", lambda _layout: layout)
+    store = str(tmp_path / "toy.icechunk")
+    paths = BucketPaths(inputs="s3://in", outputs="s3://out", global_store_uri=store)
+
+    def seed(years, **asked):
+        asked = {"model_version": "v2-large", "optical_min_obs": 1, **asked}
+        return mod.seed_global_store.fn(paths=paths, years=years, **asked)
+
+    seed((2024, 2025))
+    return seed, mod.open_global_repo(store)
+
+
+def test_data_from_an_unnamed_model_gains_no_year(two_zone_store):
+    """The seed refuses to name a model for data already there, and must do so before adding a year."""
+    seed, repo = two_zone_store
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    del root.attrs["geoemb:model"]
+    root["utm01"].attrs["years_complete"] = [2025]
+    before = session.commit("data from a store older than the model stamp")
+    with pytest.raises(ValueError, match="Refusing to stamp"):
+        seed((2024, 2025, 2026))
+    assert repo.lookup_branch("main") == before
+
+
+def test_a_seed_with_later_years_adds_them(two_zone_store):
+    seed, repo = two_zone_store
+    assert seed((2024, 2025, 2026))["years_added"] == [2026]
+    tip = repo.lookup_branch("main")
+    assert seed((2024, 2025, 2026))["years_added"] == []
+    assert repo.lookup_branch("main") == tip
+
+
+@pytest.mark.parametrize(
+    ("broken", "asked", "match"),
+    [
+        (None, {"model_version": "v1.1"}, "Refusing to seed"),
+        (None, {"optical_min_obs": 15}, "write-once"),
+        ("utm01/0/month", {}, "missing.*month"),
+        ("utm02", {}, "finish seeding"),
+    ],
+    ids=["wrong-model", "wrong-depth-rule", "missing-coordinate", "partly-seeded"],
+)
+def test_a_refused_store_gains_no_year(two_zone_store, broken, asked, match):
+    seed, repo = two_zone_store
+    if broken:
+        session = repo.writable_session("main")
+        del zarr.open_group(session.store, mode="r+")[broken]
+        session.commit(f"drop {broken}")
+    before = repo.lookup_branch("main")
+    with pytest.raises(ValueError, match=match):
+        seed((2024, 2025, 2026), **asked)
+    assert repo.lookup_branch("main") == before

@@ -127,12 +127,13 @@ def hard_exit_after_flush(
 ) -> None:
     """Announce, flush every log handler, and end this process without unwinding anything.
 
-    THE ONE PLACE THE PACKAGE HARD-EXITS, and a structural test keeps it that way. Three callers:
+    THE ONE PLACE THE PACKAGE HARD-EXITS, and a structural test keeps it that way. Four callers:
     :meth:`ArmedFault.die_between_commits` (the supervised drill),
     ``fill_zones_sequential._end_process_after_wedged_drain`` (a trailing-assembly thread that
-    cannot be joined) and ``ingest.block_pool._exit_with_parent`` (a pool worker whose starting
-    process was killed). ``os._exit`` rather than ``sys.exit`` because the second caller's whole
-    reason for being here is a non-daemon thread a normal shutdown would wait on forever.
+    cannot be joined), and the two watchers in worker processes that exit when the process that started
+    them is killed: ``ingest.block_pool._exit_with_parent`` and ``shard_writer._exit_with_coordinator``.
+    ``os._exit`` rather than ``sys.exit`` because the second caller's whole reason for being here is a
+    non-daemon thread a normal shutdown would wait on forever.
 
     **The exit is the contract; the announcement is best-effort.** The ``finally`` delivers that
     against an announcement that RAISES — a handler dying mid-flush on a Prefect API 503, seen

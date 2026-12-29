@@ -24,6 +24,7 @@ Produces artifacts the campaign depends on.
 | script | what it does |
 |---|---|
 | `build_landmask_coverage.py` | Builds, verifies and validates the campaign land-mask coverage store from the partner TIFF delivery ([ADR 010](../context_docs/decisions/010-landmask-registry-coverage.md)). The mask is the campaign's work list. |
+| `build_stac_collection.py` | Writes the STAC Collection that describes a global store, to sit beside it, from the store's root `geoemb:` attributes and its zones' `years_complete`, validated against STAC and its extensions. Reads the store anonymously and writes a local file; uploading it is a separate step. Rerun when a year first completes or the store's sources change. See [conforming-to-the-zarr-conventions.md §7](../context_docs/storage/conforming-to-the-zarr-conventions.md#7-the-stac-collection-beside-each-global-store). |
 | `record_stac_cassettes.py` | Re-records the VCR cassette the S2 parity test replays. Hits the STAC endpoint only, never COG bodies. |
 
 ## `maintenance/` — supported tooling that MUTATES something already in service

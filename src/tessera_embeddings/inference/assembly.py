@@ -104,7 +104,7 @@ from tessera_embeddings.storage.conventions import (
     stamp_array_conventions,
 )
 from tessera_embeddings.storage.empty_store import _write_coord_arrays
-from tessera_embeddings.storage.global_store import create_layout_arrays, open_global_repo
+from tessera_embeddings.storage.global_store import create_layout_arrays, extend_time_axis, open_global_repo
 from tessera_embeddings.storage.icechunk_logging import traced_commit
 from tessera_embeddings.storage.manifest import EmbeddingManifest, extract_manifest
 from tessera_embeddings.storage.object_store import delete_prefix
@@ -559,24 +559,6 @@ def _fill_band_worker(payload: dict[str, Any]) -> Any:  # noqa: ANN401 — retur
         "bytes": nbytes,
         **timer.stats(),
     }
-
-
-def _extend_time_axis(node: zarr.Group, time_date: np.datetime64) -> int:
-    """Grow every time-dimmed array by one step and write the new timestamp.
-
-    An append IS a resize plus a write at the new index; doing it explicitly keeps raw zarr the
-    only write path. Returns the new timestep's index.
-    """
-    nt = cast(zarr.Array, node["time"]).shape[0]
-    for name, arr in node.arrays():
-        # Zarr v2 metadata has no dimension_names; every engine-written store is v3.
-        dims = getattr(arr.metadata, "dimension_names", None)
-        if name != "time" and dims and dims[0] == "time":
-            arr.resize((nt + 1, *arr.shape[1:]))
-    time_arr = cast(zarr.Array, node["time"])
-    time_arr.resize((nt + 1,))
-    time_arr[nt] = time_date.astype("datetime64[ns]").astype("int64")
-    return nt
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2103,7 +2085,7 @@ class ZarrWriter:
                     f"; untouched vars reset to fill: {untouched}" if untouched else "",
                 )
             else:
-                time_index = _extend_time_axis(arrays, run.time_date)
+                time_index = extend_time_axis(arrays, run.time_date)
                 traced_commit(
                     session,
                     f"Run {run.run_id}: extend time axis to {run.time_date}"
@@ -2703,7 +2685,7 @@ class ZarrWriter:
             raise ValueError(
                 f"Year {year} is not on {zone}'s pre-allocated time axis "
                 f"({np.datetime_as_string(read_time_values(node), unit='D').tolist()}) — "
-                "the axis is fixed at seeding (ADR-008 D1)."
+                "add a year later than the store's last with seed-global-store (ADR-008 D1)."
             )
         # `scales` is (time, Y, X) in every layout, so it gives the pitch and extent whatever the band order.
         shard_px = shard_pitch(cast(zarr.Array, node["scales"]))

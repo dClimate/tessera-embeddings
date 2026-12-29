@@ -1236,8 +1236,8 @@ def fill_zones_sequential_flow(
             continue
         if not zone_year_on_axis(store_path, zone, year, get_credentials=iam_icechunk_credentials, s3_region=s3_region):
             raise ValueError(
-                f"Year {year} is not on zone {zone}'s pre-allocated axis (fixed at seeding, ADR-008 D1) — "
-                "reseed the store or drop the year."
+                f"Year {year} is not on zone {zone}'s pre-allocated axis (ADR-008 D1) — "
+                "add a year later than the store's last with seed-global-store, or drop the year."
             )
         n_tiles = zone_live_tile_count(
             land_mask_path,

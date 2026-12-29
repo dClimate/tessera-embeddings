@@ -10,8 +10,9 @@ import pytest
 import zarr
 
 from tessera_embeddings.config.inference import EMBEDDING_DIM, MODEL_FAMILIES, checkpoint_filename
+from tessera_embeddings.config.store_geometry import level0
 from tessera_embeddings.config.store_layout import GLOBAL
-from tessera_embeddings.storage import global_store, published_store, zarr_store
+from tessera_embeddings.storage import global_store, published_store, time_axis, zarr_store, zone_grid
 from tessera_embeddings.storage.zone_grid import ZoneSpec
 
 # Tiny stand-in zones (2048x4096 px = a couple shards) so coord arrays stay small.
@@ -265,7 +266,7 @@ def test_the_root_identity_is_write_once(seeded_store, seeded_with, reseeded_wit
 
 
 def test_reseed_with_different_axis_rejected(seeded_store):
-    """The time axis is fixed + uniform across groups (ADR-008 D1): a direct
+    """The time axis is uniform across groups (ADR-008 D1): a direct
     incremental seed with a different `years` than already-seeded groups is
     rejected at the helper (not only in the seed_global_store flow).
     """
@@ -274,6 +275,89 @@ def test_reseed_with_different_axis_rejected(seeded_store):
     global_store.seed_zone_groups(repo, [_ZB], years=(2024, 2025))  # same axis: fine
     with pytest.raises(ValueError, match="existing axis"):
         global_store.seed_zone_groups(repo, [_ZB], years=(2025,))
+
+
+def _tip_and_level(store: str, group: str):
+    """``main``'s snapshot id, and the group that holds ``group``'s arrays."""
+    repo = global_store.open_global_repo(store)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    return repo.lookup_branch("main"), level0(root[group])
+
+
+@pytest.mark.parametrize("model", ["v1.1", "v2-large"])
+def test_appended_years_are_empty_and_leave_the_held_ones_alone(seeded_store, model):
+    zones = [_ZA, _ZB] if model == "v1.1" else [zone_grid.zone("utm01"), zone_grid.zone("utm02")]
+    names = [z.group_name for z in zones]
+    store = seeded_store(zones, years=(2024, 2025), model_version=model)
+    repo = global_store.open_global_repo(store)
+    session = repo.writable_session("main")
+    level0(zarr.open_group(session.store, mode="r+")[names[0]])["scales"][1, :512, :512] = 1.5
+    session.commit("2025 data")
+
+    assert global_store.append_years(repo, (2024, 2025, 2026, 2027)) == (2026, 2027)
+
+    tip, filled = _tip_and_level(store, names[0])
+    assert (np.asarray(filled["scales"][1, :512, :512]) == 1.5).all()
+    assert np.isnan(np.asarray(filled["scales"][2:, :512, :512])).all()
+    for name in names:
+        node = _tip_and_level(store, name)[1]
+        assert {a.shape[0] for _, a in node.arrays() if a.metadata.dimension_names[0] == "time"} == {4}
+        assert [time_axis.year_of(t) for t in time_axis.read_time_values(node)] == [2024, 2025, 2026, 2027]
+        bounds = np.asarray(node["time_bnds"]).astype("datetime64[ns]").astype("datetime64[D]").astype(str)
+        assert bounds.tolist() == [[f"{y}-01-01", f"{y + 1}-01-01"] for y in (2024, 2025, 2026, 2027)]
+
+    assert global_store.append_years(repo, (2024, 2025, 2026, 2027)) == ()
+    assert repo.lookup_branch("main") == tip, "years already there make no commit"
+
+
+@pytest.mark.parametrize(
+    "years",
+    [
+        pytest.param((2024, 2025, 2027), id="skipped"),
+        pytest.param((2024, 2025, 2026, 2026), id="repeated"),
+        pytest.param((2024, 2025, 2027, 2026), id="unordered"),
+        pytest.param((2025, 2026), id="dropped"),
+        pytest.param((2023, 2024, 2025), id="earlier"),
+        pytest.param((), id="none"),
+    ],
+)
+def test_years_that_do_not_follow_the_store_s_are_refused(seeded_store, years):
+    repo = global_store.open_global_repo(seeded_store([_ZA], years=(2024, 2025)))
+    before = repo.lookup_branch("main")
+    with pytest.raises(ValueError, match="consecutive later years"):
+        global_store.append_years(repo, years)
+    assert repo.lookup_branch("main") == before
+
+
+def test_zones_on_different_years_are_refused(seeded_store):
+    """Extending them all by the same years would leave one with a gap or a repeated year."""
+    repo = global_store.open_global_repo(seeded_store([_ZA, _ZB], years=(2024, 2025)))
+    session = repo.writable_session("main")
+    global_store.extend_time_axis(zarr.open_group(session.store, mode="r+")["01N"], time_axis.year_timestamp(2026))
+    before = session.commit("one zone ahead of the other")
+    with pytest.raises(ValueError, match="share one time axis"):
+        global_store.append_years(repo, (2024, 2025, 2026))
+    assert repo.lookup_branch("main") == before
+
+
+def test_an_append_overtaken_by_another_commit_changes_nothing_and_can_be_rerun(seeded_store, monkeypatch):
+    store = seeded_store([_ZA], years=(2024, 2025))
+    repo = global_store.open_global_repo(store)
+    extend = global_store.extend_time_axis
+
+    def _overtaken(node, value):
+        other = repo.writable_session("main")
+        zarr.open_group(other.store, mode="r+").attrs["other"] = 1
+        other.commit("another writer")
+        return extend(node, value)
+
+    monkeypatch.setattr(global_store, "extend_time_axis", _overtaken)
+    with pytest.raises(icechunk.ConflictError):
+        global_store.append_years(repo, (2024, 2025, 2026))
+    assert _tip_and_level(store, "01N")[1]["time"].shape == (2,)
+
+    monkeypatch.setattr(global_store, "extend_time_axis", extend)
+    assert global_store.append_years(repo, (2024, 2025, 2026)) == (2026,)
 
 
 _EMB = GLOBAL.arrays["embeddings"]
@@ -309,7 +393,7 @@ def test_band_shards_that_do_not_tile_the_band_axis_are_refused(tmp_path, bands)
 
 
 def test_seeding_rejects_duplicate_or_unordered_years(tmp_path):
-    """The axis is fixed at seeding, so a malformed `years` is unrepairable.
+    """The axis only ever grows at its end, so a malformed `years` is unrepairable.
 
     Duplicates are the dangerous shape: `time_index_of` always resolves to the first
     of two identical coordinates, so the second slot is never written while

@@ -487,10 +487,10 @@ the holes update embedded.
 
 ## Appendix B. Reading the record
 
-The reading guide for users is [`docs/registry.md`](../../docs/registry.md), "Which imagery is
-behind an embedding": the helpers, the rule for which run holds a pixel, and the same lookups by
-hand in polars and in DuckDB. It is uploaded as the published registry's README, so this plan
-does not repeat it.
+The reading guide for users is [`docs/provenance.md`](../../docs/provenance.md): the helpers, the
+rule for which run holds a pixel, and the same lookups by hand in polars and in DuckDB. Every run
+that publishes provenance writes it as `provenance/README.md` where it is missing, so this plan does
+not repeat it.
 
 The helpers are methods of `ProvenanceRecord` in `storage/provenance_reader.py`, plus `locate`;
 they answer §2's questions and apply §5's rule. OlmoEarth's documented helpers for its own

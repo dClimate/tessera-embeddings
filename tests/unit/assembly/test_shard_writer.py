@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import signal
 import threading
 import time
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
 from typing import ClassVar
 
 import icechunk
@@ -67,6 +69,32 @@ def _slow_no_stats_worker(payload):
     # parent-side Event cannot be used, the worker being a spawned process.
     time.sleep(0.4)
     return payload["fork"], {}
+
+
+def _announce_pid_then_hang_worker(payload):
+    Path(payload["pid_dir"], str(os.getpid())).touch()
+    time.sleep(120)
+
+
+def _run_hanging_pool(root: str) -> None:
+    """The process a hard cancel kills: a coordinator whose workers are mid-write."""
+    _, repo = _seed(Path(root))
+    run_forked(repo.writable_session("main"), _announce_pid_then_hang_worker, [{"pid_dir": f"{root}/pids"}] * 2)
+
+
+def _wait_until(condition, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return condition()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class _OneInnerChunkSource:
@@ -425,6 +453,24 @@ class TestForkProgressReporting:
 
         assert running.terminated, "a worker still running must be terminated, not left to finish"
         assert not finished.terminated, "an already-finished worker needs no signal"
+
+    def test_workers_exit_when_their_coordinator_is_killed(self, tmp_path):
+        """A hard cancel SIGKILLs the coordinator, so no `finally` runs and nothing terminates the pool."""
+        pids_dir = tmp_path / "pids"
+        pids_dir.mkdir()
+        coordinator = multiprocessing.get_context("spawn").Process(target=_run_hanging_pool, args=(str(tmp_path),))
+        coordinator.start()
+        pids: list[int] = []
+        try:
+            assert _wait_until(lambda: len(list(pids_dir.iterdir())) == 2, 60), "the workers never started"
+            pids = [int(p.name) for p in pids_dir.iterdir()]
+            coordinator.kill()
+            coordinator.join()
+            assert _wait_until(lambda: not any(map(_alive, pids)), 15), "a worker outlived its coordinator"
+        finally:
+            coordinator.kill()
+            for pid in filter(_alive, pids):
+                os.kill(pid, signal.SIGKILL)
 
     def test_progress_lines_go_to_the_callers_logger(self, caplog):
         # The module logger reaches only the process's own log stream; the whole

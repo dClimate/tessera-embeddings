@@ -124,7 +124,7 @@ rather than re-exported from the top-level package:
   way to open TESSERA v1.1 — including `anonymous=True`, the unsigned read that needs no
   AWS account — so it cannot sit outside the surface this document promises to keep
   stable. Public with it: `create_global_repo`, `seed_zone_groups`,
-  `set_saved_manifest_preload` (end-of-campaign maintenance) and the identity checks
+  `append_years`, `set_saved_manifest_preload` (end-of-campaign maintenance) and the identity checks
   `stamp_root_identity` / `check_root_identity` / `check_destination_types`. From
   `published_store`, the reader-side audit helpers: `layout_departures`,
   `coordinate_departures`, `live_shards` / `live_shards_async`, `shard_pixel_window`,

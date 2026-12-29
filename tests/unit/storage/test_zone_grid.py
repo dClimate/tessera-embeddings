@@ -91,8 +91,8 @@ def test_coords_monotonic_and_sized():
 def test_calendar_year_times():
     t = calendar_year_times()
     assert t.dtype == np.dtype("datetime64[ns]")
-    assert len(t) == 9
-    assert str(t[0]).startswith("2017-01-01") and str(t[-1]).startswith("2025-01-01")
+    assert len(t) == 10
+    assert str(t[0]).startswith("2017-01-01") and str(t[-1]).startswith("2026-01-01")
 
 
 @pytest.mark.parametrize(

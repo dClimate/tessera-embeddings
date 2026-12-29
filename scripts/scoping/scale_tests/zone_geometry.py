@@ -12,11 +12,11 @@ import dataclasses
 
 import numpy as np
 
-from tessera_embeddings.storage.time_axis import CAMPAIGN_YEARS, calendar_year_times
+from tessera_embeddings.storage.time_axis import calendar_year_times
 
-#: The annual timesteps of the campaign (2025 filled first, then backwards) —
-#: the library's axis, so the harness's join keys can't drift from it.
-YEARS: tuple[int, ...] = CAMPAIGN_YEARS
+#: The annual timesteps the recorded results were measured on (2025 filled first, then
+#: backwards). Fixed here, so a longer library default does not change the benchmark.
+YEARS: tuple[int, ...] = tuple(range(2017, 2026))
 
 #: 10 m pixel spacing, in metres (matches the real 10 m embeddings grid).
 PIXEL_M: float = 10.0
