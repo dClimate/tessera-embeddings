@@ -5,9 +5,11 @@ flow produces them by **reusing the ROI ingest engine unchanged**. A zone-shaped
 (:func:`tessera_embeddings.ingest.land_mask.export_zone_roi`) pins the grid to the fixed
 :class:`~tessera_embeddings.storage.zone_grid.ZoneSpec` extent — so the mosaic passes the
 zone-fill's exact-grid validation, which ``generate_roi``'s bbox-fit grid could not — and
-the S1/S2 ROI ingest deployments write onto it. Only orchestration lives here
-(``arun_deployment``); each ingest deployment is one container that
-runs its own worker processes.
+the S1/S2 ROI ingest flows write onto it.
+
+**One zone-year is one container.** Each leg, optical or one radar orbit, runs in a child process of this
+flow with its own worker processes and its own Prefect run. So the legs always share a machine, there is
+one job to place or recover, and the CPU time a radar leg frees when it finishes goes to the optical one.
 
 **Idempotent, and RESUMABLE.** A per-store completion marker (root attr
 ``ingest_marker``, fingerprinting window + min_valid_coverage + s1_orbit +
@@ -60,10 +62,8 @@ from typing import Any, cast
 import icechunk
 import zarr
 import zarr.errors
-from prefect import flow, get_run_logger
-from prefect.deployments import arun_deployment
+from prefect import Flow, flow, get_run_logger
 from prefect.runtime import flow_run as flow_run_ctx
-from pydantic import BaseModel
 
 from tessera_embeddings.config.ingest import IngestSettings, leg_processes
 from tessera_embeddings.config.paths import BucketPaths
@@ -85,8 +85,10 @@ from tessera_embeddings.orchestration.prefect.flows._child_runs import (
     _check_completed,
     child_run_tag,
     make_child_cancel_hook,
+    run_in_own_process,
 )
-from tessera_embeddings.orchestration.runners.zone_fill import zone_has_live_tiles
+from tessera_embeddings.orchestration.prefect.flows.ingest_s1_roi_sar import ingest_s1_roi_sar
+from tessera_embeddings.orchestration.prefect.flows.ingest_s2_roi_reflectance import ingest_s2_roi_reflectance
 from tessera_embeddings.storage.manifest import IngestManifest, extract_manifest
 from tessera_embeddings.storage.update import load_update, roi_uri
 from tessera_embeddings.storage.zarr_store import (
@@ -98,13 +100,6 @@ from tessera_embeddings.storage.zarr_store import (
 )
 from tessera_embeddings.storage.zone_grid import canonicalize_zone
 from tessera_embeddings.utils import utcnow_iso
-
-
-class IngestDeployments(BaseModel):
-    """Deployment refs (``flow_name/deployment_name``) the campaign dispatches to."""
-
-    ingest_s1_roi_sar: str = "ingest_s1_roi_sar/ingest-s1-roi-sar"
-    ingest_s2_roi_reflectance: str = "ingest_s2_roi_reflectance/ingest-s2-roi-reflectance"
 
 
 def _leg_store(mosaic_base: str, orbit: str | None) -> str:
@@ -313,7 +308,6 @@ _LOCAL_PROCESSES = 4
 #: later attempt. That is settled by observing the repeat inside the attempt loop below.
 _NON_RETRYABLE_LEG_MARKERS = (
     "InsufficientCoverageError",  # the source has no such data; asking again gets the same answer
-    "ObjectNotFound",  # the child deployment is not registered — a registration bug, not a blip
     "ValidationError",  # malformed parameters
     "calendar-year",  # the year-window gate rejected the request itself
     "no live tiles",  # nothing to ingest in this zone
@@ -352,8 +346,8 @@ def _leg_failure_detail(run: object, label: str) -> str | None:
     Prefers the child's own state MESSAGE over the state name: "FAILED" cannot be classified,
     while the message carries the exception text :data:`_NON_RETRYABLE_LEG_MARKERS` matches.
 
-    **What crosses the deployment boundary is a STRING, and only a string.** A leg is a
-    separate deployment run read back over the API, so ``isinstance`` is unavailable at any
+    **What comes back is a STRING, and only a string.** A leg runs in another process and is
+    read back over the API, so ``isinstance`` is unavailable at any
     price — Prefect attaches the exception to the state for in-process use only, and what the
     API stores is ``f"{type(exc).__name__}: {exc}"`` behind a fixed prefix. No traceback and
     no ``__cause__`` chain: the OUTERMOST exception is the whole of it.
@@ -500,15 +494,13 @@ def _is_retryable_leg_failure(detail: str) -> bool:
     return not unreadable_source_in(detail)
 
 
-#: Tag prefix for the S1/S2 ROI ingest runs this flow dispatches.
+#: Tag prefix for the S1/S2 ROI ingest runs this flow starts.
 _CHILD_TAG_PREFIX = "ingest-zone-year"
 
 
-#: The campaign cancels the runs it started, which reaches THIS flow — but its S1/S2 children
-#: are separate deployment runs that nothing else cancels. Left alone they keep their
-#: containers billing and keep writing into a mosaic prefix a retry is about to touch. Registered
-#: on both terminal hooks: a crashed parent orphans children exactly as a cancelled one does.
-_cancel_children_on_cancellation = make_child_cancel_hook(_CHILD_TAG_PREFIX, "child ingest run")
+#: The legs' processes end with this flow's, but their Prefect runs would read as running for ever.
+#: Registered on both terminal hooks: a crashed parent leaves them behind exactly as a cancelled one does.
+_cancel_children_on_cancellation = make_child_cancel_hook(_CHILD_TAG_PREFIX, "child ingest run", own_process=True)
 
 
 @flow(
@@ -521,7 +513,6 @@ async def ingest_zone_year(
     zone: str,
     year: int,
     paths: BucketPaths,
-    deployments: IngestDeployments = IngestDeployments(),  # noqa: B008
     mask_name: str = "global",
     s1_orbit: str = "both",
     ingest_settings: IngestSettings = IngestSettings(),  # noqa: B008
@@ -538,7 +529,6 @@ async def ingest_zone_year(
         zone: Fill zone (e.g. ``"utm33s"`` or ``"33N"``); canonicalized on entry.
         year: Campaign calendar year (the default Dec-Y calendar-year window).
         paths: Deployment storage contract (mosaics, ROI zarrs, land mask).
-        deployments: S1/S2 ingest deployment refs.
         mask_name: Coverage-store basename (``paths.land_mask_store``).
         s1_orbit: ``"ascending"``, ``"descending"``, or ``"both"``.
         ingest_settings: Grouped ingest tuning knobs (worker bounds, S2 coverage threshold,
@@ -612,9 +602,10 @@ async def ingest_zone_year(
     land_mask_path = paths.land_mask_store(mask_name)
 
     # (1) All-ocean zone: no ROI, no ingest — the fill marks it empty.
-    if not zone_has_live_tiles(
-        land_mask_path, zone, get_credentials=iam_icechunk_credentials, s3_region=s3_region, tiles=tiles
-    ):
+    n_chunks = live_chunk_count(
+        zone, land_mask_path=land_mask_path, get_credentials=iam_icechunk_credentials, s3_region=s3_region, tiles=tiles
+    )
+    if not n_chunks:
         log.info("Zone %s has no live tiles (all-ocean) — skipping ingest", zone)
         return {"zone": zone, "year": year, "status": "skipped_ocean"}
 
@@ -753,9 +744,6 @@ async def ingest_zone_year(
     # (4) Size the legs from the cell's LIVE work. Writes are restricted to live windows, so
     # the live chunk count IS the work measure — the 03S incident showed extent-sized legs
     # are wrong by orders of magnitude.
-    n_chunks = live_chunk_count(
-        zone, land_mask_path=land_mask_path, get_credentials=iam_icechunk_credentials, s3_region=s3_region, tiles=tiles
-    )
     s2_processes, s1_processes = (
         (_LOCAL_PROCESSES, _LOCAL_PROCESSES)
         if use_local
@@ -769,7 +757,7 @@ async def ingest_zone_year(
         s1_processes,
     )
 
-    # Dispatch S1 (per REQUESTED orbit) + S2 ingestion concurrently onto the ROI.
+    # Run S1 (per REQUESTED orbit) + S2 ingestion concurrently onto the ROI.
     common: dict[str, Any] = {
         "roi_zarr_path": roi_path,
         "start_date": start_date,
@@ -787,13 +775,13 @@ async def ingest_zone_year(
     # (see _CHILD_TAG_PREFIX). None outside a Prefect run — a direct .fn() call in tests
     # dispatches nothing worth sweeping.
     child_tags = [t] if (t := child_run_tag(_CHILD_TAG_PREFIX, flow_run_ctx.id)) else None
-    # One (label, deployment, parameters, store) per leg, so a failed leg is re-dispatched
+    # One (label, flow, parameters, store) per leg, so a failed leg is re-dispatched
     # verbatim rather than reconstructed. The store is the leg's own child store, where its
     # progress is legible — see `_committed_date_count`.
-    legs: list[tuple[str, str, dict, str]] = [
+    legs: list[tuple[str, Flow, dict, str]] = [
         (
             f"ingest_s1_roi_sar ({orbit})",
-            deployments.ingest_s1_roi_sar,
+            ingest_s1_roi_sar,
             {
                 **common,
                 "orbit": orbit,
@@ -806,7 +794,7 @@ async def ingest_zone_year(
     ] + [
         (
             "ingest_s2_roi_reflectance",
-            deployments.ingest_s2_roi_reflectance,
+            ingest_s2_roi_reflectance,
             {
                 **common,
                 "min_valid_coverage": ingest_settings.min_valid_coverage,
@@ -853,12 +841,11 @@ async def ingest_zone_year(
         the work actually lost, and campaign throughput is bounded by legs landing — a long
         backoff idles a GPU fleet waiting on a mosaic.
 
-        **Long for one class, and the reason is where the fleet is.** A short delay cannot
+        **Long for one class.** A short delay cannot
         distinguish a provider that has stopped serving reads from one that has stopped for
         good, so a short backoff walks re-dispatches straight back into a refusing source and
-        spends a cell's whole attempt budget in two minutes. A failed leg has already released
-        its machine, so waiting HERE costs latency and nothing else, where the same
-        patience inside the leg holds its share of a machine idle.
+        spends a cell's whole attempt budget in two minutes. This flow's machine stays up through
+        the wait, which is accepted: the other legs use it, and if none is left it is minutes of one box.
 
         Named separately from the ladder because it is the rung the ladder falls back TO, and
         a base chosen in two places is a base that can be chosen two ways.
@@ -934,7 +921,7 @@ async def ingest_zone_year(
                 return never_started
         return None
 
-    async def _run_leg(label: str, dep: str, params: dict, store: str) -> str | None:
+    async def _run_leg(label: str, leg: Flow, params: dict, store: str) -> str | None:
         """Dispatch one leg, retrying on its own schedule; its failure detail, or None if it ran.
 
         Classifies per leg: a deterministic repeat from the source catalogue, a marker meaning
@@ -960,7 +947,7 @@ async def ingest_zone_year(
         detail: str | None = None
         for attempt in range(1, ingest_settings.max_leg_attempts + 1):
             try:
-                run: object = await arun_deployment(dep, parameters=params, tags=child_tags)
+                run: object = await run_in_own_process(leg, parameters=params, tags=child_tags)
             except Exception as exc:
                 # `CancelledError` is deliberately NOT caught: cancelling this flow must cancel
                 # its legs rather than be recorded as one leg's failure detail.
@@ -1153,11 +1140,11 @@ async def ingest_zone_year(
                 return detail
         return detail
 
-    settled = await asyncio.gather(*(_run_leg(label, dep, params, store) for label, dep, params, store in legs))
+    settled = await asyncio.gather(*(_run_leg(label, leg, params, store) for label, leg, params, store in legs))
     errors: list[str] = [detail for detail in settled if detail is not None]
 
     if errors:
-        raise RuntimeError(f"ingest deployment(s) failed for zone {zone} year {year}: " + "; ".join(errors))
+        raise RuntimeError(f"ingest leg(s) failed for zone {zone} year {year}: " + "; ".join(errors))
 
     # (5) Resolve the orbit set from what actually ingested, then verify and mark only those
     #     stores. `s1_orbit="both"` with one empty orbit downgrades here rather than failing

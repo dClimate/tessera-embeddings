@@ -22,7 +22,7 @@ fused, masked and stored on its own, and the only thing the blocks share is the 
 
 ## Decision
 
-**A leg is one container that runs its own worker processes.**
+**A leg is one flow that runs its own worker processes, all in one container.**
 
 - **One process takes one block from source read to stored object** (`ingest/block_load.py`,
   `storage.zarr_store.write_days_blocks`). No pixel crosses between processes.
@@ -58,8 +58,10 @@ both resuming to an identical store.
   and one DNS limit, and both refused a box that asked naively. One process resolves the role for all of
   them (`shared_role_credentials`), keeps every source token (`BlockPool.lending`), and retried reads look
   their host up again.
-- **A leg's failure domain is its container**, and several legs' is their machine. Each resumes from its last
-  commit.
+- **A zone-year is one container.** `ingest_zone_year` runs its optical and radar legs as child processes, so they
+  always share a machine and there is one job to place or recover. Losing the container stops all three, and each
+  resumes from its last commit. A leg waiting to retry keeps the machine up. Packing legs of different zone-years
+  onto machines was estimated to cost no less.
 - **A killed flow leaves nothing to sweep.** Its workers exit when it dies, so there is no teardown hook.
 - **Planning uses five private odc-stac functions.** The version bounds cover them; the block parity tests
   say whether an upgrade moved them.

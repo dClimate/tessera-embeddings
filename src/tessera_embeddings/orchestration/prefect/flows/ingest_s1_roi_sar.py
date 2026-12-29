@@ -9,13 +9,15 @@ source them from a Prefect ``Secret`` block instead, read the block here in the 
 callable cannot cross the deployment's JSON parameter boundary.
 """
 
-from __future__ import annotations
+# No `from __future__ import annotations`: `ingest-zone-year` runs this flow in a child process, and the
+# copy it sends drops a name used only in a text annotation, so `S1Orbit` would not resolve there.
 
 from typing import Any
 
 from prefect import flow, get_run_logger
 
 from tessera_embeddings.ingest.auth import get_s3_credentials
+from tessera_embeddings.ingest.block_pool import watch_parent
 from tessera_embeddings.ingest.s1_roi import S1Orbit
 from tessera_embeddings.orchestration.prefect.tasks.ingest import process_roi_sar
 
@@ -78,6 +80,7 @@ def ingest_s1_roi_sar(
     Returns:
         ``SarIngestResult`` serialised as a dict.
     """
+    watch_parent()  # a zone-year runs this flow in a child process, which must not outlive it
     log = get_run_logger()
     log.info("Starting ingest_s1_roi_sar for %s (orbit=%s)", roi_zarr_path, orbit)
 

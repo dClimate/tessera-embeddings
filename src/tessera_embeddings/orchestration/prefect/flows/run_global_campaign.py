@@ -76,7 +76,6 @@ from tessera_embeddings.orchestration.prefect.flows._child_runs import (
     make_child_cancel_hook,
 )
 from tessera_embeddings.orchestration.prefect.flows._overrides import set_overrides
-from tessera_embeddings.orchestration.prefect.flows.ingest_zone_year import IngestDeployments
 from tessera_embeddings.orchestration.runners.zone_fill import (
     delete_mosaics_unless_pending,
     zone_has_live_tiles,
@@ -102,11 +101,6 @@ from tessera_embeddings.storage.update import (
 )
 from tessera_embeddings.storage.zarr_store import is_missing_repo, open_store_group_and_tip
 from tessera_embeddings.storage.zone_grid import fill_zones_of, group_and_half
-
-# S1/S2 grandchild ingest refs derive from this single source rather than duplicated string
-# literals, so a rename of the ingest deployments stays in ingest_zone_year.IngestDeployments.
-_INGEST_DEPLOYMENT_DEFAULTS = IngestDeployments()
-
 
 #: Tag prefix for every chained fill this campaign dispatches.
 _CHILD_TAG_PREFIX = "campaign"
@@ -370,17 +364,14 @@ def _ingest_dispatch_params(
     allow_partial_window: bool,
     allow_ingest_code_mismatch: bool = False,
     s3_region: str | None = None,
-    branch: str | None = None,
     update: str | None = None,
 ) -> dict[str, Any]:
     """Parameter dict for one ``ingest-zone-year`` deployment run.
 
-    Built for the chained fill's look-ahead adapter (:mod:`.fill_zones_sequential`), and kept
-    here beside :func:`_dpl` because it routes by the campaign's ``branch``. ``s3_region`` is the
+    Built for the chained fill's look-ahead adapter (:mod:`.fill_zones_sequential`). ``s3_region`` is the
     fill's region, so ingest's metadata opens (mask liveness, coverage sha, marker, coverage
     gate) hit the same stores rather than defaulting to us-west-2 on a non-default-region
-    deployment. ``branch`` routes the S1/S2 grandchildren to their branch-scoped deployments
-    (see :func:`_dpl`); without it a branch campaign 404s one level down on the prod refs.
+    deployment.
     ``update`` names a targeted update, sent only when set so a campaign's dispatch is unchanged.
     """
     return {
@@ -393,13 +384,6 @@ def _ingest_dispatch_params(
         "allow_partial_window": allow_partial_window,
         "allow_ingest_code_mismatch": allow_ingest_code_mismatch,
         "s3_region": s3_region,
-        # Grandchild routing: the S1/S2 ingest deployments dispatched BY ingest_zone_year.
-        # Without this key its IngestDeployments() defaults (unsuffixed prod refs) always
-        # win. Built from the defaults model so a rename stays single-sourced.
-        "deployments": {
-            "ingest_s1_roi_sar": _dpl(_INGEST_DEPLOYMENT_DEFAULTS.ingest_s1_roi_sar, branch),
-            "ingest_s2_roi_reflectance": _dpl(_INGEST_DEPLOYMENT_DEFAULTS.ingest_s2_roi_reflectance, branch),
-        },
         **({"update": update} if update is not None else {}),
     }
 
@@ -634,9 +618,7 @@ async def run_global_campaign(
         branch: Route child deployments to their branch-scoped variants. ``None``
             (production) leaves every ref at its unsuffixed default. A slug (e.g.
             ``"global-tessera"``) suffixes every *derived* child deployment name with
-            ``-<slug>``: the fill, the ingest, and — crucially — the S1/S2 grandchildren
-            ``ingest_zone_year`` dispatches, which are otherwise unreachable and 404 one
-            level down on a branch campaign with ``ingest=True``. An explicitly-passed
+            ``-<slug>``: the fill and the ingest. An explicitly-passed
             ``chained_fill_deployment``/``ingest_deployment`` is used verbatim and never
             re-suffixed. Orthogonal to ``code_suffix``, which scopes the source tarball
             rather than deployment names.
@@ -721,11 +703,10 @@ async def run_global_campaign(
             fill (default). Set False when the mosaics already exist upstream.
         ingest_deployment: ``flow-name/deployment-name`` of the ingest deployment.
             ``None`` (default) derives ``ingest-zone-year/ingest-zone-year`` routed
-            by ``branch``; an explicit value is used verbatim. The S1/S2 refs it
-            dispatches are always branch-derived (see ``branch``).
+            by ``branch``; an explicit value is used verbatim.
         mask_name: Coverage-store basename, forwarded to ingest.
         max_parallel_ingest: How many UTM zones may ingest simultaneously across the WHOLE
-            campaign, each running its legs as containers of their own. The only limit on ingestion:
+            campaign, each as one container that holds all its legs. The only limit on ingestion:
             clusters submit every zone they own at once and each holds one slot for the
             duration of its ingest, so a cluster starts as many as fit under this cap and
             queues the rest. It is enforced by ``ingest_limit_name``, because the clusters
@@ -923,8 +904,7 @@ async def run_global_campaign(
     # .fn() call in tests dispatches nothing worth sweeping.
     _tags = [t] if (t := _child_tag(flow_run_ctx.id)) else None
     # Branch-scoped deployment names, resolved once. A default (None) child ref derives from
-    # `branch`; an explicit ref passes through verbatim. The S1/S2 grandchildren derive from
-    # the same `branch` in the chained fill's `_ingest_dispatch_params`.
+    # `branch`; an explicit ref passes through verbatim.
     ingest_deployment = ingest_deployment or _dpl("ingest-zone-year/ingest-zone-year", branch)
     chained_fill_deployment = chained_fill_deployment or _dpl("fill-zones-sequential/fill-zones-sequential", branch)
     if max_parallel_clusters < 1:
@@ -1444,9 +1424,6 @@ async def run_global_campaign(
                         "staging_code_identity": _staging_code_identity(),
                         "ingest": ingest,
                         "ingest_deployment": ingest_deployment,
-                        # Route this cluster's S1/S2 ingest grandchildren (see `branch`);
-                        # the direct ingest/fill refs above are already branch-resolved.
-                        "branch": branch,
                         # This cluster's OWN zone count, so its admission gates never limit
                         # fleet fill (see the dispatch comment above).
                         "look_ahead": cell_look_ahead,

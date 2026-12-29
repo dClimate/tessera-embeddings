@@ -60,14 +60,14 @@ date only on positive evidence that the imagery itself is unusable.
 Everything above is shared. Both paths use the same classifier, the same copy ladder, the same
 per-date retry, the same GDAL log capture, and the same rule about where a resumed run starts.
 
-The global campaign adds a layer *above* a run. `ingest_zone_year` dispatches a cell's ingest as
-a **leg** and retries the leg; a single-area run has no such loop, so it runs once and either
+The global campaign adds a layer *above* a run. `ingest_zone_year` runs each sensor of a cell as
+a **leg**, a child process, and retries the leg; a single-area run has no such loop, so it runs once and either
 finishes or fails. These are campaign-only:
 
 - the attempt budget, and the wall-clock deadline that bounds it
   (`max_leg_wall_clock_s`, extended while a leg is still committing dates)
 - the long between-attempt wait for a provider refusal (`leg_refusal_backoff_s`)
-- the leg-retry classifier, which decides whether a named failure is worth another dispatch
+- the leg-retry classifier, which decides whether a named failure is worth another attempt
 - the REPEAT test on a catalogue refusal, which needs two attempts to see and so cannot live
   inside one
 
@@ -447,7 +447,7 @@ abandoned now cannot be written later. If the wait is not enough the write fails
 with its time axis unmoved, and the leg's own retry re-offers the date in order.
 
 The in-leg budget is `WAIT_OUT_BACKOFF_S`, which applies to every run. The between-attempt one,
-`leg_refusal_backoff_s`, is campaign only: it is the delay before `ingest_zone_year` dispatches
+`leg_refusal_backoff_s`, is campaign only: it is the delay before `ingest_zone_year` starts
 the leg again.
 
 Carrying the verdict between the two takes a type: the leg-retry layer sees only a failure DETAIL

@@ -409,7 +409,7 @@ ROI's chunk count; pass `ingest_processes` / `num_actors` to override.
 | `seed_global_store.py` | Global campaign: create the global-store repo and seed every unseeded UTM-zone group (metadata-only, ADR-008 D1). Idempotent. No cluster. |
 | `fill_zone_year.py` | Global campaign, single cell by hand: fill one `(zone, year)` on its own Ray cluster (coverage mask → inference → shard assembly → tag → registry master). Commits are ungated. Not dispatched by the campaign. |
 | `fill_zones_sequential.py` | Global campaign: fill one cluster's zones sequentially on a SINGLE shared Ray cluster (densest-first, ingest look-ahead, trailing assembly, idle-retirement gated until the final zone). Requests GPUs as soon as its first mosaic lands. Pre-cluster triage settles retag, all-ocean and no-optical-imagery cells. |
-| `ingest_zone_year.py` | Global campaign: build one cell's S1/S2 mosaics on the fixed zone grid by dispatching the ROI ingest deployments onto a synthesised zone-shaped ROI. Marker-gated and crash-safe: a stale or half-written mosaic is cleared and rebuilt, never appended onto. |
+| `ingest_zone_year.py` | Global campaign: build one cell's S1/S2 mosaics on the fixed zone grid by running the ROI ingest flows, each in a child process on its own machine, onto a synthesised zone-shaped ROI. Marker-gated and crash-safe: a stale or half-written mosaic is cleared and rebuilt, never appended onto. |
 | `publish_zone_provenance.py` | Global campaign: publish one run's provenance record on its own runner, then settle the run if its commit has landed (`zone_fill.publish_marked_run`). Dispatched by `fill_zones_sequential` through its `provenance_deployment`, once per run id, as the run's assembly starts; never waited on. Ends FAILED when the record was not published or settling failed; the remedy is to retry that flow run. No cluster; see the inference README's provenance section. |
 | `sweep_pending_provenance.py` | Global campaign, by hand: publish the provenance record of every committed run that still has a pending marker, then delete the staging and mosaics the record was copied from (`zone_fill.settle_provenance`). Safe beside a running campaign: it acts only on a zone-year the store records complete and no live fill or provenance run lists, and its run ends FAILED only when settling a marker failed, naming each. Deletes staging and mosaics only where the marker says its fill was allowed to. No cluster, no schedule; see the inference README's provenance section. |
 | `run_global_campaign.py` | Global campaign driver: dispatch every pending `(zone, year)` as size-balanced `fill-zones-sequential` runs on long-lived clusters, with bounded re-dispatch rounds. |
@@ -466,6 +466,9 @@ run_global_campaign   --"campaign:<id>"-->        fill-zones-sequential
 ingest_zone_year      --"ingest-zone-year:<id>"-->  ingest_s1_roi_sar, ingest_s2_roi_reflectance
 fill_zones_sequential --"chained-ingest:<id>"-->    ingest-zone-year (look-ahead)
 ```
+
+`ingest_zone_year`'s children are processes on its own machine, not deployments. They end with it, so its hook only
+closes their Prefect runs.
 
 Each flow keeps its own teardown hook as well; the sweep stops the runs those
 hooks then clean up after.

@@ -1,6 +1,6 @@
 """ingest_zone_year flow: ocean-skip, marker-skip, dispatch, verify-gate.
 
-The flow body is orchestration (arun_deployment); tests call it via ``.fn`` with
+The flow body is orchestration (run_in_own_process); tests call it via ``.fn`` with
 every external touchpoint mocked, so no Prefect engine, Dask cluster, or S3 runs.
 """
 
@@ -102,7 +102,7 @@ def wired(monkeypatch):
         rec.setdefault("tags", []).append(tags)
         return _completed_run()
 
-    monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+    monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
     monkeypatch.setattr(mod, "export_zone_roi", lambda z, **kw: rec["roi_exported"].append((z, kw)))
     monkeypatch.setattr(mod, "check_time_window_coverage", lambda *a, **k: rec["coverage_checked"].append((a, k)))
     monkeypatch.setattr(mod, "_write_ingest_marker", lambda store, fp, **kw: rec["markers_written"].append(store))
@@ -131,14 +131,13 @@ def _run(**kwargs):
 
 
 def test_ocean_zone_skips_everything(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: False)
+    monkeypatch.setattr(mod, "live_chunk_count", lambda *a, **k: 0)
     result = _run()
     assert result["status"] == "skipped_ocean"
     assert wired["arun"] == [] and wired["roi_exported"] == [] and wired["markers_written"] == []
 
 
 def test_matching_markers_skip_ingest(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     fp = {
         "window": ["2025-01-01", "2025-12-31"],
         "min_valid_coverage": 0.1,
@@ -161,13 +160,12 @@ def test_an_update_ingests_only_its_shards_under_its_own_prefix(wired, monkeypat
     monkeypatch.setattr(mod, "load_update", lambda paths, name, mask_name: plan)
     seen: dict = {}
 
-    def live(path, zone, **kw):
-        seen["mask"], seen["live_tiles"] = path, kw["tiles"]
-        return True
+    def live(zone, **kw):
+        seen["mask"], seen["live_tiles"] = kw["land_mask_path"], kw["tiles"]
+        return 1
 
-    monkeypatch.setattr(mod, "zone_has_live_tiles", live)
+    monkeypatch.setattr(mod, "live_chunk_count", live)
     monkeypatch.setattr(mod, "_coverage_sha", lambda *a, **k: seen.setdefault("sha_tiles", k["tiles"]) and "cov")
-    monkeypatch.setattr(mod, "live_chunk_count", lambda zone, **kw: seen.setdefault("count_tiles", kw["tiles"]) and 1)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
 
     result = _run(s1_orbit="ascending", update="u1")
@@ -179,7 +177,6 @@ def test_an_update_ingests_only_its_shards_under_its_own_prefix(wired, monkeypat
         "mask": _PATHS.land_mask_store("alt"),
         "live_tiles": tiles,
         "sha_tiles": tiles,
-        "count_tiles": tiles,
     }
     [(_, export)] = wired["roi_exported"]
     assert (export["dest_path"], export["tiles"]) == (f"{root}/rois/2025/zone_33N.zarr", tiles)
@@ -190,7 +187,6 @@ def test_an_update_ingests_only_its_shards_under_its_own_prefix(wired, monkeypat
 
 
 def test_dispatches_and_marks_on_success(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))  # nothing ingested yet
     result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(min_valid_coverage=0.2))
 
@@ -222,7 +218,7 @@ def test_s3_region_threaded_through_metadata_opens(wired, monkeypatch):
     reads the same stores the fill will (the campaign now forwards this region).
     """
     live_kw: dict = {}
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: live_kw.update(k) or True)
+    monkeypatch.setattr(mod, "live_chunk_count", lambda *a, **k: live_kw.update(k) or 1)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
     _run(s1_orbit="ascending", s3_region="eu-west-1")
     assert live_kw.get("s3_region") == "eu-west-1"  # mask liveness probe
@@ -245,7 +241,6 @@ def test_a_complete_store_under_a_different_fingerprint_raises(wired, monkeypatc
     This replaces a test asserting the stores were cleared. That behaviour is what made
     every interruption re-pay a whole cell.
     """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     stale = {
         "window": ["2025-01-01", "2025-12-31"],
         "min_valid_coverage": 0.1,
@@ -259,7 +254,6 @@ def test_a_complete_store_under_a_different_fingerprint_raises(wired, monkeypatc
 
 
 def test_coverage_failure_leaves_no_marker(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
 
     def _raise(*a, **k):
@@ -281,7 +275,6 @@ class TestChunkScaledProcesses:
 
     def _dispatch(self, wired, monkeypatch, *, tile_live, **settings_kwargs):
 
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
 
         def fake_coverage(*a, **k):
@@ -320,21 +313,13 @@ class TestChunkScaledProcesses:
 
 
 class TestChildRunsAreCancellable:
-    """Cancelling this flow has to stop the S1/S2 jobs it started.
-
-    Each is an independent deployment run, so killing this one leaves them writing
-    into the mosaic prefix with their Dask fleets billing — and a retry clears and
-    rebuilds that same prefix, which is the one race the recovery cannot survive.
-    The campaign already sweeps ITS children by tag; that reaches this flow but
-    stops there, because these grandchildren carried no tag of their own.
-    """
+    """Cancelling this flow has to end the Prefect runs of the legs it started, or they read as running for ever."""
 
     def test_every_child_carries_the_sweep_tag(self, wired, monkeypatch):
         """Derived from the flow-run id alone, because the hook runs in a fresh import
         after the process is killed and nothing in memory survives to tell it what
         was started.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         monkeypatch.setattr(mod.flow_run_ctx, "id", "RUN123", raising=False)
         _run(s1_orbit="both")
@@ -352,7 +337,6 @@ def test_a_rootless_store_is_resumed_rather_than_wedging_every_retry(wired, monk
     """
     import zarr
 
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     # The ascending SAR store exists but is rootless; the others were never written.
     monkeypatch.setattr(
         mod,
@@ -411,7 +395,6 @@ class TestLegRetryClassification:
         "detail",
         [
             "InsufficientCoverageError: s1_orbit='both' but no SAR stores found under s3://...",
-            "ObjectNotFound: None",
             "ValidationError: 3 validation errors for IngestSettings",
             "rejected by the calendar-year gate",
             "zone has no live tiles in the campaign coverage mask",
@@ -511,7 +494,6 @@ class TestTheLegStaggerDecorrelatesTheColdStart:
 
         assert IngestSettings().leg_stagger_window_s > 0
 
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         _run(s1_orbit="ascending", ingest_settings=IngestSettings(leg_stagger_window_s=600))
 
@@ -532,7 +514,6 @@ def test_a_terminal_leg_failure_is_not_forgotten_when_a_sibling_retries(wired, m
     gets stamped with a "both" marker, after which every later run reads the marker
     and skips the cell — half its radar gone for good.
     """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
     dispatched: list[str] = []
 
@@ -544,7 +525,7 @@ def test_a_terminal_leg_failure_is_not_forgotten_when_a_sibling_retries(wired, m
             return SimpleNamespace(
                 id="r",
                 state=SimpleNamespace(
-                    type=StateType.FAILED, name="Failed", message="ObjectNotFound: no such deployment"
+                    type=StateType.FAILED, name="Failed", message="InsufficientCoverageError: no dates"
                 ),
             )
         if orbit == "descending":
@@ -556,9 +537,9 @@ def test_a_terminal_leg_failure_is_not_forgotten_when_a_sibling_retries(wired, m
             )
         return _completed_run()
 
-    monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+    monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
-    with pytest.raises(RuntimeError, match="ObjectNotFound"):
+    with pytest.raises(RuntimeError, match="InsufficientCoverageError"):
         # Stagger off, so all three legs reach their FIRST dispatch and the assertion below is
         # about retrying. With it on, the terminal failure lands while the siblings are still
         # waiting out their offsets and the `doomed` gate stops them ever dispatching — which is
@@ -605,7 +586,6 @@ class TestCatalogueRefusalSpendsTheBudgetDifferently:
     @staticmethod
     def _dispatch_counting(monkeypatch, details: list[str]) -> list[str]:
         """Fail the optical leg with ``details`` in order; complete the radar leg."""
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         dispatched: list[str] = []
         remaining = list(details)
@@ -618,7 +598,7 @@ class TestCatalogueRefusalSpendsTheBudgetDifferently:
             message = remaining.pop(0) if remaining else details[-1]
             return SimpleNamespace(id="r", state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=message))
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
         return dispatched
 
     def test_a_repeated_upstream_refusal_stops_spending_attempts(self, wired, monkeypatch):
@@ -700,7 +680,6 @@ class TestWallClockBoundsTheDecisionToStartAnotherAttempt:
         fails with the next entry of ``details``, or completes when ``details`` is None.
         The radar leg completes immediately. Returns ``(dispatched, clock)``.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         clock = _ManualClock()
         monkeypatch.setattr(mod, "monotonic", clock)
@@ -718,7 +697,7 @@ class TestWallClockBoundsTheDecisionToStartAnotherAttempt:
             message = remaining.pop(0) if remaining else details[-1]
             return SimpleNamespace(id="r", state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=message))
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
         return dispatched, clock
 
     def test_a_passed_deadline_refuses_the_next_attempt(self, wired, monkeypatch):
@@ -788,7 +767,6 @@ def test_the_manifest_is_checked_before_any_marker_is_stamped(wired, monkeypatch
     marker gets stamped over a mosaic built under a different mask, threshold or ingest
     code. Every later run then reads that marker and skips the cell.
     """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))  # unmarked = resume
     order: list[tuple[str, str]] = []
     monkeypatch.setattr(mod, "_assert_store_manifest_matches", lambda s, **kw: order.append(("check", s)))
@@ -803,7 +781,6 @@ def test_the_manifest_is_checked_before_any_marker_is_stamped(wired, monkeypatch
 
 
 def test_a_manifest_disagreement_stops_the_marker(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (True, None))
 
     def refuse(store, **kw):
@@ -883,7 +860,6 @@ class TestLegsRetryIndependently:
         has used all three of its attempts, so a design that joins the legs each round deadlocks
         here and one that retries per leg completes.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         radar_done = asyncio.Event()
         attempts = {"radar": 0}
@@ -902,7 +878,7 @@ class TestLegsRetryIndependently:
                 state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=_TRANSIENT_DETAIL),
             )
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
         with pytest.raises(RuntimeError, match="token has expired"):
             _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(max_leg_attempts=3))
@@ -914,7 +890,6 @@ class TestLegsRetryIndependently:
         buys nothing and idles a GPU fleet behind the mosaic; the cap keeps a late attempt from
         inheriting an exponential tail.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
 
         async def fake_arun(dep, parameters=None, tags=None):
@@ -925,7 +900,7 @@ class TestLegsRetryIndependently:
                 state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=_TRANSIENT_DETAIL),
             )
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
         with pytest.raises(RuntimeError, match="token has expired"):
             _run(
@@ -964,7 +939,6 @@ class TestLegsRetryIndependently:
         it. A crash or an expired credential still gets the short backoff: for those a re-dispatch
         can succeed at once, and a long delay would be pure latency.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         refused = f"{mod.ProviderRefusedReadsError.__name__}: the source provider refused this read"
 
@@ -982,13 +956,13 @@ class TestLegsRetryIndependently:
             max_leg_attempts=3, leg_retry_backoff_s=10, leg_refusal_backoff_s=600, leg_stagger_window_s=0
         )
 
-        monkeypatch.setattr(mod, "arun_deployment", _failing(refused))
+        monkeypatch.setattr(mod, "run_in_own_process", _failing(refused))
         with pytest.raises(RuntimeError, match="refused this read"):
             _run(s1_orbit="ascending", ingest_settings=settings)
         assert waited == [600, 1200], "a refused source waits on the refusal schedule"
 
         waited.clear()
-        monkeypatch.setattr(mod, "arun_deployment", _failing(_TRANSIENT_DETAIL))
+        monkeypatch.setattr(mod, "run_in_own_process", _failing(_TRANSIENT_DETAIL))
         with pytest.raises(RuntimeError, match="token has expired"):
             _run(s1_orbit="ascending", ingest_settings=settings)
         assert waited == [10, 20], "every other failure keeps the short schedule"
@@ -1004,7 +978,6 @@ class TestLegsRetryIndependently:
         Its detail must not be None either: None is this function's "the leg ran", so a leg
         that never dispatched would be gathered as a success.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         dispatched: list[str] = []
         cell_is_doomed = asyncio.Event()
@@ -1012,11 +985,11 @@ class TestLegsRetryIndependently:
         async def fake_arun(dep, parameters=None, tags=None):
             dispatched.append(parameters.get("orbit") or "s2")
             cell_is_doomed.set()
-            # Terminal: no re-dispatch can register a missing deployment.
+            # Terminal: the source has no such data.
             return SimpleNamespace(
                 id="r",
                 state=SimpleNamespace(
-                    type=StateType.FAILED, name="Failed", message="ObjectNotFound: no such deployment"
+                    type=StateType.FAILED, name="Failed", message="InsufficientCoverageError: no dates"
                 ),
             )
 
@@ -1024,7 +997,7 @@ class TestLegsRetryIndependently:
         # so the race this test is about happens every run rather than on a timing accident.
         monkeypatch.setattr(mod, "_leg_stagger_s", lambda z, y, label, w: 30.0 if "s1" in label else 0.0)
         monkeypatch.setattr(mod.asyncio, "sleep", lambda *a, **k: cell_is_doomed.wait())
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
         with pytest.raises(RuntimeError, match="not dispatched") as raised:
             _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings(max_leg_attempts=3))
@@ -1067,7 +1040,6 @@ class TestAPermanentLegFailureSkipsTheLadder:
 
     def test_a_non_monotonic_date_is_dispatched_once(self, wired, monkeypatch, waited) -> None:
         """The fix, at the level it is meant to act: one fleet, not three."""
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         dispatched: list[str] = []
         message = self._failed_state(
@@ -1081,7 +1053,7 @@ class TestAPermanentLegFailureSkipsTheLadder:
                 return _completed_run()
             return SimpleNamespace(id="r", state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=message))
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
         with pytest.raises(RuntimeError, match="NonMonotonicDateError"):
             _run(
@@ -1102,7 +1074,6 @@ class TestAPermanentLegFailureSkipsTheLadder:
         classified must reach the ladder unchanged, and a permanent verdict has to be positively
         identified before it may skip anything.
         """
-        monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
         monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
         dispatched: list[str] = []
         message = self._failed_state(RuntimeError("nobody has ever seen this one")).message
@@ -1114,7 +1085,7 @@ class TestAPermanentLegFailureSkipsTheLadder:
                 return _completed_run()
             return SimpleNamespace(id="r", state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=message))
 
-        monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+        monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
 
         with pytest.raises(RuntimeError, match="nobody has ever seen this one"):
             _run(
@@ -1130,7 +1101,6 @@ def _s2_leg_failing_every_attempt(monkeypatch, clock, *, leg_duration: float) ->
 
     The radar legs complete. Returns the legs dispatched, in order.
     """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
     monkeypatch.setattr(mod, "monotonic", clock)
     dispatched: list[str] = []
@@ -1145,7 +1115,7 @@ def _s2_leg_failing_every_attempt(monkeypatch, clock, *, leg_duration: float) ->
             id="r", state=SimpleNamespace(type=StateType.FAILED, name="Failed", message=_TRANSIENT_DETAIL)
         )
 
-    monkeypatch.setattr(mod, "arun_deployment", fake_arun)
+    monkeypatch.setattr(mod, "run_in_own_process", fake_arun)
     return dispatched
 
 
@@ -1391,7 +1361,6 @@ class TestALegStillCommittingDatesEarnsWallClock:
 
 
 def test_provenance_is_on_by_default_and_reaches_every_leg_and_the_fingerprint(wired, monkeypatch):
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     monkeypatch.setattr(mod, "_probe_marker", lambda store, **kw: (False, None))
     result = _run(s1_orbit="ascending", ingest_settings=mod.IngestSettings())
     assert [p["provenance"] for _, p in wired["arun"]] == [True, True]
@@ -1416,7 +1385,6 @@ def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, 
     """A marker carries no source, so a run naming one for the window's years compares it with the
     optical store's recorded source before skipping. Nothing else in the manifest is compared.
     """
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     fp = {
         "window": ["2025-01-01", "2025-12-31"],
         "min_valid_coverage": 0.1,
@@ -1444,7 +1412,6 @@ def test_a_complete_store_is_held_to_a_source_the_run_names(wired, monkeypatch, 
 
 def test_a_mosaic_marked_without_the_record_does_not_satisfy_a_run_that_wants_it(wired, monkeypatch):
     """Otherwise the campaign would embed it and publish no record for the zone-year."""
-    monkeypatch.setattr(mod, "zone_has_live_tiles", lambda *a, **k: True)
     marked_off = {
         "window": ["2025-01-01", "2025-12-31"],
         "min_valid_coverage": 0.1,

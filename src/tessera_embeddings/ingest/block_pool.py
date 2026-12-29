@@ -160,7 +160,7 @@ def _start_worker(all_started: threading.Barrier) -> None:
     Returns only once every worker has got here, which is what makes :meth:`BlockPool._start` start
     them all.
     """
-    threading.Thread(target=_exit_with_parent, name="parent-watch", daemon=True).start()
+    watch_parent()
     configure_gdal_environment()
     zarr.config.set({"threading.max_workers": 1})
     install_capture()
@@ -168,16 +168,20 @@ def _start_worker(all_started: threading.Barrier) -> None:
     all_started.wait(_START_TIMEOUT_S)
 
 
-def _exit_with_parent() -> None:
-    """End this worker when the process that started it dies without closing the pool.
+def watch_parent() -> None:
+    """End this process when the one that started it dies. Does nothing in a process nothing started so.
 
-    A cancelled flow is SIGKILLed, so nothing of its own runs. Its workers would wait for work for
-    ever, holding open the output pipe that keeps the container, and its bill, alive.
+    A cancelled flow is SIGKILLed, so nothing of its own runs. The processes it started would go on, or
+    wait for work for ever, holding open the output pipe that keeps the container, and its bill, alive.
     """
+    threading.Thread(target=_exit_with_parent, name="parent-watch", daemon=True).start()
+
+
+def _exit_with_parent() -> None:
     parent = multiprocessing.parent_process()
     if parent is not None:
         parent.join()
-        hard_exit_after_flush(1, log=logger, message="The process that started this pool is gone; exiting")
+        hard_exit_after_flush(1, log=logger, message="The process that started this one is gone; exiting")
 
 
 def _call(fn: Callable[[Any], Any], payload: Any, lent: tuple[Callable[[Any], None], Any] | None) -> Any:  # noqa: ANN401

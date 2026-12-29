@@ -252,9 +252,8 @@ class IngestSettings(BaseModel):
     # structural-versus-momentary for OBJECT READS takes minutes: ASF refused radar reads for
     # about six minutes on 2026-08-24 and roughly thirteen on 2026-08-21, and both times the
     # re-dispatches walked straight back into a source still refusing and spent the whole attempt
-    # budget in two minutes. A failed leg has released its machine, so waiting here costs
-    # latency and nothing else, where the same patience spent inside the leg holds its machine
-    # idle — this is the cheap place to be patient. Applies to ONE class, recognised by
+    # budget in two minutes. The zone-year's machine stays up through the wait, and idle if no other
+    # leg is running: a dollar or two a time, against giving up on the zone-year. Applies to ONE class, recognised by
     # `errors.ProviderRefusedReadsError` reaching the leg's failure detail; every other failure
     # keeps the short backoff.
     leg_refusal_backoff_s: int = Field(default=600, ge=0)
