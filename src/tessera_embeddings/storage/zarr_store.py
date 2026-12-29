@@ -1,7 +1,7 @@
 """Zarr store management utilities for reflectance and cloudmask data.
 
 Creating, reading and writing the Icechunk-backed Zarr stores that hold preprocessed
-Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomically:
+Sentinel-2 reflectance and cloud masks. Five write paths, all committing atomically:
 
 - **create** (:func:`write_dataset` on a fresh store) — ``to_icechunk`` mode ``"w"``
   writes the whole array.
@@ -17,6 +17,9 @@ Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomica
   blocking compute per window, so their critical paths overlap across the fleet instead of
   summing — the same store either way, and the windows' chunk-disjointness is what makes
   the merged changesets conflict-free.
+- **block batch** (:func:`write_days_blocks`) — the same store as the windowed batch, written
+  without dask: one worker process takes each block from source read to stored object. No
+  ingest uses it yet.
 - **shard-assemble** (embeddings only; in :mod:`tessera_embeddings.inference.assembly` +
   :mod:`tessera_embeddings.storage.shard_writer`) — staged inference tiles written
   straight into the output arrays as raw-zarr fork/merge region writes:
@@ -27,12 +30,14 @@ Sentinel-2 reflectance and cloud masks. Four write paths, all committing atomica
 
 import itertools
 import logging
+import pickle
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 import dask.array as da
 import fsspec
@@ -1611,36 +1616,145 @@ def write_day_windows(
     )
 
 
-def _batch_times(
-    days: "list[tuple[xr.Dataset, list[tuple[int, int, int, int]]]]", chunks: dict[str, int], height: int, width: int
-) -> list[np.datetime64]:
-    """Each batch entry's date, after checking the batch is writable as one commit.
+@dataclass(frozen=True, kw_only=True)
+class MosaicTarget:
+    """The mosaic store one ingest leg writes, and what seeding it takes. Constant for the leg."""
 
-    Every entry is one date, every window is aligned to the store's chunks (the windowed write
-    cannot straddle a chunk), and the dates strictly increase.
+    path: str
+    roi: Any
+    """Duck-typed like ``create_empty_store``'s: needs ``.geobox``, ``.height`` and ``.width``. Its
+    class lives in ``ingest/``, which imports storage, so naming it here would be a cycle."""
+    manifest: IngestManifest | None
+    tile_id: str
+    crs: str
+    chunks: dict[str, int]
+    get_credentials: "Callable[[], icechunk.S3StaticCredentials] | None" = None
+    s3_region: str | None = None
+
+
+@dataclass(frozen=True)
+class _SlotRecord:
+    """What a batch records beside its pixels, in the same commit."""
+
+    whens: list[np.datetime64]
+    baselines: Mapping[str, int]
+    granules: Sequence[str] | None
+    store_attrs: Mapping[str, Any] | None = None
+
+
+def _check_aligned(windows: "Iterable[tuple[int, int, int, int]]", target: MosaicTarget) -> None:
+    """Refuse a window that covers part of a store chunk.
+
+    A windowed write is only sound while every store chunk it touches is written WHOLLY by it.
+    Checked rather than trusted: a misaligned window would straddle a chunk with a neighbour and
+    make the result depend on write order. Ends are exempt, the array's own last chunk being short.
     """
-    whens: list[np.datetime64] = []
-    _cy, _cx = chunks["northing"], chunks["easting"]
-    for day_ds, windows in days:
-        if day_ds.sizes["time"] != 1:
-            raise ValueError(f"write_days_windows writes one date per entry; got time size {day_ds.sizes['time']}")
-        # The windowed write does NOT realign the producer's blocks to the store's chunks
-        # (see the to_icechunk call in write_days_windows), which is only sound while every store chunk a
-        # window covers is written WHOLLY by that window. Checked rather than trusted: a
-        # misaligned window would either be rejected by mode="r+" deep in the write or, worse,
-        # straddle a chunk with a neighbour and make the result depend on write order. Ends
-        # are exempt — the array's own last chunk is short.
-        for y0, y1, x0, x1 in windows:
-            if y0 % _cy or x0 % _cx or (y1 % _cy and y1 != height) or (x1 % _cx and x1 != width):
-                raise ValueError(
-                    f"window ({y0}, {y1}, {x0}, {x1}) is not aligned to the store's "
-                    f"({_cy}, {_cx}) chunks; the windowed write cannot straddle a chunk"
-                )
-        whens.append(np.asarray(day_ds.time.values, dtype="datetime64[ns]")[0])
+    cy, cx = target.chunks["northing"], target.chunks["easting"]
+    height, width = target.roi.height, target.roi.width
+    for y0, y1, x0, x1 in windows:
+        if y0 % cy or x0 % cx or (y1 % cy and y1 != height) or (x1 % cx and x1 != width):
+            raise ValueError(
+                f"window ({y0}, {y1}, {x0}, {x1}) is not aligned to the store's "
+                f"({cy}, {cx}) chunks; the windowed write cannot straddle a chunk"
+            )
+
+
+def _check_increasing(whens: list[np.datetime64]) -> None:
+    """Refuse a batch whose dates are out of order: their append order IS the time axis's order."""
     if any(b <= a for a, b in itertools.pairwise(whens)):
         raise ValueError(f"batch dates must be strictly increasing; got {[str(w)[:10] for w in whens]}")
 
-    return whens
+
+def _seed_if_missing(target: MosaicTarget, var_dtypes: Mapping[str, Any], *, granule_list: bool) -> None:
+    """Create the store, all fill, if it is not there yet. Does nothing to one that is.
+
+    Seeded with an EMPTY time axis so the first date takes the same atomic append+windows
+    commit as every other date. Seeding times=[when] would commit the date BEFORE its
+    pixels: a crash between the two leaves an all-fill timestep that get_existing_dates
+    reports as ingested, so the retry hits the duplicate-date guard and the STAC dedupe
+    filters the date forever. Existence is probed on the repo, not the (possibly empty) axis.
+    """
+    from tessera_embeddings.storage.empty_store import create_empty_store  # local: storage-internal, avoids cycle
+
+    opening: dict[str, Any] = {"get_credentials": target.get_credentials, "region": target.s3_region}
+    try:
+        # Probe the ROOT GROUP, not just the repo: _create_repo creates the repo before
+        # create_empty_store writes and commits the schema, so a crash in between leaves a
+        # rootless repo. Probing the repo alone would find it, skip seeding, and leave every
+        # retry failing to open the missing group — wedged forever. (Same failure the
+        # global-store seeder hit; see its GroupNotFoundError handling.)
+        open_store_as_zarr_group(target.path, **opening)
+        return
+    except icechunk.IcechunkError as exc:
+        # ONLY genuine absence means "seed me". Treating every IcechunkError as absence sends
+        # an auth failure, a throttle, a timeout or real corruption into the create path,
+        # where it resurfaces as a dirty-prefix CorruptedStoreError, masking the real cause
+        # and defeating the write retry's ability to report it.
+        if not is_missing_repo(exc):
+            raise
+    except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
+        pass
+
+    create_empty_store(
+        target.path,
+        roi=target.roi,
+        times=np.array([], dtype="datetime64[ns]"),
+        var_dtypes=dict(var_dtypes),
+        tile_id=target.tile_id,
+        crs=target.crs,
+        chunks=target.chunks,
+        baselines={},  # merged per date with its slot, exactly like the append path
+        manifest=target.manifest,
+        granule_list=granule_list,
+        # Seed through a repo opened with THIS call's credentials/region. Letting
+        # create_empty_store open its own would use the default storage config, so the
+        # probe above and every write after it would honour a callback or a non-default
+        # region while the one-time seed silently did not, failing the first cropped date
+        # of any such deployment.
+        #
+        # open_or_create, NOT create: the probe above fires alike for a MISSING repo and
+        # an existing-but-ROOTLESS one (GroupNotFoundError subclasses FileNotFoundError).
+        # Creating unconditionally would hit Icechunk's clean-prefix rule on the rootless
+        # case and raise CorruptedStoreError on every retry — wedging exactly the crash
+        # window this recovery exists for.
+        repo=open_or_create_repo(target.path, **opening)[0],
+    )
+
+
+def _append_slots(batch: RegionWriteBatch, target: MosaicTarget, record: _SlotRecord) -> list[int]:
+    """Give every date of a batch its time slot and its record, and return the slots.
+
+    The manifest is validated first, so a refused store is not touched. Slots are appended for
+    every date up front — the session sees its own uncommitted resizes, so each date's pixels go
+    into its own index — and slots, record and pixels land in the ONE commit together.
+    """
+    held = extract_manifest(dict(batch.group.attrs))
+    mixed = target.manifest.validate_against(held, target.path) if target.manifest else []
+    slots = [batch.append_time_slot(when) for when in record.whens]
+    if record.granules is not None:
+        lists = cast("zarr.Array", batch.group[GRANULES_ARRAY])
+        for t, granules in zip(slots, record.granules, strict=True):
+            lists[t] = granules
+    attrs = batch.group.attrs
+    attrs["baselines_applied"] = {**cast("dict", attrs.get("baselines_applied", {})), **record.baselines}
+    attrs["doy"] = list(cast("list", attrs.get("doy", []))) + compute_doy(np.array(record.whens)).tolist()
+    attrs["last_appended"] = utcnow_iso()
+    if record.store_attrs:
+        attrs.update(record.store_attrs)
+    if mixed:
+        # Same commit as the dates it describes; a union, since one resume writes many.
+        prior = cast("list", attrs.get(MIXED_CODE_IDENTITIES_ATTR, []))
+        attrs[MIXED_CODE_IDENTITIES_ATTR] = sorted(set(prior) | set(mixed))
+    return slots
+
+
+def _batch_message(whens: list[np.datetime64], what: str) -> str:
+    """The batch's snapshot message.
+
+    A stable interface: commit-cadence tooling and log queries parse ``date <iso>:`` out of it.
+    """
+    first, last = str(whens[0])[:10], str(whens[-1])[:10]
+    return f"date {first}: {what}" if len(whens) == 1 else f"dates {first}..{last} ({len(whens)} dates): {what}"
 
 
 # jscpd:ignore-start: explicit keyword signature and Args, mirroring write_day_windows
@@ -1701,105 +1815,43 @@ def write_days_windows(
     ``provenance_version`` term, validated before anything is written.
     """
     # jscpd:ignore-end
-    from tessera_embeddings.storage.empty_store import create_empty_store  # local: storage-internal, avoids cycle
-
     if not days:
         return  # nothing to write; a commit recording nothing would be noise
     if granules is not None and len(granules) != len(days):
         raise ValueError(f"one granule list per date: {len(granules)} for {len(days)} date(s)")
 
-    whens = _batch_times(days, chunks, roi.height, roi.width)
-    day_ds = days[0][0]  # schema donor for seeding; every date shares the store's schema
-    date_str = str(whens[0])[:10]
+    target = MosaicTarget(
+        path=store_path,
+        roi=roi,
+        manifest=manifest,
+        tile_id=tile_id,
+        crs=crs,
+        chunks=chunks,
+        get_credentials=get_credentials,
+        s3_region=s3_region,
+    )
+    whens: list[np.datetime64] = []
+    for day_ds, windows in days:
+        if day_ds.sizes["time"] != 1:
+            raise ValueError(f"write_days_windows writes one date per entry; got time size {day_ds.sizes['time']}")
+        _check_aligned(windows, target)
+        whens.append(np.asarray(day_ds.time.values, dtype="datetime64[ns]")[0])
+    _check_increasing(whens)
 
-    # Seed with an EMPTY time axis so the first date takes the same atomic append+windows
-    # commit as every other date. Seeding times=[when] would commit the date BEFORE its
-    # pixels: a crash between the two leaves an all-fill timestep that get_existing_dates
-    # reports as ingested, so the retry hits the duplicate-date guard and the STAC dedupe
-    # filters the date forever. Existence is probed on the repo, not the (possibly empty) axis.
-    needs_seed = False
-    try:
-        # Probe the ROOT GROUP, not just the repo: _create_repo creates the repo before
-        # create_empty_store writes and commits the schema, so a crash in between leaves a
-        # rootless repo. Probing the repo alone would find it, skip seeding, and leave every
-        # retry failing to open the missing group — wedged forever. (Same failure the
-        # global-store seeder hit; see its GroupNotFoundError handling.)
-        open_store_as_zarr_group(store_path, get_credentials=get_credentials, region=s3_region)
-    except icechunk.IcechunkError as exc:
-        # ONLY genuine absence means "seed me". Treating every IcechunkError as absence sends
-        # an auth failure, a throttle, a timeout or real corruption into the create path,
-        # where it resurfaces as a dirty-prefix CorruptedStoreError, masking the real cause
-        # and defeating the write retry's ability to report it.
-        if not is_missing_repo(exc):
-            raise
-        needs_seed = True
-    except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
-        needs_seed = True
-
-    if needs_seed:
-        create_empty_store(
-            store_path,
-            roi=roi,
-            times=np.array([], dtype="datetime64[ns]"),
-            var_dtypes={str(v): day_ds[v].dtype for v in day_ds.data_vars},
-            tile_id=tile_id,
-            crs=crs,
-            chunks=chunks,
-            baselines={},  # merged per date below, exactly like the append path
-            manifest=manifest,
-            granule_list=granules is not None,
-            # Seed through a repo opened with THIS call's credentials/region. Letting
-            # create_empty_store open its own would use the default storage config, so the
-            # probe above and every write below would honour a callback or a non-default
-            # region while the one-time seed silently did not, failing the first cropped date
-            # of any such deployment.
-            #
-            # open_or_create, NOT create: the probe above fires alike for a MISSING repo and
-            # an existing-but-ROOTLESS one (GroupNotFoundError subclasses FileNotFoundError).
-            # Creating unconditionally would hit Icechunk's clean-prefix rule on the rootless
-            # case and raise CorruptedStoreError on every retry — wedging exactly the crash
-            # window this recovery exists for.
-            repo=open_or_create_repo(store_path, get_credentials=get_credentials, region=s3_region)[0],
-        )
-
-    total_windows = sum(len(w) for _, w in days)
-    if len(days) == 1:
-        # A stable interface: commit-cadence tooling and log queries parse `date <iso>:` out
-        # of snapshot messages.
-        message = f"date {date_str}: {total_windows} live window(s)"
-    else:
-        message = f"dates {date_str}..{str(whens[-1])[:10]} ({len(days)} dates): {total_windows} live window(s)"
+    donor = days[0][0]  # every date shares the store's schema
+    _seed_if_missing(target, {str(v): donor[v].dtype for v in donor.data_vars}, granule_list=granules is not None)
 
     with batched_region_writes(
         store_path,
-        message=message,
+        message=_batch_message(whens, f"{sum(len(w) for _, w in days)} live window(s)"),
         get_credentials=get_credentials,
         s3_region=s3_region,
     ) as batch:
-        mixed = manifest.validate_against(extract_manifest(dict(batch.group.attrs)), store_path) if manifest else []
-        # Slots are appended for every date up front — the session sees its own uncommitted
-        # resizes, so each date's windows write into its own index. Appends and windows land
-        # in the ONE commit together, preserving the no-date-before-its-pixels invariant at
-        # batch granularity.
-        writes: list[tuple[xr.Dataset, list[tuple[int, int, int, int]], int, list[str]]] = []
-        for i, ((one_ds, one_windows), when) in enumerate(zip(days, whens, strict=True)):
-            t = batch.append_time_slot(when)
-            if granules is not None:
-                cast("zarr.Array", batch.group[GRANULES_ARRAY])[t] = granules[i]
-            drop = [c for c in ("time", "northing", "easting") if c in one_ds.coords]
-            writes.append((one_ds, one_windows, t, drop))
-        attrs = batch.group.attrs
-        merged = dict(cast("dict", attrs.get("baselines_applied", {})))
-        merged.update(baselines)
-        attrs["baselines_applied"] = merged
-        attrs["doy"] = list(cast("list", attrs.get("doy", []))) + compute_doy(np.array(whens)).tolist()
-        attrs["last_appended"] = utcnow_iso()
-        if store_attrs:
-            attrs.update(store_attrs)
-        if mixed:
-            # Same commit as the dates it describes; a union, since one resume writes many.
-            prior = cast("list", attrs.get(MIXED_CODE_IDENTITIES_ATTR, []))
-            attrs[MIXED_CODE_IDENTITIES_ATTR] = sorted(set(prior) | set(mixed))
+        slots = _append_slots(batch, target, _SlotRecord(whens, baselines, granules, store_attrs))
+        writes: list[tuple[xr.Dataset, list[tuple[int, int, int, int]], int, list[str]]] = [
+            (one_ds, one_windows, t, [c for c in ("time", "northing", "easting") if c in one_ds.coords])
+            for (one_ds, one_windows), t in zip(days, slots, strict=True)
+        ]
         if parallel_windows and _write_windows_overlapped(batch.session, writes):
             return  # normal context exit: the batched commit below still runs
         for one_ds, one_windows, t, drop in writes:
@@ -1829,6 +1881,122 @@ def write_days_windows(
                     window[1],
                     time.monotonic() - window_started,
                 )
+
+
+class BlockRunner(Protocol):
+    """Runs a module-level function over payloads in worker processes; ``ingest.block_pool.BlockPool`` is one."""
+
+    def run(self, fn: Callable[[Any], Any], payloads: Iterable[Any]) -> Iterator[Any]:
+        """Yield each payload's result as it finishes, in any order."""
+        ...
+
+
+@dataclass(frozen=True)
+class BlockWrite:
+    """One block of one date: where it goes, and what the worker reads it from."""
+
+    window: tuple[int, int, int, int]
+    """``(y0, y1, x0, x1)``. Aligned to the store's chunks, and shared with no other block of the date."""
+    source: Any
+    """Picklable. Handed to the batch's ``read`` in the worker."""
+    cost: float = 0.0
+    """Relative time to read. A batch starts its costliest blocks first, since it ends with its slowest."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class DayBlocks:
+    """One date's blocks and its record. A chunk no block covers stays fill, and is not stored."""
+
+    date: str
+    dtypes: Mapping[str, np.dtype]
+    """Every variable the blocks yield, in the order the store is to hold them."""
+    blocks: Sequence[BlockWrite]
+    baselines: Mapping[str, int]
+    granules: str | None = None
+    """The provenance granule list. Every date of a batch has one, or none does."""
+
+
+def _write_block(job: tuple[Callable[[Any], Iterable[tuple[str, np.ndarray]]], bytes, int, BlockWrite]) -> Any:  # noqa: ANN401 — a ForkSession
+    """Worker body: read one block and store it in a fork of the batch's session, which it returns."""
+    read, fork_bytes, t_index, block = job
+    fork = pickle.loads(fork_bytes)
+    store = RegionWriteBatch(fork)
+    y0, y1, x0, x1 = block.window
+    for name, pixels in read(block.source):
+        store.write_window(t_index, slice(y0, y1), slice(x0, x1), {name: pixels})
+    return fork
+
+
+def _check_dtypes(days: Sequence[DayBlocks], group: zarr.Group) -> None:
+    """Refuse a date whose variables differ from the store's: zarr would cast the pixels without a word."""
+    for day in days:
+        for name, dtype in day.dtypes.items():
+            held = cast("zarr.Array", group[name]).dtype
+            if held != dtype:
+                raise ValueError(f"{day.date}: {name} is {dtype}, and the store holds it as {held}")
+
+
+def write_days_blocks(
+    target: MosaicTarget,
+    days: Sequence[DayBlocks],
+    pool: BlockRunner,
+    read: Callable[[Any], Iterable[tuple[str, np.ndarray]]],
+    *,
+    store_attrs: Mapping[str, Any] | None = None,
+) -> None:
+    """Write one or more dates into a mosaic store, block by block in ``pool``, in ONE commit.
+
+    ``read`` is a module-level function. In a worker, it takes a block's ``source`` and yields each
+    variable's finished pixels, which are stored as they arrive, so a worker holds one variable at a
+    time. No pixel passes through this process: it sends each worker a fork of one session, and gets
+    back the fork with the references to what was stored.
+
+    One session and one commit for the batch, because each date's append resizes the time axis, and
+    sessions forked from one snapshot would conflict on that. A failure therefore commits none of the
+    dates, and the retry starts from the last committed state. Dates must strictly increase: their
+    append order IS the time axis's order.
+
+    A missing store is seeded, and the slots, attributes and granule lists recorded, exactly as
+    :func:`write_days_windows` does it. ``store_attrs`` merge into the root attributes in the same
+    commit.
+    """
+    if not days:
+        return  # a commit recording nothing would be noise
+    listed = [day.granules for day in days if day.granules is not None]
+    if listed and len(listed) != len(days):
+        raise ValueError(f"one granule list per date: {len(listed)} for {len(days)} date(s)")
+    whens: list[np.datetime64] = [np.datetime64(day.date, "ns") for day in days]
+    _check_increasing(whens)
+    _check_aligned((block.window for day in days for block in day.blocks), target)
+
+    _seed_if_missing(target, days[0].dtypes, granule_list=bool(listed))
+    baselines = {k: v for day in days for k, v in day.baselines.items()}
+    n_blocks = sum(len(day.blocks) for day in days)
+    started, merge_s = time.monotonic(), 0.0
+    with batched_region_writes(
+        target.path,
+        message=_batch_message(whens, f"{n_blocks} block(s)"),
+        get_credentials=target.get_credentials,
+        s3_region=target.s3_region,
+    ) as batch:
+        _check_dtypes(days, batch.group)
+        slots = _append_slots(batch, target, _SlotRecord(whens, baselines, listed or None, store_attrs))
+        jobs = [(t, block) for t, day in zip(slots, days, strict=True) for block in day.blocks]
+        jobs.sort(key=lambda job: -job[1].cost)
+        # Forked once, after the slots exist, and pickled once: every block's changes are to chunks no
+        # other block touches, so all of them merge into the one session.
+        fork = pickle.dumps(batch.session.fork()) if jobs else b""
+        for written in pool.run(_write_block, ((read, fork, t, block) for t, block in jobs)):
+            merging = time.monotonic()
+            batch.session.merge(written)
+            merge_s += time.monotonic() - merging
+    logger.debug(
+        "Block write: %d block(s) across %d date(s) in %.1fs, %.1fs of it merging",
+        n_blocks,
+        len(days),
+        time.monotonic() - started,
+        merge_s,
+    )
 
 
 def write_dataset(

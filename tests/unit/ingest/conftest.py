@@ -1,10 +1,13 @@
 """Fixtures shared by the ingest subject's tests."""
 
 import numpy as np
+import pystac
 import pytest
 import zarr
 
+from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.ingest import live_windows, opera_query, provenance, s1_roi
+from tests.unit.source_rasters import EAST, GRID, HARMONISED, NORTH, RAW, S1, S2, SIZE, stac_item, write_raster
 
 
 @pytest.fixture
@@ -45,3 +48,62 @@ def mask_store(tmp_path):
         return path
 
     return write
+
+
+@pytest.fixture
+def optical_day(tmp_path, monkeypatch) -> list[pystac.Item]:
+    """Three overlapping tiles from two producers: one raw, owed the offset, and two harmonised.
+
+    The last declares no reflectance dtype, as an item need not. odc takes the day's dtype from the
+    first, so a block only the last one reaches must still come back as uint16.
+    """
+    rng = np.random.default_rng(0)
+    bands = PROVIDERS[S2["provider"]].collections[S2["collection"]].bands
+    items, buckets = [], {}
+    for i, (dx, dy, bucket, tile) in enumerate(
+        [(0, 0, RAW, "33TWN"), (600, 0, HARMONISED, "33TXN"), (0, -500, HARMONISED, "33TWM")]
+    ):
+        x0, y1 = EAST + dx, NORTH + dy
+        hrefs = {}
+        for band in bands:
+            dn = rng.integers(1, 9000, (SIZE, SIZE), dtype=np.uint16)
+            dn[rng.random(dn.shape) < 0.1] = 0  # holes the next source in the fuse fills
+            hrefs[band] = write_raster(tmp_path / f"{i}_{band}.tif", dn, x0, y1, 0)
+        scl = rng.integers(0, 12, (SIZE, SIZE), dtype=np.uint8)
+        hrefs["scl"] = write_raster(tmp_path / f"{i}_scl.tif", scl, x0, y1, 0)
+        buckets.update(dict.fromkeys(hrefs.values(), bucket))
+        items.append(
+            stac_item(
+                f"S2A_{tile}_20240615_0_L2A",
+                hrefs,
+                x0,
+                y1,
+                {"scl": "uint8"} if i == 2 else {**dict.fromkeys(bands, "uint16"), "scl": "uint8"},
+                **{"s2:processing_baseline": "05.10", "eo:cloud_cover": 10.0 * i, "grid:code": f"MGRS-{tile}"},
+            )
+        )
+    # A local file addresses no bucket, so only the href-to-bucket step is stubbed.
+    monkeypatch.setattr("tessera_embeddings.ingest.stac.asset_bucket", buckets.get)
+    return items
+
+
+@pytest.fixture
+def radar_day(tmp_path) -> list[pystac.Item]:
+    rng = np.random.default_rng(1)
+    items = []
+    for i, (dx, dy) in enumerate([(0, 0), (500, -300)]):
+        hrefs = {}
+        for band in PROVIDERS[S1["provider"]].collections[S1["collection"]].bands:
+            amplitude = rng.gamma(2.0, 0.1, (SIZE, SIZE)).astype(np.float32)
+            amplitude[rng.random(amplitude.shape) < 0.1] = np.nan
+            amplitude[0, :5] = 0
+            hrefs[band] = write_raster(tmp_path / f"{i}_{band}.tif", amplitude, EAST + dx, NORTH + dy, np.nan)
+        items.append(stac_item(f"OPERA_L2_RTC-S1_T{i}", hrefs, EAST + dx, NORTH + dy))
+    return items
+
+
+@pytest.fixture
+def roi_mask() -> np.ndarray:
+    h, w = GRID.shape.yx
+    yy, xx = np.mgrid[:h, :w]
+    return (yy - h / 2) ** 2 + (xx - w / 2) ** 2 < (0.48 * w) ** 2

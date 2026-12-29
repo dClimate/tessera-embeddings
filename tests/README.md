@@ -111,7 +111,9 @@ A few older tests still read source (in `test_roi_mask.py` and `test_terminal_ho
 `run_forked`'s spawn pool with an in-process pool that still pickles every payload, because a
 spawned child re-imports the package on every assemble ([ADR 041](../context_docs/decisions/041-unit-tests-run-the-forked-writer-in-threads.md)).
 Mark a test `@pytest.mark.real_fork_pool` when its subject is the process boundary itself; two
-tests carry it today.
+tests carry it today. The ingest's block pool has the same kind of stand-in, passed in rather than
+patched (`tests/unit/in_process_pool.py`); `test_block_pool.py` and one test in
+`test_block_write_parity.py` start real processes.
 
 ## Fixtures
 

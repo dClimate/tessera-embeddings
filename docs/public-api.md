@@ -104,7 +104,9 @@ rather than re-exported from the top-level package:
   ones need the `aws` extra. See `profiling/README.md`.
 - `tessera_embeddings.storage` — Icechunk/Zarr store management:
   `zarr_store` (open / create / append / batched region-write / windowed
-  per-date batch — `write_day_windows`, the cropped-ingest write path) and
+  per-date batch — `write_day_windows`, the cropped-ingest write path / the same
+  batch written block by block from a process pool — `write_days_blocks`, with
+  `MosaicTarget`, `DayBlocks` and `BlockWrite`) and
   `empty_store` (all-fill store seeding — `create_empty_store`,
   `create_empty_store_from_coords`, `VarSpec`) and `time_axis` (how a store
   encodes its time axis — `TIME_ENCODING`, `read_time_values`, `time_index_of`,

@@ -10,7 +10,6 @@ timestamps aside).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import pickle
 
@@ -24,14 +23,14 @@ import zarr
 from affine import Affine
 from icechunk.dask import session_merge_reduction
 from odc.geo.geobox import GeoBox
-from zarr.core.buffer import default_buffer_prototype
 
 import tessera_embeddings.storage.zarr_store as zs
 from tessera_embeddings.config.ingest import PROVENANCE_VERSION, SOURCE_INDEX_VAR
 from tessera_embeddings.ingest import roi
 from tessera_embeddings.ingest.roi import read_roi_mask
 from tessera_embeddings.storage.manifest import IngestManifest
-from tessera_embeddings.storage.zarr_store import open_repo, open_store, write_days_windows
+from tessera_embeddings.storage.zarr_store import open_store, write_days_windows
+from tests.unit.store_contents import contents
 
 SIZE = 40  # 20 store chunks a side at 2 px, so the merge tree has more than one level at any fan-in
 CHUNKS = {"time": 1, "northing": 2, "easting": 2}
@@ -78,21 +77,6 @@ def _write(store: str, roi_path: str, provenance: bool, read_mask) -> None:
     )
 
 
-def _contents(store_path: str) -> tuple[dict[str, bytes], dict]:
-    """Every key's raw bytes, and the root metadata with its write timestamps dropped."""
-    store = open_repo(store_path).readonly_session(branch="main").store
-
-    async def read() -> dict[str, bytes]:
-        proto = default_buffer_prototype()
-        return {k: (await store.get(k, prototype=proto)).to_bytes() async for k in store.list()}
-
-    raw = asyncio.run(read())
-    root = json.loads(raw.pop("zarr.json"))
-    for stamp in ("created_at", "last_appended"):
-        root["attributes"].pop(stamp)
-    return raw, root
-
-
 @pytest.fixture
 def roi_path(tmp_path) -> str:
     path = str(tmp_path / "roi.zarr")
@@ -122,7 +106,7 @@ def test_overlapped_write_is_byte_identical_to_the_code_it_replaced(tmp_path, mo
         _write(old, roi_path, provenance, _reference_mask)
     assert merges == ["new", "old"]
 
-    (new_raw, new_root), (old_raw, old_root) = _contents(new), _contents(old)
+    (new_raw, new_root), (old_raw, old_root) = contents(new), contents(old)
     assert sorted(new_raw) == sorted(old_raw)
     assert [k for k in new_raw if new_raw[k] != old_raw[k]] == []
     assert new_root == old_root

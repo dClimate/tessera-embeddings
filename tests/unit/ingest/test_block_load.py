@@ -7,139 +7,18 @@ resampled and a block that clipped or resampled against anything but the whole g
 
 from __future__ import annotations
 
-import pathlib
 import pickle
 
 import numpy as np
-import pystac
 import pytest
-import rasterio
 from odc.geo.geobox import GeoBox
-from pyproj import Transformer
-from rasterio.transform import from_origin
 
 from tessera_embeddings.config.ingest import SOURCE_INDEX_VAR
-from tessera_embeddings.config.providers import PROVIDERS
 from tessera_embeddings.ingest import block_load
 from tessera_embeddings.ingest.block_load import SCL, BlockSpec, blocks_in, count_valid, plan_day, read_block, scl_valid
 from tessera_embeddings.ingest.stac import HeterogeneousProducerError, load_stac_items
 from tessera_embeddings.ingest.transforms import amplitude_to_db
-
-UTM = "EPSG:32633"
-EAST, NORTH = 500_000.0, 5_000_000.0
-RES, SIZE = 20, 48  # one source tile: 960 m
-CHUNK = 32
-RAW, HARMONISED = "sentinel-s2-l2a", "sentinel-cogs"
-
-S2 = {"provider": "earth-search", "collection": "sentinel-2-l2a", "extra_bands": ["scl"]}
-S1 = {"provider": "cmr-asf", "collection": "opera-rtc-s1"}
-
-#: A grid rotated against the sources' (another projection), 5 by 4 blocks with a short last row.
-GRID = GeoBox.from_bbox((EAST - 100, NORTH - 1500, EAST + 1180, NORTH + 40), UTM, resolution=10).to_crs("EPSG:3035")
-
-
-def _raster(path: pathlib.Path, pixels: np.ndarray, x0: float, y1: float, nodata: float) -> str:
-    with rasterio.open(
-        path, "w", driver="GTiff", height=SIZE, width=SIZE, count=1, dtype=pixels.dtype, crs=UTM,
-        nodata=nodata, transform=from_origin(x0, y1, RES, RES),
-    ) as dst:  # fmt: skip
-        dst.write(pixels, 1)
-    return str(path)
-
-
-def _item(
-    iid: str, hrefs: dict[str, str], x0: float, y1: float, dtypes: dict[str, str] | None = None, **props: object
-) -> pystac.Item:
-    to_wgs = Transformer.from_crs(UTM, "EPSG:4326", always_xy=True)
-    ring = [(x0, y1), (x0 + RES * SIZE, y1), (x0 + RES * SIZE, y1 - RES * SIZE), (x0, y1 - RES * SIZE), (x0, y1)]
-    lonlat = [list(to_wgs.transform(*p)) for p in ring]
-    lons, lats = zip(*lonlat, strict=True)
-    return pystac.Item.from_dict(
-        {
-            "type": "Feature",
-            "stac_version": "1.0.0",
-            "id": iid,
-            "geometry": {"type": "Polygon", "coordinates": [lonlat]},
-            "bbox": [min(lons), min(lats), max(lons), max(lats)],
-            "properties": {
-                "datetime": "2024-06-15T12:00:00Z",
-                "proj:epsg": 32633,
-                "proj:shape": [SIZE, SIZE],
-                "proj:transform": [RES, 0, x0, 0, -RES, y1, 0, 0, 1],
-                **props,
-            },
-            "links": [],
-            "assets": {
-                k: {
-                    "href": h,
-                    "type": "image/tiff",
-                    "roles": ["data"],
-                    **({"raster:bands": [{"data_type": dtypes[k], "nodata": 0}]} if dtypes and k in dtypes else {}),
-                }
-                for k, h in hrefs.items()
-            },
-            "stac_extensions": [],
-        }
-    )  # fmt: skip
-
-
-@pytest.fixture
-def optical_day(tmp_path, monkeypatch) -> list[pystac.Item]:
-    """Three overlapping tiles from two producers: one raw, owed the offset, and two harmonised.
-
-    The last declares no reflectance dtype, as an item need not. odc takes the day's dtype from the
-    first, so a block only the last one reaches must still come back as uint16.
-    """
-    rng = np.random.default_rng(0)
-    bands = PROVIDERS[S2["provider"]].collections[S2["collection"]].bands
-    items, buckets = [], {}
-    for i, (dx, dy, bucket, tile) in enumerate(
-        [(0, 0, RAW, "33TWN"), (600, 0, HARMONISED, "33TXN"), (0, -500, HARMONISED, "33TWM")]
-    ):
-        x0, y1 = EAST + dx, NORTH + dy
-        hrefs = {}
-        for band in bands:
-            dn = rng.integers(1, 9000, (SIZE, SIZE), dtype=np.uint16)
-            dn[rng.random(dn.shape) < 0.1] = 0  # holes the next source in the fuse fills
-            hrefs[band] = _raster(tmp_path / f"{i}_{band}.tif", dn, x0, y1, 0)
-        scl = rng.integers(0, 12, (SIZE, SIZE), dtype=np.uint8)
-        hrefs[SCL] = _raster(tmp_path / f"{i}_scl.tif", scl, x0, y1, 0)
-        buckets.update(dict.fromkeys(hrefs.values(), bucket))
-        items.append(
-            _item(
-                f"S2A_{tile}_20240615_0_L2A",
-                hrefs,
-                x0,
-                y1,
-                {SCL: "uint8"} if i == 2 else {**dict.fromkeys(bands, "uint16"), SCL: "uint8"},
-                **{"s2:processing_baseline": "05.10", "eo:cloud_cover": 10.0 * i, "grid:code": f"MGRS-{tile}"},
-            )
-        )
-    # A local file addresses no bucket, so only the href-to-bucket step is stubbed.
-    monkeypatch.setattr("tessera_embeddings.ingest.stac.asset_bucket", buckets.get)
-    return items
-
-
-@pytest.fixture
-def radar_day(tmp_path) -> list[pystac.Item]:
-    rng = np.random.default_rng(1)
-    items = []
-    for i, (dx, dy) in enumerate([(0, 0), (500, -300)]):
-        hrefs = {}
-        for band in PROVIDERS[S1["provider"]].collections[S1["collection"]].bands:
-            amplitude = rng.gamma(2.0, 0.1, (SIZE, SIZE)).astype(np.float32)
-            amplitude[rng.random(amplitude.shape) < 0.1] = np.nan
-            amplitude[0, :5] = 0
-            hrefs[band] = _raster(tmp_path / f"{i}_{band}.tif", amplitude, EAST + dx, NORTH + dy, np.nan)
-        items.append(_item(f"OPERA_L2_RTC-S1_T{i}", hrefs, EAST + dx, NORTH + dy))
-    return items
-
-
-@pytest.fixture
-def roi_mask() -> np.ndarray:
-    h, w = GRID.shape.yx
-    yy, xx = np.mgrid[:h, :w]
-    return (yy - h / 2) ** 2 + (xx - w / 2) ** 2 < (0.48 * w) ** 2
+from tests.unit.source_rasters import CHUNK, EAST, GRID, NORTH, S1, S2, UTM
 
 
 def _whole(shape: tuple[int, int]) -> list[tuple[int, int, int, int]]:
