@@ -12,6 +12,8 @@ adds:
 * **An end to every wait.** A pool that finishes nothing for ``stall_timeout_s`` is killed, as is one
   that lost a process. It is rebuilt once, for the caller's retry; the second loss is final. A worker
   whose starting process was killed exits by itself.
+* **Memory that stays bounded.** Workers keep the memory they free, and over hundreds of dates what they
+  hold creeps up. Past ``restart_above_gib`` a process, new workers replace them, between two runs.
 * **Credentials that stay current.** Hundreds of processes asking a token service at once are refused,
   so the starting process keeps the credential and each block takes the current one along
   (:meth:`BlockPool.lending`).
@@ -86,6 +88,11 @@ WORKER_ENV = {
 #: choice as the assembly's :data:`~tessera_embeddings.storage.shard_writer.FORK_STALL_TIMEOUT_S`:
 #: far past the slowest block, whose every read may be retried, because erring long costs little.
 STALL_TIMEOUT_S = 1800.0
+
+#: GiB held per worker, on average, past which the pool restarts them. With a zone-year's 288 optical
+#: workers at it, and its radar workers where they level off, the three legs hold about 300 GiB: under 90%
+#: of their 340 GiB container, which leaves room for the few workers that briefly need several times that.
+RESTART_ABOVE_GIB = 0.78
 
 #: How long the slowest worker may take to start and import the package.
 _START_TIMEOUT_S = 300.0
@@ -223,6 +230,7 @@ class BlockPool:
 
     processes: int
     stall_timeout_s: float = STALL_TIMEOUT_S
+    restart_above_gib: float = RESTART_ABOVE_GIB
     env: dict[str, str] = field(default_factory=lambda: dict(WORKER_ENV))
     _executor: ProcessPoolExecutor | None = field(default=None, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -306,7 +314,7 @@ class BlockPool:
         """
         # Not the finished ones still waiting for their caller: no process is working on those.
         submitted = sum(not block.done() for run in tuple(self._in_flight.values()) for block in tuple(run))
-        held = sum(_private_bytes(p) for p in (psutil.Process(), *psutil.Process().children()))
+        held = _private_bytes(psutil.Process()) + _held_by_workers()
         return (
             f"Block pool: busy={min(submitted, self.processes)}/{self.processes} "
             f"queued={max(submitted - self.processes, 0)} blocks/s={blocks / seconds:.2f} "
@@ -330,6 +338,22 @@ class BlockPool:
                     logger.error("Block pool lost again (%s); not replacing it", why)
         return PoolLostError(f"the block pool was lost: {why}")
 
+    def _restart_if_grown(self) -> None:
+        """Replace the workers if they hold too much and no run is using them. Call with the lock held.
+
+        Not a loss: nothing was in flight. When one batch is written and the next prepared, whichever run
+        comes first finds the pool idle, so waiting for such a moment costs a batch at most.
+        """
+        if self._executor is None or self._in_flight:
+            return
+        held = _held_by_workers() / 2**30
+        if held <= self.restart_above_gib * self.processes:
+            return
+        logger.info("Block pool: restarting its %d workers, which hold %.1f GiB", self.processes, held)
+        executor, self._executor = self._executor, None
+        terminate_pool(executor)
+        self._executor = self._start()
+
     def run(
         self, fn: Callable[[Any], Any], payloads: Iterable[Any], *, max_in_flight: int | None = None
     ) -> Iterator[Any]:
@@ -345,15 +369,16 @@ class BlockPool:
                 gets a new pool.
             PoolClosedError: there is no pool, and there will not be one.
         """
+        running: set[Future] = set()
         with self._lock:
+            self._restart_if_grown()
             executor = self._executor
-        if executor is None:
-            raise PoolClosedError("the block pool is closed, or was lost twice")
+            if executor is None:
+                raise PoolClosedError("the block pool is closed, or was lost twice")
+            self._in_flight[id(running)] = running
         limit = max_in_flight or 2 * self.processes
         queue = iter(payloads)
-        running: set[Future] = set()
         failure: BaseException | None = None
-        self._in_flight[id(running)] = running
         try:
             while True:
                 if failure is None:
@@ -414,6 +439,11 @@ class BlockPool:
             return [future.result() for future in done if not future.cancelled()]
         except BrokenProcessPool as exc:
             raise self._lose(executor, "a worker process died") from exc
+
+
+def _held_by_workers() -> int:
+    """The memory this process's children hold, libraries they share left out."""
+    return sum(map(_private_bytes, psutil.Process().children()))
 
 
 def _private_bytes(process: psutil.Process) -> int:
