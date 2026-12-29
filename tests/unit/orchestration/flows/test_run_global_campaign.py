@@ -821,45 +821,21 @@ def test_dpl_routes_only_when_branch_is_a_real_slug() -> None:
     assert mod._dpl("flow/name", "x") == "flow/name-x"
 
 
-def _ingest_deployments(branch: str | None) -> dict:
-    """The S1/S2 grandchild refs one ingest dispatch carries, as the chained fill builds it."""
-    return mod._ingest_dispatch_params(
-        "33N",
-        2025,
-        paths=_PATHS,
-        mask_name="global",
-        s1_orbit="both",
-        ingest_settings=mod.IngestSettings(),
-        allow_partial_window=False,
-        branch=branch,
-    )["deployments"]
-
-
 @pytest.mark.parametrize(("branch", "suffix"), [(None, ""), ("global-tessera", "-global-tessera")])
 def test_branch_routes_every_derived_ref(wired, branch, suffix):
-    """No branch keeps every child ref — direct AND grandchild — at its unsuffixed production
-    default. A slug routes the fill, the ingest, AND the S1/S2 grandchildren that
-    ingest_zone_year dispatches (the ones that used to 404).
-    """
+    """No branch keeps every child ref at its unsuffixed production default; a slug routes the fill and the ingest."""
     _campaign(branch=branch)
     dep, params = _dep(wired, "fill-zones-sequential")
     assert dep == f"fill-zones-sequential/fill-zones-sequential{suffix}"
     assert params["ingest_deployment"] == f"ingest-zone-year/ingest-zone-year{suffix}"
-    assert _ingest_deployments(params["branch"]) == {
-        "ingest_s1_roi_sar": f"ingest_s1_roi_sar/ingest-s1-roi-sar{suffix}",
-        "ingest_s2_roi_reflectance": f"ingest_s2_roi_reflectance/ingest-s2-roi-reflectance{suffix}",
-    }
 
 
-def test_explicit_direct_ref_is_verbatim_but_grandchildren_still_route(wired):
-    """Precedence: an explicit fill/ingest ref is used verbatim (never re-suffixed),
-    yet the S1/S2 grandchildren still follow `branch` — they have no explicit knob.
-    """
+def test_an_explicit_ref_is_verbatim(wired):
+    """An explicit fill or ingest ref is never re-suffixed by `branch`."""
     _campaign(branch="b", chained_fill_deployment="custom/fill", ingest_deployment="custom/ingest")
     dep, params = _dep(wired, "custom/fill")
     assert dep == "custom/fill"  # not custom/fill-b
     assert params["ingest_deployment"] == "custom/ingest"
-    assert _ingest_deployments(params["branch"])["ingest_s1_roi_sar"].endswith("-b")
 
 
 @pytest.mark.parametrize(

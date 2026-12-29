@@ -747,7 +747,6 @@ def fill_zones_sequential_flow(
     idle_timeout_minutes: int = 10,
     ingest: bool = True,
     ingest_deployment: str = "ingest-zone-year/ingest-zone-year",
-    branch: str | None = None,
     look_ahead: int = 2,
     inference_start_delay_minutes: float = 0.0,
     max_retained_failures: int = 100,
@@ -852,10 +851,6 @@ def fill_zones_sequential_flow(
             inference (default). False = mosaics exist upstream.
         ingest_deployment: ``flow-name/deployment-name`` of the ingest deployment (already
             branch-resolved by the campaign driver, if any).
-        branch: Route the S1/S2 ingest grandchildren dispatched by each cell's
-            ``ingest_zone_year`` to their branch-scoped deployments (see
-            :func:`run_global_campaign._dpl`). ``None`` (default) = unsuffixed prod refs; the
-            direct ``ingest_deployment`` above is resolved by the caller.
         inference_pause_gate: Prefect global concurrency limit READ as a pause flag for
             inference — zero means paused, any positive value means run. Read, never acquired,
             so it holds no slot and needs no lease. While it reads zero this cluster lands the
@@ -1373,7 +1368,6 @@ def fill_zones_sequential_flow(
         allow_partial_window=allow_partial_window,
         allow_ingest_code_mismatch=allow_ingest_code_mismatch,
         s3_region=s3_region,
-        branch=branch,
         update=update,
     )
 

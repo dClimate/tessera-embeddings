@@ -16,6 +16,7 @@ from typing import Any
 from prefect import flow, get_run_logger
 
 from tessera_embeddings.ingest.auth import get_s3_credentials
+from tessera_embeddings.ingest.block_pool import watch_parent
 from tessera_embeddings.ingest.s1_roi import S1Orbit
 from tessera_embeddings.orchestration.prefect.tasks.ingest import process_roi_sar
 
@@ -78,6 +79,7 @@ def ingest_s1_roi_sar(
     Returns:
         ``SarIngestResult`` serialised as a dict.
     """
+    watch_parent()  # a zone-year runs this flow in a child process, which must not outlive it
     log = get_run_logger()
     log.info("Starting ingest_s1_roi_sar for %s (orbit=%s)", roi_zarr_path, orbit)
 

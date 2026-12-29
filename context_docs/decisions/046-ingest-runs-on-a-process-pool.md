@@ -58,8 +58,9 @@ both resuming to an identical store.
   and one DNS limit, and both refused a box that asked naively. One process resolves the role for all of
   them (`shared_role_credentials`), keeps every source token (`BlockPool.lending`), and retried reads look
   their host up again.
-- **A leg's failure domain is its container**, and several legs' is their machine. Each resumes from its last
-  commit.
+- **A zone-year is one container.** `ingest_zone_year` runs its optical and radar legs as child processes, so they
+  always share a machine and there is one job to place or recover. Losing the container stops all three, and each
+  resumes from its last commit. Packing legs of different zone-years onto machines was estimated to cost no less.
 - **A killed flow leaves nothing to sweep.** Its workers exit when it dies, so there is no teardown hook.
 - **Planning uses five private odc-stac functions.** The version bounds cover them; the block parity tests
   say whether an upgrade moved them.

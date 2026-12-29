@@ -19,12 +19,16 @@ together delivers the transition twice.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any
 
+from prefect import Flow
 from prefect.client.orchestration import get_client
-from prefect.states import Cancelling, StateType
+from prefect.client.schemas.objects import FlowRun, State
+from prefect.flow_engine import run_flow_in_subprocess
+from prefect.states import Cancelled, Cancelling, Crashed, Pending, StateType
 
 #: Runs fetched per page when sweeping children by tag. Prefect's server-side default is 200;
 #: asking explicitly is what makes "a short page means the last page" true.
@@ -52,11 +56,38 @@ def child_run_tag(prefix: str, flow_run_id: object) -> str | None:
     return f"{prefix}:{flow_run_id}" if flow_run_id else None
 
 
-def make_child_cancel_hook(prefix: str, what: str) -> Callable[..., None]:
+async def run_in_own_process(child: Flow, *, parameters: dict[str, Any], tags: list[str] | None) -> FlowRun:
+    """Run ``child`` in a process of its own on this machine, and return its settled flow run.
+
+    The run is recorded like a dispatched one, so its logs, state and duration read the same. No worker
+    manages it, though: a process that dies without reporting is marked crashed here, and one still going
+    when the caller is cancelled is killed. ``child`` must end itself if this process is killed
+    (:func:`tessera_embeddings.ingest.block_pool.watch_parent`).
+    """
+    async with get_client() as client:
+        flow_run = await client.create_flow_run(child, parameters=parameters, tags=tags, state=Pending())
+    process = run_flow_in_subprocess(child, flow_run=flow_run, parameters=parameters)
+    try:
+        await asyncio.to_thread(process.join)
+    finally:
+        process.kill()
+    async with get_client() as client:  # a new one: a leg outlives any idle connection
+        settled = await client.read_flow_run(flow_run.id)
+        if settled.state is None or not settled.state.is_final():
+            crashed: State = Crashed(message=f"its process ended with exit code {process.exitcode}")
+            await client.set_flow_run_state(flow_run.id, crashed, force=True)
+            settled = await client.read_flow_run(flow_run.id)
+    return settled
+
+
+def make_child_cancel_hook(prefix: str, what: str, *, own_process: bool = False) -> Callable[..., None]:
     """A cancellation/crash hook that cancels live children tagged with ``prefix``.
 
     ``what`` names the children in log messages ("child ingest run", "campaign child run") — the
     operator reading a cancelled run's logs needs to know which fleet was swept.
+
+    ``own_process`` is for children started by :func:`run_in_own_process`. They died with the parent and no
+    worker would act on ``Cancelling``, so they go straight to ``Cancelled``.
 
     Returned as ``Callable[..., None]`` rather than a concrete three-argument type: Prefect's
     ``FlowStateHook`` is declared with ``*args, **kwargs``, and a precise signature here fails to
@@ -101,7 +132,7 @@ def make_child_cancel_hook(prefix: str, what: str) -> Callable[..., None]:
                     log.warning("Cancelling %d live %s(s) tagged %r", len(live), what, tag)
                 for r in live:
                     try:
-                        client.set_flow_run_state(r.id, state=Cancelling())
+                        client.set_flow_run_state(r.id, state=Cancelled() if own_process else Cancelling())
                     except Exception:
                         log.warning("Could not cancel %s %s", what, r.id, exc_info=True)
         except Exception:

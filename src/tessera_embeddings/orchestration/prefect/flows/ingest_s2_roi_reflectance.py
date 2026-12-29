@@ -11,6 +11,7 @@ from typing import Any
 
 from prefect import flow, get_run_logger
 
+from tessera_embeddings.ingest.block_pool import watch_parent
 from tessera_embeddings.ingest.roi_processing import DEFAULT_MIN_VALID_COVERAGE
 from tessera_embeddings.ingest.s2_roi import BATCH_BLOCKS_PER_PROCESS
 from tessera_embeddings.orchestration.prefect.tasks.ingest import process_roi_reflectance
@@ -89,6 +90,7 @@ def ingest_s2_roi_reflectance(
         :class:`tessera_embeddings.ingest.s2_roi.IngestResult`).
     """
     # jscpd:ignore-end
+    watch_parent()  # a zone-year runs this flow in a child process, which must not outlive it
     log = get_run_logger()
     log.info("Starting ingest_s2_roi_reflectance for %s", roi_zarr_path)
 

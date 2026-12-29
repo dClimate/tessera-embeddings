@@ -55,8 +55,9 @@ its own share of them.
 
 `ingest_zone_year` sizes its legs from the zone's land (`config.ingest.leg_processes`): 2.4 processes for
 each ingest chunk that holds any, from 30 up to `IngestSettings.max_processes` (288), and
-`s1_process_fraction` (0.15) of that for each radar orbit. They are meant for one
-192-vCPU box holding all three legs of a zone-year, which has not been measured.
+`s1_process_fraction` (0.15) of that for each radar orbit. `ingest_zone_year` runs all three
+legs on its own machine, so the sizes are for one 192-vCPU box holding 374 processes. The CPU time radar frees when it
+finishes goes to S2. Three legs together have not been measured.
 
 ### Chunk alignment
 
