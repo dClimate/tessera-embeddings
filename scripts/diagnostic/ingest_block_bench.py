@@ -10,7 +10,9 @@ the size of a pickled fork and the time spent merging.
 CPU seconds per block at each process count is the memory-bandwidth measurement: the work is the
 same, so a figure that climbs with the count is cores waiting on memory.
 
-``--compare A B`` instead reports the pixels whose values differ between two stores.
+``--compare A B`` instead reports what differs between two stores: pixels, attributes, array layouts,
+granule lists and coordinates. Stores written by two versions of the ingest differ in their recorded code
+identity, which is listed like anything else.
 
 Run from the REPOSITORY ROOT on an in-region box::
 
@@ -362,6 +364,38 @@ def _differs(job: tuple[str, str, str, int, tuple[int, int, int, int]]) -> tuple
     return name, int(((a != 0) | (b != 0)).sum()), int((gap != 0).sum()), int(gap.max())
 
 
+def _described(root: zarr.Group) -> dict[str, str]:
+    """Everything a store holds besides its pixels, by name: attributes, array layouts and small arrays."""
+    out: dict[str, str] = {}
+
+    def add(key: str, value: Any) -> None:  # noqa: ANN401
+        if isinstance(value, dict):
+            for k, v in value.items():
+                add(f"{key}/{k}", v)
+        else:
+            out[key] = json.dumps(value, default=str)
+
+    add("attrs", dict(root.attrs))
+    for name, array in root.arrays():
+        add(f"{name}/attrs", dict(array.attrs))
+        add(f"{name}/layout", [array.shape, str(array.dtype), array.chunks, array.shards])
+        if array.ndim != 3:  # granule lists, skipped days and coordinates
+            add(f"{name}/values", np.asarray(array[...]).tolist())
+    return out
+
+
+def _metadata_differences(a: zarr.Group, b: zarr.Group) -> dict[str, list[str]]:
+    """What :func:`_described` finds different, with each side's value from just before the first difference."""
+    left, right = _described(a), _described(b)
+    out: dict[str, list[str]] = {}
+    for key in sorted(left.keys() | right.keys()):
+        sides = [side.get(key, "absent") for side in (left, right)]
+        if sides[0] != sides[1]:
+            start = max(0, len(os.path.commonprefix(sides)) - 60)
+            out[key] = [side[start : start + 200] for side in sides]
+    return out
+
+
 def _same_contents(a: zarr.Group, b: zarr.Group) -> tuple[int, list[str]]:
     """How many dates two stores hold, and their data arrays' names. Refuses stores that do not hold the same."""
     left, right = (
@@ -385,7 +419,17 @@ def _compare(args: argparse.Namespace, emit: Any) -> None:  # noqa: ANN401
         for name, seen, wrong, largest in pool.map(_differs, jobs, chunksize=16):
             row = totals[name]
             row[0], row[1], row[2] = row[0] + seen, row[1] + wrong, max(row[2], largest)
-    emit({"kind": "compare", "left": left, "right": right, "dates": dates, "chunks": len(jobs), "arrays": totals})
+    emit(
+        {
+            "kind": "compare",
+            "left": left,
+            "right": right,
+            "dates": dates,
+            "chunks": len(jobs),
+            "arrays": totals,
+            "metadata": _metadata_differences(a, b),
+        }
+    )
 
 
 def main() -> None:
