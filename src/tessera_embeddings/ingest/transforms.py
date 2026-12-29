@@ -13,6 +13,18 @@ import xarray as xr
 from tessera_embeddings.config import S1_DB_CLIP_MAX, S1_DB_SCALE, S1_DB_SHIFT
 
 
+def amplitude_to_db_pixels(amplitude: np.ndarray) -> np.ndarray:
+    """OPERA RTC-S1 linear amplitude as scaled dB in uint16, with 0 marking nodata.
+
+    ``(20 * log10(amplitude) + 50) * 200``, clipped to ``[0, 32767]``. A zero, negative or NaN
+    amplitude is nodata.
+    """
+    has_data = amplitude > 0
+    safe = np.where(has_data, amplitude, np.float32(1e-10))  # keeps log10 inside its domain
+    scaled = (20.0 * np.log10(safe) + S1_DB_SHIFT) * S1_DB_SCALE
+    return np.where(has_data, np.clip(scaled, 0, S1_DB_CLIP_MAX).astype(np.uint16), np.uint16(0))
+
+
 def amplitude_to_db(ds: xr.Dataset) -> xr.Dataset:
     """Convert OPERA RTC-S1 linear amplitude to scaled dB as uint16.
 

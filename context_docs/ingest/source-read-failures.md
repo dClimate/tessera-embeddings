@@ -1895,6 +1895,28 @@ the duplicate-copy ladder, which has nothing to offer here because Collection 1 
 of this tile: the date would have been recorded as unreadable for the whole zone, so one empty tile
 would have cost every other tile's imagery that day.
 
+## Cause 15 — a failed name lookup remembered past its retries, 2026-12-22
+
+`CURL error: Could not resolve host: e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com`, on
+every one of a source read's four tries, while other processes on the machine read the same bucket.
+
+**Two things combine.** The VPC resolver drops queries past 1024 packets/s from one network
+interface. Several hundred processes on one box pass that when they start reading together, and glibc
+gives a dropped query up after two 5 s waits. Then curl, which rasterio's wheel bundles at 8.17,
+**caches the failed lookup** ("Store negative name resolve" in its verbose log), so every open in that
+process fails from memory for about 30 s. The source read's retries take about 7 s, so all of them
+were answered from that cache. In the run that showed it, 68 reads failed their first try within one
+second and all 68 then failed tries 2 and 3 within four more.
+
+**What was done.** A retry now clears everything GDAL and curl hold about remote state
+(`VSICurlClearCache`), not only the one object: clearing the object leaves the cached lookup, and a test
+counts the lookups to show it. The block pool's workers also re-ask a dropped query every second
+(`RES_OPTIONS=timeout:1 attempts:10`).
+
+**What did not work.** Pointing `/etc/resolv.conf` at `systemd-resolved`'s caching stub: both boxes
+that ran with it failed to resolve too. `ethtool -S <interface>` counts the drops, as
+`linklocal_allowance_exceeded`.
+
 ## What patience the imagery read path actually has — and the three options odc shadows
 
 Record, 2026-08-27, from a live S3 us-west-2 degradation. **This shipped no code.** The scope is far

@@ -16,14 +16,19 @@ Usage in the S1 ingest flow::
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import multiprocessing
 import os
+import shlex
+import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, final
 
 import icechunk
@@ -404,6 +409,65 @@ def _serve_icechunk_credential(
         session_token=session_token,
         expires_after=expires_after,
     )
+
+
+#: How often the shared credential file is rewritten, and how long each copy says it is good for.
+#: Botocore re-reads a credential once less than 15 minutes of it remain, so a worker comes back for
+#: the file about every five minutes, and a copy is never more than a minute behind the role.
+_SHARED_REWRITE_S = 60.0
+_SHARED_CRED_TTL = timedelta(minutes=20)
+
+
+def _write_shared_credential(path: Path) -> None:
+    """Put the role's current credential in ``path``, in the form ``credential_process`` reads."""
+    creds = _resolve_iam_credentials()
+    frozen = creds.get_frozen_credentials()
+    body = {
+        "Version": 1,
+        "AccessKeyId": frozen.access_key,
+        "SecretAccessKey": frozen.secret_key,
+        "SessionToken": frozen.token,
+        "Expiration": _expires_after(creds, _SHARED_CRED_TTL).isoformat(),
+    }
+    fresh = path.with_suffix(".new")
+    fresh.touch(mode=0o600)
+    fresh.write_text(json.dumps(body))
+    fresh.replace(path)  # atomic: a reader sees the old copy or the new one, never part of either
+
+
+@contextmanager
+def shared_role_credentials(rewrite_s: float = _SHARED_REWRITE_S) -> Generator[dict[str, str]]:
+    """Resolve this process's role once for every process it starts, and keep it current.
+
+    The metadata and task-credential endpoints serve one machine or one task and throttle: a few
+    dozen worker processes each resolving the role as they start is enough for some to be told there
+    are no credentials. This process resolves instead, into a file only its user can read, and the
+    yielded environment points any AWS SDK in a child at that file through ``credential_process``.
+    Children renew from it on their own schedule and never call the endpoint.
+
+    Yields:
+        Environment variables for the child processes. This process's own are not changed.
+    """
+    stop = threading.Event()
+    with tempfile.TemporaryDirectory(prefix="role-credential-") as folder:  # mode 0700
+        credential, config = Path(folder) / "credential.json", Path(folder) / "config"
+        _write_shared_credential(credential)
+        config.write_text(f"[default]\ncredential_process = cat {shlex.quote(str(credential))}\n")
+
+        def _keep_current() -> None:
+            while not stop.wait(rewrite_s):
+                try:
+                    _write_shared_credential(credential)
+                except Exception:  # the copy in the file is still good; the next tick tries again
+                    _LOG.warning("Could not renew the shared role credential", exc_info=True)
+
+        ticker = threading.Thread(target=_keep_current, name="shared-role-credential", daemon=True)
+        ticker.start()
+        try:
+            yield {"AWS_CONFIG_FILE": str(config)}
+        finally:
+            stop.set()
+            ticker.join()
 
 
 def iam_icechunk_credentials() -> icechunk.S3StaticCredentials:
