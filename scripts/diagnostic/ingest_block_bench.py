@@ -27,6 +27,7 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import os
 import pickle
 import resource
@@ -294,7 +295,7 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
         windows = [(w.y0, w.y1, w.x0, w.x1) for w in run.run_windows]
         run.roi_pixels = sum(pool.run(_roi_pixels, ((run.args.roi, w) for w in split_windows(windows))))
         first = last = time.monotonic()
-        written = 0
+        written = batches = 0
         for ready, stall in pipelined(run.batches(processes), functools.partial(run.prepare, pool)):
             if ready.rejected:
                 log.info("%d date(s) failed the coverage gate", ready.rejected)
@@ -313,7 +314,14 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
                     manifest=None,
                     repo=open_or_create_repo(store)[0],
                 )
-            row = _write_batch(run, pool, store, ready)
+            # Skipped if the next batch's gate got to the pool first, so `restarted` records what happened.
+            workers, due = pool._executor, batches % 2 == run.args.restart_batches
+            if run.args.restart_batches is not None:
+                pool.restart_above_gib = 0 if due else math.inf
+            row = _write_batch(run, pool, store, ready) | {"restarted": pool._executor is not workers}
+            if run.args.restart_batches is not None:
+                pool.restart_above_gib = math.inf  # not between a late gate's reads
+            batches += 1
             now = time.monotonic()
             written += len(ready.days)
             emit(
@@ -448,6 +456,13 @@ def main() -> None:
     )
     p.add_argument("--usd-per-hour", type=float, default=8.34624, help="the box's price (c9g.48xlarge on demand)")
     p.add_argument("--provenance", action="store_true")
+    p.add_argument(
+        "--restart-batches",
+        type=int,
+        choices=(0, 1),
+        help="replace the workers before every second batch, from the first (0) or second (1), and at no other time. "
+        "Run both and compare each date with itself to price a restart",
+    )
     p.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two finished stores instead")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
