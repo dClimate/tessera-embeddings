@@ -429,7 +429,7 @@ at most 5 arguments (Prefect flows exempt) and have at most 3 return statements
 
 Alongside per-area stores, the library ships the storage layout and the write path for a
 **global 10 m store**: one Icechunk repository holding one Zarr group per UTM zone, each
-pre-allocated with a 2017–2025 annual time axis and filled one (zone, year) at a time. From v2 on
+pre-allocated with a 2017–2026 annual time axis and filled one (zone, year) at a time. From v2 on
 the groups are the 60 columns `utm01`–`utm60`, the geoembeddings `utm_zones` layout that the Source
 Coop copy uses; v1.1 stores have 120, named by hemisphere (`01N`–`60N`, `01S`–`60S`). See
 [ADR 037](context_docs/decisions/037-v2-stores-use-the-utm-zones-layout.md). The published result is **global

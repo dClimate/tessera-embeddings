@@ -290,7 +290,7 @@ def expire_and_gc(
 class CampaignStatus:
     """A resume-oriented view of the campaign's zone x year fill progress."""
 
-    years: tuple[int, ...]  # the campaign year axis (e.g. 2017..2025)
+    years: tuple[int, ...]  # the campaign year axis (e.g. 2017..2026)
     zones: dict[str, tuple[int, ...]]  # seeded group name -> years landed (sorted)
     halves: dict[str, tuple[int, ...]] = field(default_factory=dict)  # column half -> years landed
 

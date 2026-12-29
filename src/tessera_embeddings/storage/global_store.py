@@ -3,7 +3,7 @@
 The composition layer for the global campaign (ADR-008). One Icechunk repo holds
 one Zarr group per UTM zone — 60 ``utm`` columns or 120 hemisphere zones (ADR-037,
 :mod:`~tessera_embeddings.storage.zone_grid`); this module seeds them as pre-allocated,
-metadata-only empty stores — full 2017-2025 time axis, per-zone coordinates and
+metadata-only empty stores — full 2017-2026 time axis, per-zone coordinates and
 CRS, ``GLOBAL`` sharded array schemas — so the campaign can then fill years as
 region/shard writes without ever resizing (D1). :func:`append_years` adds later years.
 

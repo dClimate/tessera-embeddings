@@ -217,7 +217,7 @@ first pixel — half a pixel apart, per the convention. Nothing is reprojected o
 across zones: **a study area crossing a zone boundary reads two groups** and is the consumer's
 join. Zones overlap slightly, which is what makes that join possible.
 
-**Time is one slot per calendar year**, 2017–2025 when seeded. A `time` point is Jan 1 of its
+**Time is one slot per calendar year**, 2017–2025 in the published stores as seeded, 2017–2026 by default in a new one. A `time` point is Jan 1 of its
 year, and `time_bnds` states the real half-open interval, because the slot holds a whole Jan–Dec
 window rather than an instant. Fills never change the axis. To
 add a year, run `seed-global-store` with the store's own years plus the later ones: it adds them, empty,
