@@ -89,9 +89,10 @@ WORKER_ENV = {
 #: far past the slowest block, whose every read may be retried, because erring long costs little.
 STALL_TIMEOUT_S = 1800.0
 
-#: GiB held per worker, on average, past which the pool restarts them. Radar workers level off just below
-#: it; optical ones pass it every few weeks of a dense zone's dates. A restart takes seconds.
-RESTART_ABOVE_GIB = 0.68
+#: GiB held per worker, on average, past which the pool restarts them. With a zone-year's 374 workers all at
+#: it, the three legs hold about 300 GiB: under 90% of their 340 GiB container, which leaves room for the few
+#: workers that briefly need several times the average.
+RESTART_ABOVE_GIB = 0.75
 
 #: How long the slowest worker may take to start and import the package.
 _START_TIMEOUT_S = 300.0
@@ -340,8 +341,8 @@ class BlockPool:
     def _restart_if_grown(self) -> None:
         """Replace the workers if they hold too much and no run is using them. Call with the lock held.
 
-        Not a loss: nothing was in flight. A leg's writes start with nothing else running, so waiting for
-        such a moment costs a batch at most.
+        Not a loss: nothing was in flight. When one batch is written and the next prepared, whichever run
+        comes first finds the pool idle, so waiting for such a moment costs a batch at most.
         """
         if self._executor is None or self._in_flight:
             return
