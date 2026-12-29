@@ -47,7 +47,7 @@ While the drivers were switched, both arms ran whole ingests over the same small
 stores (§17.1).
 
 **What still decides it** is a branch deployment against `main`'s: cost at most 60% of Fargate's, no zone-year
-finishing later (a radar orbit may, since it is given only its share of the machine), a year-long run, three legs on one machine, and a killed container and a killed worker
+finishing later, a year-long run, three legs on one machine, and a killed container and a killed worker
 both resuming to an identical store.
 
 ## Consequences

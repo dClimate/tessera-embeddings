@@ -154,16 +154,16 @@ AUTO_BATCH_DATES = 16
 
 # An ingest leg's width: worker processes, each taking one block of one date at a time.
 #
-# The full S2 width fills a 192-vCPU Graviton5 box, at 1.5 processes a vCPU, which measured as fast as two; a zone
+# The full S2 width suits a 192-vCPU Graviton5 box, at 1.5 processes a vCPU, which measured as fast as two; a zone
 # with less land takes 2.4 for each ingest chunk that holds any. See
 # context_docs/ingest/campaign-ingest-measurements.md §17.
 FULL_S2_PROCESSES = 288
 _PROCESSES_PER_LIVE_CHUNK = 2.4
 _PROCESSES_FLOOR = 30
-# One radar orbit's width as a fraction of the S2 leg's: 43 processes beside the full 288, so six orbits fill a box.
+# One radar orbit's width as a fraction of the S2 leg's: 43 processes beside the full 288.
 # Its work is a fixed fraction of S2's rather than a fixed size, measured at 15.5-18.1% across a 13x span of zone
-# density, so one ratio holds where an absolute count would not. Being just under that, it lets S1 finish a little after
-# S2, in exchange for a box with nothing idle.
+# density, so one ratio holds where an absolute count would not. Kept small because all three legs are meant to share one
+# box, where each radar process takes CPU time and memory from S2, and S2 takes the CPU time back when S1 finishes.
 S1_PROCESS_FRACTION = 0.15
 
 
