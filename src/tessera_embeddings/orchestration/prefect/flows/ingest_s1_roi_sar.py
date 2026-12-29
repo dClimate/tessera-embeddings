@@ -9,7 +9,8 @@ source them from a Prefect ``Secret`` block instead, read the block here in the 
 callable cannot cross the deployment's JSON parameter boundary.
 """
 
-from __future__ import annotations
+# No `from __future__ import annotations`: `ingest-zone-year` runs this flow in a child process, and the
+# copy it sends drops a name used only in a text annotation, so `S1Orbit` would not resolve there.
 
 from typing import Any
 

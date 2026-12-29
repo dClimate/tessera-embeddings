@@ -4,15 +4,20 @@ import asyncio
 import multiprocessing
 import os
 import signal
+import subprocess
+import sys
 import time
 
+import cloudpickle
 import psutil
 import pytest
-from prefect import flow
+from prefect import Flow, flow
 from prefect.testing.utilities import prefect_test_harness
 
 from tessera_embeddings.ingest.block_pool import watch_parent
 from tessera_embeddings.orchestration.prefect.flows._child_runs import run_in_own_process
+from tessera_embeddings.orchestration.prefect.flows.ingest_s1_roi_sar import ingest_s1_roi_sar
+from tessera_embeddings.orchestration.prefect.flows.ingest_s2_roi_reflectance import ingest_s2_roi_reflectance
 from tessera_embeddings.orchestration.prefect.flows.ingest_zone_year import _leg_failure_detail
 
 
@@ -62,3 +67,14 @@ def test_a_child_ends_when_its_parent_is_killed():
     child = psutil.Process(ours.recv())
     parent.kill()
     child.wait(timeout=30)
+
+
+@pytest.mark.parametrize(
+    ("roi_leg", "extra"), [(ingest_s1_roi_sar, {"orbit": "ascending"}), (ingest_s2_roi_reflectance, {})]
+)
+def test_a_leg_flow_still_knows_its_parameters_in_another_process(roi_leg: Flow, extra: dict[str, str]) -> None:
+    """The copy a child process gets must accept the parameters the zone-year flow sends."""
+    given = {"roi_zarr_path": "r", "start_date": "2024-01-01", "end_date": "2024-01-02", "store_path": "s", **extra}
+    child = "import sys, cloudpickle; leg, given = cloudpickle.load(sys.stdin.buffer); leg.validate_parameters(given)"
+    done = subprocess.run([sys.executable, "-c", child], input=cloudpickle.dumps((roi_leg, given)), capture_output=True)
+    assert done.returncode == 0, done.stderr.decode()
