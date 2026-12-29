@@ -314,7 +314,7 @@ def _sweep(run: _Run, processes: int, emit: Any) -> None:  # noqa: ANN401
                     manifest=None,
                     repo=open_or_create_repo(store)[0],
                 )
-            # A write starts with the pool idle, so this restarts the workers now or not at all.
+            # Skipped if the next batch's gate got to the pool first, so `restarted` records what happened.
             workers, due = pool._executor, batches % 2 == run.args.restart_batches
             if run.args.restart_batches is not None:
                 pool.restart_above_gib = 0 if due else math.inf
