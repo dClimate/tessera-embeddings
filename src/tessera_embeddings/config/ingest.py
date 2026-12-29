@@ -160,10 +160,10 @@ AUTO_BATCH_DATES = 16
 FULL_S2_PROCESSES = 288
 _PROCESSES_PER_LIVE_CHUNK = 2.4
 _PROCESSES_FLOOR = 30
-# One radar orbit's width as a fraction of the S2 leg's: 43 processes beside the full 288.
-# Its work is a fixed fraction of S2's rather than a fixed size, measured at 15.5-18.1% across a 13x span of zone
-# density, so one ratio holds where an absolute count would not. Kept small because all three legs are meant to share one
-# box, where each radar process takes CPU time and memory from S2, and S2 takes the CPU time back when S1 finishes.
+# One radar orbit's width as a fraction of the S2 leg's: 43 processes beside the full 288. Its work is a fixed fraction
+# of S2's rather than a fixed size, measured at 15.5-18.1% across a 13x span of zone density, so one ratio holds where
+# an absolute count would not. Kept small because all three legs are meant to share one box, where each radar process
+# takes CPU time and memory from S2, and S2 takes the CPU time back when S1 finishes.
 S1_PROCESS_FRACTION = 0.15
 
 
